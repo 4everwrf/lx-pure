@@ -509,11 +509,7 @@ fun FullPlayerScreen(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                val nextA11yLabel = when {
-                    state.canSkipNext -> "下一首"
-                    state.repeatMode == RepeatMode.SEQUENTIAL -> "下一首（已到队列末尾）"
-                    else -> "下一首（重新播放当前曲目）"
-                }
+                val nextA11yLabel = if (state.canSkipNext) "下一首" else "下一首（重新播放当前曲目）"
 
                 IconButton(onClick = onCycleRepeat) {
                     val modeIcon = when (state.repeatMode) {

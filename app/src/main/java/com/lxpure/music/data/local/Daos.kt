@@ -45,8 +45,8 @@ interface PlaylistDao {
     @Query("SELECT * FROM playlists WHERE id = :id LIMIT 1")
     suspend fun getById(id: Long): PlaylistEntity?
 
-    @Query("SELECT COUNT(*) FROM playlists WHERE sourceUrl IS NULL OR TRIM(sourceUrl) = ''")
-    suspend fun countCustomPlaylists(): Int
+    @Query("SELECT COUNT(*) FROM playlists")
+    suspend fun countAllPlaylists(): Int
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insert(entity: PlaylistEntity): Long

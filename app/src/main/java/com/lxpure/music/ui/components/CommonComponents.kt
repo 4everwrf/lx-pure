@@ -106,7 +106,6 @@ import coil.request.ImageRequest
 import coil.size.Precision
 import com.lxpure.music.core.player.PlaybackProgress
 import com.lxpure.music.core.player.PlayerState
-import com.lxpure.music.domain.model.RepeatMode as PlayerRepeatMode
 import com.lxpure.music.domain.model.Track
 import com.lxpure.music.domain.model.UserPlaylist
 import com.lxpure.music.ui.theme.LocalLxColors
@@ -576,11 +575,7 @@ fun FloatingMiniPlayer(
                 } else {
                     lxColors.textPrimary.copy(alpha = 0.14f)
                 }
-                val nextA11yLabel = when {
-                    state.canSkipNext -> "下一首"
-                    state.repeatMode == PlayerRepeatMode.SEQUENTIAL -> "下一首（已到队列末尾）"
-                    else -> "下一首（重新播放当前曲目）"
-                }
+                val nextA11yLabel = if (state.canSkipNext) "下一首" else "下一首（重新播放当前曲目）"
 
                 // Previous Track
                 Box(
@@ -821,16 +816,12 @@ fun AddToPlaylistSheet(
     track: Track,
     playlists: List<UserPlaylist>,
     containedPlaylistIds: Set<Long>,
-    customPlaylistCount: Int,
-    maxCustomPlaylists: Int,
     forceDarkStatusBar: Boolean = false,
     onDismiss: () -> Unit,
     onSelectPlaylist: (UserPlaylist) -> Unit,
-    onCreateNewPlaylist: (String) -> Unit,
-    onLimitReached: () -> Unit
+    onCreateNewPlaylist: (String) -> Unit
 ) {
     val lxColors = LocalLxColors.current
-    val isAtCustomLimit = customPlaylistCount >= maxCustomPlaylists
     var showCreateDialog by remember { mutableStateOf(false) }
 
     ModalBottomSheet(
@@ -863,25 +854,18 @@ fun AddToPlaylistSheet(
                 }
                 Spacer(Modifier.width(8.dp))
                 TextButton(
-                    onClick = {
-                        if (isAtCustomLimit) {
-                            onDismiss()
-                            onLimitReached()
-                        } else {
-                            showCreateDialog = true
-                        }
-                    }
+                    onClick = { showCreateDialog = true }
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.Add,
                         contentDescription = null,
-                        tint = if (isAtCustomLimit) lxColors.textTertiary else lxColors.accent,
+                        tint = lxColors.accent,
                         modifier = Modifier.size(18.dp)
                     )
                     Spacer(Modifier.width(3.dp))
                     Text(
-                        text = if (isAtCustomLimit) "已达上限" else "新建 ($customPlaylistCount/$maxCustomPlaylists)",
-                        color = if (isAtCustomLimit) lxColors.textTertiary else lxColors.accent
+                        text = "新建",
+                        color = lxColors.accent
                     )
                 }
             }
@@ -894,7 +878,7 @@ fun AddToPlaylistSheet(
                     contentAlignment = Alignment.Center
                 ) {
                     Text(
-                        text = "还没有歌单，点击右上角「新建」创建并加入（最多自建 $maxCustomPlaylists 个）",
+                        text = "还没有歌单，点击右上角「新建」创建并加入",
                         style = MaterialTheme.typography.bodyMedium,
                         color = lxColors.textSecondary
                     )
@@ -987,7 +971,6 @@ fun AddToPlaylistSheet(
         SimpleTextInputDialog(
             title = "新建歌单",
             placeholder = "输入歌单名称",
-            supportingText = "最多支持自建 $maxCustomPlaylists 个歌单（当前 $customPlaylistCount/$maxCustomPlaylists）",
             confirmLabel = "创建并加入",
             onDismiss = { showCreateDialog = false },
             onConfirm = { name ->

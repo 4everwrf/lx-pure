@@ -18,6 +18,7 @@ import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Test
 import java.nio.file.Files
 import kotlin.random.Random
@@ -73,26 +74,28 @@ class PlaybackNavigationAdversarialTest {
             return
         }
 
-        assertTrue("[$context] cursor $cursor out of bounds for timeline size ${timeline.size}: $timeline", cursor in timeline.indices)
+        if (cursor !in timeline.indices) {
+            fail("[$context] cursor $cursor out of bounds for timeline size ${timeline.size}")
+        }
         assertEquals("[$context] timeline[cursor] must equal currentIndex", currentIndex, timeline[cursor])
         assertEquals("[$context] shuffleHistoryDepth must equal cursor", cursor, nav.shuffleHistoryDepth)
         assertTrue(
             "[$context] cursor $cursor exceeded MAX_SHUFFLE_HISTORY_BEHIND",
             cursor <= QueueNavigator.MAX_SHUFFLE_HISTORY_BEHIND
         )
+        val maxAllowedSize = QueueNavigator.MAX_SHUFFLE_HISTORY_BEHIND + 1 + maxOf(queueSize, QueueNavigator.MAX_SHUFFLE_HISTORY_BEHIND)
+        assertTrue(
+            "[$context] timeline size ${timeline.size} exceeded bounded ceiling $maxAllowedSize",
+            timeline.size <= maxAllowedSize
+        )
 
         for (i in timeline.indices) {
             val idx = timeline[i]
-            assertTrue(
-                "[$context] OOB index $idx at timeline[$i] (queueSize=$queueSize, timeline=$timeline)",
-                idx in 0 until queueSize
-            )
-            if (i > 0) {
-                assertNotEquals(
-                    "[$context] adjacent duplicate $idx at timeline[${i - 1}..$i] in $timeline",
-                    timeline[i - 1],
-                    idx
-                )
+            if (idx !in 0 until queueSize) {
+                fail("[$context] OOB index $idx at timeline[$i] (queueSize=$queueSize, timelineSize=${timeline.size})")
+            }
+            if (i > 0 && timeline[i - 1] == idx) {
+                fail("[$context] adjacent duplicate $idx at timeline[${i - 1}..$i] (timelineSize=${timeline.size})")
             }
         }
     }
@@ -129,29 +132,33 @@ class PlaybackNavigationAdversarialTest {
                         val canPrev = nav.canSkipPrevious(queueSize, cur, mode)
                         val outcome = nav.navigatePrevious(queueSize, cur, mode, pos)
 
-                        // R2: Previous always jumps directly regardless of playback progress (never restarts >5s)
+                        // R2 + circular navigation: whenever queueSize > 1, canSkipPrevious is ALWAYS true and switches directly
                         if (canPrev) {
                             assertTrue("$ctx pos=$pos canPrev=true must SwitchTo, got $outcome", outcome is QueueNavigationOutcome.SwitchTo)
                             val target = (outcome as QueueNavigationOutcome.SwitchTo).targetIndex
                             assertTrue("$ctx target $target in bounds", target in 0 until queueSize)
                             assertNotEquals("$ctx target must differ from cur", cur, target)
-                            val expectedPrev = when (mode) {
-                                RepeatMode.SEQUENTIAL -> cur - 1
-                                RepeatMode.LIST_LOOP, RepeatMode.SINGLE_LOOP -> if (cur == 0) queueSize - 1 else cur - 1
-                                RepeatMode.SHUFFLE -> error("Fresh shuffle at cursor 0 must not report canSkipPrevious=true")
+                            when (mode) {
+                                RepeatMode.SEQUENTIAL, RepeatMode.LIST_LOOP, RepeatMode.SINGLE_LOOP -> {
+                                    val expectedPrev = if (cur == 0) queueSize - 1 else cur - 1
+                                    assertEquals("$ctx unexpected previous target", expectedPrev, target)
+                                }
+                                RepeatMode.SHUFFLE -> {
+                                    // Returning via Next immediately restores the original track
+                                    assertEquals(
+                                        "$ctx next after origin shuffle Previous must return to cur",
+                                        QueueNavigationOutcome.SwitchTo(cur),
+                                        nav.navigateNext(queueSize, target, RepeatMode.SHUFFLE, false)
+                                    )
+                                }
                             }
-                            assertEquals("$ctx unexpected previous target", expectedPrev, target)
                         } else {
-                            assertTrue("$ctx pos=$pos canPrev=false must RestartCurrent, got $outcome", outcome is QueueNavigationOutcome.RestartCurrent)
-                            val msg = (outcome as QueueNavigationOutcome.RestartCurrent).message
-                            val expectedMsg = when {
-                                queueSize == 1 && mode == RepeatMode.SEQUENTIAL -> "已是第一首，已重新播放"
-                                queueSize == 1 -> "当前队列仅 1 首，已重新播放"
-                                mode == RepeatMode.SEQUENTIAL -> "已是第一首，已重新播放"
-                                mode == RepeatMode.SHUFFLE -> "已回到随机播放起点，已重新播放"
-                                else -> error("Unexpected canPrev=false for $ctx")
-                            }
-                            assertEquals("$ctx boundary toast mismatch", expectedMsg, msg)
+                            assertEquals("$ctx canPrev=false only possible when queueSize == 1", 1, queueSize)
+                            assertEquals(
+                                "$ctx N=1 restart mismatch",
+                                QueueNavigationOutcome.RestartCurrent("当前队列仅 1 首，已重新播放"),
+                                outcome
+                            )
                         }
                     }
 
@@ -177,20 +184,22 @@ class PlaybackNavigationAdversarialTest {
                                 val target = (outcome as QueueNavigationOutcome.SwitchTo).targetIndex
                                 assertTrue("$ctx target in bounds", target in 0 until queueSize)
                                 assertNotEquals("$ctx target must differ from cur", cur, target)
-                                if (mode != RepeatMode.SINGLE_LOOP) {
-                                    assertEquals("$ctx peek must match manual next", peek1, target)
-                                } else {
-                                    assertNull("$ctx SINGLE_LOOP peek must be null", peek1)
-                                    assertEquals("$ctx SINGLE_LOOP manual next wraps", (cur + 1) % queueSize, target)
+                                when {
+                                    mode == RepeatMode.SINGLE_LOOP -> {
+                                        assertNull("$ctx SINGLE_LOOP peek must be null", peek1)
+                                        assertEquals("$ctx SINGLE_LOOP manual next wraps", (cur + 1) % queueSize, target)
+                                    }
+                                    mode == RepeatMode.SEQUENTIAL && cur == queueSize - 1 -> {
+                                        assertNull("$ctx SEQUENTIAL end peek must be null", peek1)
+                                        assertEquals("$ctx SEQUENTIAL manual next wraps to 0", 0, target)
+                                    }
+                                    else -> {
+                                        assertEquals("$ctx peek must match manual next", peek1, target)
+                                    }
                                 }
                             } else {
-                                when {
-                                    mode == RepeatMode.SEQUENTIAL ->
-                                        assertEquals("$ctx SEQUENTIAL manual end", QueueNavigationOutcome.StayAtBoundary("已是最后一首"), outcome)
-                                    queueSize == 1 ->
-                                        assertEquals("$ctx N=1 manual restart", QueueNavigationOutcome.RestartCurrent("当前队列仅 1 首，已重新播放"), outcome)
-                                    else -> error("Unexpected canNext=false for $ctx")
-                                }
+                                assertEquals("$ctx canNext=false only possible when queueSize == 1", 1, queueSize)
+                                assertEquals("$ctx N=1 manual restart", QueueNavigationOutcome.RestartCurrent("当前队列仅 1 首，已重新播放"), outcome)
                             }
                         } else {
                             // Auto-advance
@@ -224,7 +233,7 @@ class PlaybackNavigationAdversarialTest {
                             val prevOut = nav.navigatePrevious(queueSize, nextIdx, RepeatMode.SHUFFLE, pos)
                             assertEquals(QueueNavigationOutcome.SwitchTo(cur), prevOut)
                             assertEquals(0, nav.inspectShuffleCursor())
-                            assertFalse(nav.canSkipPrevious(queueSize, cur, RepeatMode.SHUFFLE))
+                            assertTrue("$ctx at origin canSkipPrevious remains true for circular shuffle", nav.canSkipPrevious(queueSize, cur, RepeatMode.SHUFFLE))
                         }
                     }
                 }
@@ -294,12 +303,16 @@ class PlaybackNavigationAdversarialTest {
                     assertShuffleInternalInvariants(nav, 2, cur, RepeatMode.SHUFFLE, "N=2 backtrack step=$step", true)
                 }
 
-                // At origin
-                assertFalse(nav.canSkipPrevious(2, cur, RepeatMode.SHUFFLE))
-                assertEquals(
-                    QueueNavigationOutcome.RestartCurrent("已回到随机播放起点，已重新播放"),
-                    nav.navigatePrevious(2, cur, RepeatMode.SHUFFLE, positionMs = 0L)
-                )
+                // At origin (cursor == 0), continuing Previous seamlessly alternates 0 <-> 1 without ever hitting a wall
+                assertEquals(0, nav.shuffleHistoryDepth)
+                assertTrue(nav.canSkipPrevious(2, cur, RepeatMode.SHUFFLE))
+                repeat(10) { extra ->
+                    val expectedPrev = 1 - cur
+                    val out = nav.navigatePrevious(2, cur, RepeatMode.SHUFFLE, positionMs = 0L)
+                    assertEquals("extra backward step=$extra must strictly alternate", QueueNavigationOutcome.SwitchTo(expectedPrev), out)
+                    cur = expectedPrev
+                    assertShuffleInternalInvariants(nav, 2, cur, RepeatMode.SHUFFLE, "N=2 past-origin step=$extra", true)
+                }
             }
         }
     }
@@ -348,17 +361,16 @@ class PlaybackNavigationAdversarialTest {
         cur = t1
         assertTrue(nav.canSkipPrevious(queueSize, cur, RepeatMode.SHUFFLE))
 
-        // prev -> t0
+        // prev -> t0 (origin reached: history depth is 0, yet canSkipPrevious stays true!)
         assertEquals(QueueNavigationOutcome.SwitchTo(t0), nav.navigatePrevious(queueSize, cur, RepeatMode.SHUFFLE, 0L))
         cur = t0
-        assertFalse(nav.canSkipPrevious(queueSize, cur, RepeatMode.SHUFFLE))
+        assertEquals(0, nav.shuffleHistoryDepth)
+        assertTrue(nav.canSkipPrevious(queueSize, cur, RepeatMode.SHUFFLE))
 
-        // prev at start -> restart with start-boundary toast
-        assertEquals(
-            QueueNavigationOutcome.RestartCurrent("已回到随机播放起点，已重新播放"),
-            nav.navigatePrevious(queueSize, cur, RepeatMode.SHUFFLE, 0L)
-        )
-        assertFalse(nav.canSkipPrevious(queueSize, cur, RepeatMode.SHUFFLE))
+        // prev past origin -> seamlessly switches to a different random track, and Next returns to t0!
+        val beforeOrigin = (nav.navigatePrevious(queueSize, cur, RepeatMode.SHUFFLE, 0L) as QueueNavigationOutcome.SwitchTo).targetIndex
+        assertNotEquals(t0, beforeOrigin)
+        assertEquals(QueueNavigationOutcome.SwitchTo(t0), nav.navigateNext(queueSize, beforeOrigin, RepeatMode.SHUFFLE, false))
 
         // Forward again replays exact t0 -> t1 -> t2 -> t3 (distinct from t0, t1, t2)
         assertEquals(QueueNavigationOutcome.SwitchTo(t1), nav.navigateNext(queueSize, t0, RepeatMode.SHUFFLE, false))
@@ -436,7 +448,7 @@ class PlaybackNavigationAdversarialTest {
         val prev2 = (nav.navigatePrevious(queue.size, curRef[0], RepeatMode.SHUFFLE, 0L) as QueueNavigationOutcome.SwitchTo).targetIndex
         assertEquals("Back 2 must be h0Id at its remapped index", h0Id, queue[prev2])
         curRef[0] = prev2
-        assertFalse(nav.canSkipPrevious(queue.size, curRef[0], RepeatMode.SHUFFLE))
+        assertEquals(0, nav.shuffleHistoryDepth)
 
         // Step FORWARD: must replay h1Id -> h2Id -> NEW1 -> futureId -> h0Id (exact LIFO!)
         val expectedForwardIds = listOf(h1Id, h2Id, "NEW1", futureId, h0Id)
@@ -455,7 +467,8 @@ class PlaybackNavigationAdversarialTest {
         val curZero = intArrayOf(0)
         navAtZero.onQueueReplaced(qZero.size, 0, RepeatMode.SHUFFLE)
         playNextMoveOrInsert(qZero, curZero, navAtZero, "NEW_AT_1")
-        assertFalse("cur==0 insert must keep canSkipPrevious=false", navAtZero.canSkipPrevious(qZero.size, curZero[0], RepeatMode.SHUFFLE))
+        assertEquals("cur==0 insert must keep shuffleHistoryDepth==0", 0, navAtZero.shuffleHistoryDepth)
+        assertTrue(navAtZero.canSkipPrevious(qZero.size, curZero[0], RepeatMode.SHUFFLE))
         assertEquals("NEW_AT_1", qZero[navAtZero.peekNextIndexForAutoAdvance(qZero.size, curZero[0], RepeatMode.SHUFFLE)!!])
 
         // Case C: Inserting when cur == lastIndex (inserts at newQueueSize - 1)
@@ -531,10 +544,12 @@ class PlaybackNavigationAdversarialTest {
         val navA = QueueNavigator(Random(101))
         navA.onQueueReplaced(qA.size, 0, RepeatMode.SHUFFLE)
         while (qA.isNotEmpty()) {
-            assertFalse("Before remove size=${qA.size} canSkipPrevious must be false", navA.canSkipPrevious(qA.size, curA[0], RepeatMode.SHUFFLE))
+            assertEquals("Before remove size=${qA.size} history depth must be 0", 0, navA.shuffleHistoryDepth)
+            assertEquals(qA.size > 1, navA.canSkipPrevious(qA.size, curA[0], RepeatMode.SHUFFLE))
             removeAt(qA, curA, navA, curA[0])
             if (qA.isNotEmpty()) {
-                assertFalse("After cursor-0 remove size=${qA.size} must NOT fabricate history", navA.canSkipPrevious(qA.size, curA[0], RepeatMode.SHUFFLE))
+                assertEquals("After cursor-0 remove size=${qA.size} must NOT fabricate history", 0, navA.shuffleHistoryDepth)
+                assertEquals(qA.size > 1, navA.canSkipPrevious(qA.size, curA[0], RepeatMode.SHUFFLE))
             }
         }
         assertFalse(navA.canSkipPrevious(0, -1, RepeatMode.SHUFFLE))
@@ -563,7 +578,7 @@ class PlaybackNavigationAdversarialTest {
             assertEquals("Remaining history mismatch at $i", historyIdsB[i], qB[prevIdx])
             curB[0] = prevIdx
         }
-        assertFalse(navB.canSkipPrevious(qB.size, curB[0], RepeatMode.SHUFFLE))
+        assertEquals(0, navB.shuffleHistoryDepth)
 
         // C. Remove current track with deep history (> 5 tracks played) -> history preserved!
         val qC = (0 until 10).map { "C$it" }.toMutableList()
@@ -592,7 +607,7 @@ class PlaybackNavigationAdversarialTest {
             assertEquals("Deep history backtrack mismatch at $i", expectedHistoryWithoutRemoved[i], qC[prevIdx])
             curC[0] = prevIdx
         }
-        assertFalse(navC.canSkipPrevious(qC.size, curC[0], RepeatMode.SHUFFLE))
+        assertEquals(0, navC.shuffleHistoryDepth)
 
         // D. Remove track causing two separated history entries of same track to collide: [A, B, A] -> remove B -> [A]
         val navCollide = QueueNavigator(Random(404))
@@ -605,7 +620,7 @@ class PlaybackNavigationAdversarialTest {
         assertEquals(2, navCollide.shuffleHistoryDepth)
         removeAt(qCollide, curCollide, navCollide, 1) // removes Y(1) -> [X, X] must collapse to [X]!
         assertEquals(0, navCollide.shuffleHistoryDepth)
-        assertFalse(navCollide.canSkipPrevious(qCollide.size, curCollide[0], RepeatMode.SHUFFLE))
+        assertTrue(navCollide.canSkipPrevious(qCollide.size, curCollide[0], RepeatMode.SHUFFLE))
 
         // E. Remove the track that was just inserted by playNext
         val navPN = QueueNavigator(Random(505))
@@ -644,7 +659,8 @@ class PlaybackNavigationAdversarialTest {
         qShrink.add("S_NEW")
         navShrink.onTrackAppendedToQueue(appendedIndex = 1, currentIndex = 0, newQueueSize = 2, mode = RepeatMode.SHUFFLE)
         assertShuffleInternalInvariants(navShrink, 2, 0, RepeatMode.SHUFFLE, "after shrink->1->append->2", true)
-        assertFalse(navShrink.canSkipPrevious(2, 0, RepeatMode.SHUFFLE))
+        assertEquals(0, navShrink.shuffleHistoryDepth)
+        assertTrue(navShrink.canSkipPrevious(2, 0, RepeatMode.SHUFFLE))
         assertTrue(navShrink.canSkipNext(2, 0, RepeatMode.SHUFFLE))
         assertEquals(1, navShrink.peekNextIndexForAutoAdvance(2, 0, RepeatMode.SHUFFLE))
         assertEquals(QueueNavigationOutcome.SwitchTo(1), navShrink.navigateNext(2, 0, RepeatMode.SHUFFLE, false))
@@ -663,7 +679,7 @@ class PlaybackNavigationAdversarialTest {
         assertEquals(timelineBefore, nav.inspectShuffleTimeline())
         assertEquals(0, nav.shuffleHistoryDepth)
         assertEquals(peekBefore, nav.peekNextIndexForAutoAdvance(queueSize, 0, RepeatMode.SHUFFLE))
-        assertFalse(nav.canSkipPrevious(queueSize, 0, RepeatMode.SHUFFLE))
+        assertTrue(nav.canSkipPrevious(queueSize, 0, RepeatMode.SHUFFLE))
 
         // 2. Advance twice: [0, t1, t2], then manually select 0 (already in history!)
         val t1 = (nav.navigateNext(queueSize, 0, RepeatMode.SHUFFLE, false) as QueueNavigationOutcome.SwitchTo).targetIndex
@@ -674,14 +690,15 @@ class PlaybackNavigationAdversarialTest {
         assertEquals(QueueNavigationOutcome.SwitchTo(t2), nav.navigatePrevious(queueSize, 0, RepeatMode.SHUFFLE, 0L))
         assertEquals(QueueNavigationOutcome.SwitchTo(t1), nav.navigatePrevious(queueSize, t2, RepeatMode.SHUFFLE, 0L))
         assertEquals(QueueNavigationOutcome.SwitchTo(0), nav.navigatePrevious(queueSize, t1, RepeatMode.SHUFFLE, 0L))
-        assertFalse(nav.canSkipPrevious(queueSize, 0, RepeatMode.SHUFFLE))
+        assertEquals(0, nav.shuffleHistoryDepth)
+        assertTrue(nav.canSkipPrevious(queueSize, 0, RepeatMode.SHUFFLE))
 
         // 3. Selecting when timeline was uninitialized (reset)
         nav.reset()
         nav.onManualSelectIndex(queueSize, 3, RepeatMode.SHUFFLE)
         assertShuffleInternalInvariants(nav, queueSize, 3, RepeatMode.SHUFFLE, "manual select after reset", true)
         assertEquals(0, nav.shuffleHistoryDepth)
-        assertFalse(nav.canSkipPrevious(queueSize, 3, RepeatMode.SHUFFLE))
+        assertTrue(nav.canSkipPrevious(queueSize, 3, RepeatMode.SHUFFLE))
 
         // 4. Selecting when timeline is stale (contained indices >= smaller new queueSize)
         nav.onQueueReplaced(queueSize = 10, startIndex = 0, mode = RepeatMode.SHUFFLE)
@@ -744,7 +761,8 @@ class PlaybackNavigationAdversarialTest {
         // Stepping back MUST return to peek1 -> 0
         assertEquals(QueueNavigationOutcome.SwitchTo(peek1), nav.navigatePrevious(queueSize, stalePromoted, RepeatMode.SHUFFLE, 0L))
         assertEquals(QueueNavigationOutcome.SwitchTo(0), nav.navigatePrevious(queueSize, peek1, RepeatMode.SHUFFLE, 0L))
-        assertFalse(nav.canSkipPrevious(queueSize, 0, RepeatMode.SHUFFLE))
+        assertEquals(0, nav.shuffleHistoryDepth)
+        assertTrue(nav.canSkipPrevious(queueSize, 0, RepeatMode.SHUFFLE))
 
         // 3. Degenerate stale preload equal to current index is no-op (no adjacent duplicate!)
         nav.onQueueReplaced(queueSize, 2, RepeatMode.SHUFFLE)
@@ -784,39 +802,65 @@ class PlaybackNavigationAdversarialTest {
 
             assertEquals("steps=$steps must cap shuffleHistoryDepth at 200", maxBehind, nav.shuffleHistoryDepth)
 
-            // Press Previous 250 times: first 200 must step back through exact last 200 transitions,
-            // and all remaining presses must hit the start-boundary restart toast with canSkipPrevious == false!
-            var switchCount = 0
+            // Press Previous 250 times: first 200 MUST step back through exact last 200 transitions,
+            // and pressing further past origin MUST seamlessly extend backward with non-repeating random tracks!
+            var historyBackCount = 0
+            var extendedBackCount = 0
             for (backPress in 1..250) {
                 val canPrevBefore = nav.canSkipPrevious(queueSize, cur, RepeatMode.SHUFFLE)
+                assertTrue("steps=$steps backPress=$backPress must always have canSkipPrevious=true", canPrevBefore)
                 val out = nav.navigatePrevious(queueSize, cur, RepeatMode.SHUFFLE, positionMs = 0L)
+                assertTrue("steps=$steps backPress=$backPress must SwitchTo, got $out", out is QueueNavigationOutcome.SwitchTo)
+                val target = (out as QueueNavigationOutcome.SwitchTo).targetIndex
+                assertNotEquals(cur, target)
                 if (backPress <= maxBehind) {
-                    assertTrue("steps=$steps backPress=$backPress must have canSkipPrevious=true", canPrevBefore)
                     val expectedIdx = played[played.lastIndex - backPress]
-                    assertEquals(
-                        "steps=$steps backPress=$backPress must match exact history",
-                        QueueNavigationOutcome.SwitchTo(expectedIdx),
-                        out
-                    )
-                    assertNotEquals(cur, expectedIdx)
-                    cur = expectedIdx
-                    switchCount++
+                    assertEquals("steps=$steps backPress=$backPress must match exact history", expectedIdx, target)
+                    historyBackCount++
                 } else {
-                    assertFalse("steps=$steps backPress=$backPress must have canSkipPrevious=false", canPrevBefore)
-                    assertEquals(
-                        "steps=$steps backPress=$backPress must hit shuffle origin toast",
-                        QueueNavigationOutcome.RestartCurrent("已回到随机播放起点，已重新播放"),
-                        out
-                    )
-                    assertFalse(nav.canSkipPrevious(queueSize, cur, RepeatMode.SHUFFLE))
+                    extendedBackCount++
                 }
+                cur = target
+                assertShuffleInternalInvariants(nav, queueSize, cur, RepeatMode.SHUFFLE, "steps=$steps back=$backPress", true)
             }
 
-            assertEquals("steps=$steps must perform exactly 200 distinct history back-steps", 200, switchCount)
-            assertEquals("steps=$steps must stop at played[${steps - 200}]", played[steps - 200], cur)
-            assertEquals(0, nav.shuffleHistoryDepth)
-            assertFalse(nav.canSkipPrevious(queueSize, cur, RepeatMode.SHUFFLE))
+            assertEquals("steps=$steps must perform exactly 200 exact history back-steps", 200, historyBackCount)
+            assertEquals("steps=$steps must seamlessly perform 50 extended backward steps", 50, extendedBackCount)
         }
+    }
+
+    @Test
+    fun shuffle5000TrackContinuousBackwardAndForwardMemoryBoundTest() {
+        val nav = QueueNavigator(Random(2026112802))
+        val queueSize = 5_000
+        var cur = 1_234
+        nav.onQueueReplaced(queueSize, cur, RepeatMode.SHUFFLE)
+
+        // 600 continuous Previous taps (3 full Floyd 201-track backward batches)
+        val backwardTrail = mutableListOf(cur)
+        repeat(600) { step ->
+            assertTrue(nav.canSkipPrevious(queueSize, cur, RepeatMode.SHUFFLE))
+            val out = nav.navigatePrevious(queueSize, cur, RepeatMode.SHUFFLE, positionMs = 0L)
+            val prevIdx = (out as QueueNavigationOutcome.SwitchTo).targetIndex
+            assertNotEquals("No adjacent repeat at 5k backward step $step", cur, prevIdx)
+            assertTrue(prevIdx in 0 until queueSize)
+            cur = prevIdx
+            backwardTrail.add(cur)
+            assertShuffleInternalInvariants(nav, queueSize, cur, RepeatMode.SHUFFLE, "5k back $step", true)
+        }
+
+        // First 201 backward tracks must be strictly distinct (Floyd no-replacement batch guarantee)
+        assertEquals(201, backwardTrail.subList(1, 202).toSet().size)
+
+        // Stepping forward 600 times replays the exact trail back to cur=1_234 with 0 drift!
+        for (i in backwardTrail.lastIndex - 1 downTo 0) {
+            val out = nav.navigateNext(queueSize, cur, RepeatMode.SHUFFLE, isAutoAdvance = false)
+            val nextIdx = (out as QueueNavigationOutcome.SwitchTo).targetIndex
+            assertEquals("Forward replay mismatch at $i", backwardTrail[i], nextIdx)
+            cur = nextIdx
+            assertShuffleInternalInvariants(nav, queueSize, cur, RepeatMode.SHUFFLE, "5k forward $i", true)
+        }
+        assertEquals(1_234, cur)
     }
 
     // =========================================================================
@@ -1044,8 +1088,10 @@ class PlaybackNavigationAdversarialTest {
                             val target = (out as QueueNavigationOutcome.SwitchTo).targetIndex
                             assertTrue("$tag target OOB", target in queue.indices)
                             assertNotEquals("$tag manual next must switch track", cur, target)
-                            if (mode != RepeatMode.SINGLE_LOOP) {
+                            if (mode != RepeatMode.SINGLE_LOOP && peekBefore != null) {
                                 assertEquals("$tag manual next must match peek", peekBefore, target)
+                            } else if (mode == RepeatMode.SEQUENTIAL && peekBefore == null) {
+                                assertEquals("$tag manual SEQUENTIAL end wrap must target 0", 0, target)
                             }
                             cur = target
                         } else {
@@ -1245,8 +1291,8 @@ class PlaybackNavigationAdversarialTest {
                         assertEquals("$tag N=1 willAuto", mode != RepeatMode.SEQUENTIAL, willAuto)
                     }
                     mode == RepeatMode.SEQUENTIAL -> {
-                        assertEquals("$tag SEQ canPrev", cur > 0, canPrev)
-                        assertEquals("$tag SEQ canNext", cur < queue.lastIndex, canNext)
+                        assertTrue("$tag SEQ canPrev", canPrev)
+                        assertTrue("$tag SEQ canNext", canNext)
                         assertEquals("$tag SEQ willAuto", cur < queue.lastIndex, willAuto)
                         assertEquals("$tag SEQ peek", if (cur + 1 < queue.size) cur + 1 else null, peek)
                     }
@@ -1263,12 +1309,12 @@ class PlaybackNavigationAdversarialTest {
                         assertNull("$tag SINGLE peek", peek)
                     }
                     mode == RepeatMode.SHUFFLE -> {
+                        assertTrue("$tag SHUFFLE canPrev", canPrev)
                         assertTrue("$tag SHUFFLE canNext", canNext)
                         assertTrue("$tag SHUFFLE willAuto", willAuto)
                         assertNotNull("$tag SHUFFLE peek", peek)
                         assertTrue("$tag SHUFFLE peek OOB", peek!! in queue.indices)
                         assertNotEquals("$tag SHUFFLE peek must differ from cur", cur, peek)
-                        assertEquals("$tag SHUFFLE canPrev matches cursor>0", nav.inspectShuffleCursor() > 0, canPrev)
                     }
                 }
             }

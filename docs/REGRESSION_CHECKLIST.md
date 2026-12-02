@@ -27,11 +27,11 @@
 - [ ] 切歌、暂停、再播放切换干脆，无双击失灵或状态滞后。
 
 ### G2. 4 种播放模式与队列导航
-- [ ] 顺序播放（`SEQUENTIAL`）：列表播完最后一首严格停止，不错误循环；边界按钮置灰状态准确。
+- [ ] 顺序播放（`SEQUENTIAL`）：列表自然播完最后一首严格停止（`StopAtEnd`，不错误循环）；队列曲目数 > 1 时，手动点上一曲/下一曲采用循环链表语义（首曲上一曲→末曲，末曲下一曲→首曲），按钮不再置灰。
 - [ ] 列表循环（`LIST_LOOP`）：末尾下一曲回到首曲，首曲上一曲回到末曲。
-- [ ] 随机播放（`SHUFFLE`）：下一曲无短周期重复，上一曲能沿历史栈准确回退。
-- [ ] 单曲循环（`SINGLE_LOOP`）：自动播完重播当前曲目；手动点上一曲/下一曲仍可正常切歌。
-- [ ] 任意播放进度点击上一曲直接切至上一曲（不再受 5 秒重播阈值限制；仅在顺序播放首曲、随机播放起点或单曲队列等边界时按既定提示重播），预加载目标与实际下一曲一致。
+- [ ] 随机播放（`SHUFFLE`）：下一曲无短周期重复；上一曲优先沿播放历史栈准确回退，到达起点或冷启动重启后自动前插无重复随机轮次（绝不灰掉、不撞墙、不相邻重复），且后续下一曲可精确返回原曲目。
+- [ ] 单曲循环（`SINGLE_LOOP`）：自动播完重播当前曲目；手动点上一曲/下一曲仍可循环切歌。
+- [ ] 任意播放进度点击上一曲直接切至上一曲（不再受 5 秒重播阈值限制；仅在单曲队列 `queueSize == 1` 时提示重播），预加载目标与实际下一曲一致。
 
 ### G3. 自定义源导入、热切换与沙箱隔离
 - [ ] 导入合法 `.js` 自定义源（含 CRLF/LF 不同换行符、标准与 `/*!` 头注释）能正确解析元信息与版本徽章。
@@ -53,7 +53,7 @@
 - [ ] 上游返回脏 JSON（字段为 `null`、数组含 `null`、缺失封面/专辑对象）时不崩溃。
 
 ### G7. 歌单、收藏与大曲目量体验
-- [ ] 自建歌单增删改、上限限制（自建上限 10 个）、从播放页与歌曲菜单添加到歌单（含外部导入歌单）正常。
+- [ ] 自建/外部歌单增删改、无自建 10 个限制且具备系统级防爆保护（总歌单上限 200 个、单歌单曲目上限 5,000 首）、从播放页与歌曲菜单添加到歌单正常。
 - [ ] 歌单新增曲目默认置顶，快速定位/直达底部滚动条流畅，不卡顿。
 - [ ] 多歌单/大曲目量反复进出不出现明显内存暴涨或重复反序列化卡顿。
 
@@ -98,3 +98,4 @@
 | `v1.1.7` | R2：任意进度点击上一曲仍受 5s 重播阈值限制；R3：全音源不可播时未统一提示并覆盖全模式自动跳下一曲/末尾停播；R4：单源顺序试错与超时残留导致起播偏慢 | `seekToPreviousOrReplay` 保留 5s 重播分支；全源失败与 4 模式（含 `SINGLE_LOOP`）自动跳切边界未闭环；主链路未启用多源并发竞速、请求级子 HTTP/定时器取消及连接池/缓冲/预读缓存启动优化 | `QueueNavigationTest.kt`、`PlaybackNavigationAdversarialTest.kt`、`MultiSourceRacingAndAutoSkipTest.kt`、`CoreProtocolTests.swift`、`PlayerAndRacingTests.swift` |
 | `v1.1.8` | R1：发现页网易云音乐榜单/歌单无法打开（`获取网易云歌单失败，请检查网络连接`）；R2：发现页切到 QQ/酷我音乐后点进相关歌单再返回，重置回网易云音乐且已加载列表丢失 | R1：`NetEaseProvider.getPlaylistDetail` 独占使用上游已返回 HTTP 502 的 `/api/linux/forward`，且 `fetchSongsByIds` 缺少 `eapi/v3/song/detail` 降级；R2：平台选择与歌单缓存未提升至根导航状态（`LxPureRoot` / `RootView`），离屏/重建后重置为默认 `wy` 并清空已加载歌单 | `DiscoverAndNetEaseRegressionTest.kt`、`PlayerAndRacingTests.swift` |
 | `v1.1.9` | R1：自定义音源管理页冗长说明影响观感且三入口尺寸不一致；R2：发现栏新增汽水音乐需隔离于搜索页并保证不支持源的优雅兜底 | R1：入口卡片未统一等宽等高布局约束；R2：新增 `MusicSource.SODA`（`soda`）仅暴露于发现栏（`DISCOVER_SUPPORTED_SOURCES` / `DiscoverState.supportedSources`），双端 `QishuiProvider` + `user-api-preload.js` 对齐并在关闭跨平台兜底时快速提示停播 | `QishuiDiscoverAndFallbackTest.kt`、`DiscoverAndNetEaseRegressionTest.kt`、`CoreProtocolTests.swift`、`PlayerAndRacingTests.swift` |
+| `v1.1.10` | 冷启动重进后随机模式（及顺序模式首曲）上一首按钮置灰且无法切歌，仅提示回到起点重播 | `QueueNavigator.canSkipPrevious` 在 `SHUFFLE` 仅判断 `shuffleCursor > 0`（冷启重置为 0）、`SEQUENTIAL` 在 `index == 0` 返回 `false`，且未提供双向循环导航；升级为 O(1) 取模循环导航 + 双向有界 Floyd/Fisher-Yates 随机洗牌牌堆，同时保持顺序播放自然播完末曲严格停播 | `QueueNavigationTest.kt`、`PlaybackNavigationAdversarialTest.kt`、`MultiSourceRacingAndAutoSkipTest.kt`、`CoreProtocolTests.swift`、`PlayerAndRacingTests.swift` |

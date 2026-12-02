@@ -218,10 +218,7 @@ struct FloatingMiniPlayer: View {
             let playButtonBg = lx.isDark ? Color.white.opacity(0.11) : lx.accentSoft
             let playButtonBorder = lx.isDark ? lx.hairline : lx.accent.opacity(0.22)
             let dividerColor = lx.isDark ? lx.hairline : lx.textPrimary.opacity(0.14)
-            let nextA11yLabel: String = {
-                if state.canSkipNext { return "下一首" }
-                return state.repeatMode == .sequential ? "下一首（已到队列末尾）" : "下一首（重新播放当前曲目）"
-            }()
+            let nextA11yLabel = state.canSkipNext ? "下一首" : "下一首（重新播放当前曲目）"
             let clampedDragOffset = min(max(dragOffsetX * 0.28, -48), 48)
 
             VStack(spacing: 0) {
@@ -460,21 +457,14 @@ struct AddToPlaylistSheetView: View {
     let track: Track
     let playlists: [UserPlaylist]
     let containedPlaylistIds: Set<Int64>
-    let customPlaylistCount: Int
-    let maxCustomPlaylists: Int
     let onSelectPlaylist: (UserPlaylist) -> Void
     let onCreateAndAdd: (String) -> Void
-    let onLimitReached: () -> Void
 
     @Environment(\.lxPalette) private var lx
     @Environment(\.dismiss) private var dismiss
     @State private var newName: String = ""
     @State private var showCreate = false
     @State private var hasSubmitted = false
-
-    private var isAtCustomLimit: Bool {
-        customPlaylistCount >= maxCustomPlaylists
-    }
 
     var body: some View {
         NavigationStack {
@@ -492,19 +482,7 @@ struct AddToPlaylistSheetView: View {
                     }
                     .listRowBackground(lx.surface)
 
-                    if isAtCustomLimit {
-                        Button {
-                            onLimitReached()
-                            dismiss()
-                        } label: {
-                            Label(
-                                "自建歌单已达上限 (\(customPlaylistCount)/\(maxCustomPlaylists))",
-                                systemImage: "exclamationmark.circle"
-                            )
-                            .foregroundColor(lx.textTertiary)
-                        }
-                        .listRowBackground(lx.surface)
-                    } else if showCreate {
+                    if showCreate {
                         HStack {
                             TextField("输入新歌单名称", text: $newName)
                                 .foregroundColor(lx.textPrimary)
@@ -525,7 +503,7 @@ struct AddToPlaylistSheetView: View {
                             showCreate = true
                         } label: {
                             Label(
-                                "新建歌单并加入 (\(customPlaylistCount)/\(maxCustomPlaylists))",
+                                "新建歌单并加入",
                                 systemImage: "plus.circle.fill"
                             )
                             .foregroundColor(lx.accent)
@@ -536,7 +514,7 @@ struct AddToPlaylistSheetView: View {
 
                 Section("选择歌单（含外部导入）") {
                     if playlists.isEmpty {
-                        Text("暂无歌单，点击上方新建（最多自建 \(maxCustomPlaylists) 个）")
+                        Text("暂无歌单，点击上方新建")
                             .foregroundColor(lx.textSecondary)
                             .listRowBackground(lx.surface)
                     } else {

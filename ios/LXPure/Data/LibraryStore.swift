@@ -12,32 +12,83 @@ private struct TrackIdOnly: Decodable, Sendable {
     let id: String
 }
 
+private struct CachedTrackIdSetEntry: Sendable {
+    let playlistId: Int64
+    let ids: Set<String>
+}
+
+private struct TrackIdScanResult: Sendable {
+    let matchedIds: Set<Int64>
+    let recentSets: [CachedTrackIdSetEntry]
+}
+
 enum CreatePlaylistResult: Equatable, Sendable {
-    case created(Int64)
+    case created(id: Int64, addedCount: Int, truncatedCount: Int)
     case limitReached(Int)
 }
 
 struct AddTracksResult: Equatable, Sendable {
     let addedCount: Int
     let duplicateCount: Int
+    let skippedLimitCount: Int
+
+    init(addedCount: Int, duplicateCount: Int, skippedLimitCount: Int = 0) {
+        self.addedCount = addedCount
+        self.duplicateCount = duplicateCount
+        self.skippedLimitCount = skippedLimitCount
+    }
 }
 
 @MainActor
 final class LibraryStore: ObservableObject {
-    nonisolated static let maxCustomPlaylists = 10
+    nonisolated static let maxTotalPlaylists = 200
+    nonisolated static let maxTracksPerPlaylist = 5_000
+    nonisolated static let maxPlaylistNameLength = 60
     nonisolated static let maxCachedTrackLists = 3
     nonisolated static let maxCachedTracksTotal = 3_000
+    nonisolated static let maxCachedTrackIdSets = 40
+    nonisolated static let maxCachedTrackIdsTotal = 60_000
 
     nonisolated static func isCustomPlaylist(sourceUrl: String?) -> Bool {
         (sourceUrl ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    nonisolated static func normalizePlaylistName(_ rawName: String) -> String {
+        let trimmed = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let capped = String(trimmed.prefix(maxPlaylistNameLength)).trimmingCharacters(in: .whitespacesAndNewlines)
+        return capped.isEmpty ? "未命名歌单" : capped
+    }
+
+    nonisolated static func planPlaylistTrackAdditions(
+        existingTrackIds: Set<String>,
+        tracksToAdd: [Track],
+        maxTracksPerPlaylist: Int = LibraryStore.maxTracksPerPlaylist
+    ) -> (accepted: [Track], duplicateCount: Int, skippedLimitCount: Int) {
+        var seen = existingTrackIds
+        var uniqueNew: [Track] = []
+        var duplicateCount = 0
+        for track in tracksToAdd {
+            if seen.insert(track.id).inserted {
+                uniqueNew.append(track)
+            } else {
+                duplicateCount += 1
+            }
+        }
+        let remainingCapacity = max(maxTracksPerPlaylist - existingTrackIds.count, 0)
+        if uniqueNew.count <= remainingCapacity {
+            return (uniqueNew, duplicateCount, 0)
+        }
+        let accepted = remainingCapacity == 0 ? [] : Array(uniqueNew.prefix(remainingCapacity))
+        let skippedLimit = uniqueNew.count - accepted.count
+        return (accepted, duplicateCount, skippedLimit)
     }
 
     var customPlaylistCount: Int {
         userPlaylists.filter { Self.isCustomPlaylist(sourceUrl: $0.sourceUrl) }.count
     }
 
-    var canCreateCustomPlaylist: Bool {
-        customPlaylistCount < Self.maxCustomPlaylists
+    var canCreatePlaylist: Bool {
+        userPlaylists.count < Self.maxTotalPlaylists
     }
 
     var cachedTrackListCount: Int {
@@ -52,6 +103,10 @@ final class LibraryStore: ObservableObject {
         playlistTrackIdsCache.count
     }
 
+    var cachedTrackIdsTotalCount: Int {
+        playlistTrackIdsCache.values.reduce(0) { $0 + $1.count }
+    }
+
     @Published private(set) var favorites: [Track] = []
     @Published private(set) var favoriteIds: Set<String> = []
     @Published private(set) var recentHistory: [Track] = []
@@ -64,6 +119,7 @@ final class LibraryStore: ObservableObject {
     private var playlistTracksCache: [Int64: [Track]] = [:]
     private var playlistTracksCacheOrder: [Int64] = []
     private var playlistTrackIdsCache: [Int64: Set<String>] = [:]
+    private var playlistTrackIdsCacheOrder: [Int64] = []
     private var savedUserApis: [UserApiSource] = []
     private var memoryWarningCancellable: AnyCancellable?
 
@@ -93,6 +149,7 @@ final class LibraryStore: ObservableObject {
         playlistTracksCache.removeAll(keepingCapacity: false)
         playlistTracksCacheOrder.removeAll(keepingCapacity: false)
         playlistTrackIdsCache.removeAll(keepingCapacity: false)
+        playlistTrackIdsCacheOrder.removeAll(keepingCapacity: false)
     }
 
     func flushPendingWrites() {
@@ -211,35 +268,34 @@ final class LibraryStore: ObservableObject {
         sourceUrl: String? = nil,
         tracks: [Track] = []
     ) -> CreatePlaylistResult {
-        if Self.isCustomPlaylist(sourceUrl: sourceUrl) && customPlaylistCount >= Self.maxCustomPlaylists {
-            return .limitReached(Self.maxCustomPlaylists)
+        if userPlaylists.count >= Self.maxTotalPlaylists {
+            return .limitReached(Self.maxTotalPlaylists)
         }
-        var seen = Set<String>()
-        let uniqueTracks = tracks.filter { seen.insert($0.id).inserted }
+        let planned = Self.planPlaylistTrackAdditions(existingTrackIds: [], tracksToAdd: tracks)
+        let acceptedTracks = planned.accepted
         let now = Int64(Date().timeIntervalSince1970 * 1000)
         let nextId = max((userPlaylists.map(\.id).max() ?? 0) + 1, now)
-        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         let explicitCover = coverUrl?.trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedCover = (explicitCover?.isEmpty == false)
             ? explicitCover
-            : uniqueTracks.first(where: { !($0.coverUrl?.isEmpty ?? true) })?.coverUrl
+            : acceptedTracks.first(where: { !($0.coverUrl?.isEmpty ?? true) })?.coverUrl
         let trimmedSource = sourceUrl?.trimmingCharacters(in: .whitespacesAndNewlines)
         let playlist = UserPlaylist(
             id: nextId,
-            name: trimmedName.isEmpty ? "未命名歌单" : trimmedName,
+            name: Self.normalizePlaylistName(name),
             coverUrl: resolvedCover,
             description: description,
             sourceUrl: (trimmedSource?.isEmpty == false) ? trimmedSource : nil,
-            trackCount: uniqueTracks.count,
+            trackCount: acceptedTracks.count,
             createdAt: now
         )
         userPlaylists.insert(playlist, at: 0)
-        cachePlaylistTracks(uniqueTracks, for: nextId)
+        cachePlaylistTracks(acceptedTracks, for: nextId)
         playlistTracksVersion &+= 1
         // Write track payload BEFORE index so an abrupt suspension never leaves an empty playlist with stale trackCount
-        writeJson(uniqueTracks, to: "playlist_\(nextId).json")
+        writeJson(acceptedTracks, to: "playlist_\(nextId).json")
         writeJson(userPlaylists, to: "playlists.json")
-        return .created(nextId)
+        return .created(id: nextId, addedCount: acceptedTracks.count, truncatedCount: planned.skippedLimitCount)
     }
 
     func cachedTracksIfLoaded(forPlaylistId playlistId: Int64) -> [Track]? {
@@ -325,10 +381,11 @@ final class LibraryStore: ObservableObject {
         var result = Set<Int64>()
         for plId in playlistIds {
             if let cachedIds = playlistTrackIdsCache[plId] {
+                touchTrackIdSetOrder(plId)
                 if cachedIds.contains(trackId) { result.insert(plId) }
             } else if let cachedTracks = playlistTracksCache[plId] {
                 let ids = Set(cachedTracks.map(\.id))
-                playlistTrackIdsCache[plId] = ids
+                cacheTrackIdSet(ids, for: plId)
                 if ids.contains(trackId) { result.insert(plId) }
             } else {
                 missing.append((plId, fileURL("playlist_\(plId).json")))
@@ -337,33 +394,60 @@ final class LibraryStore: ObservableObject {
         if missing.isEmpty { return result }
 
         let pendingReads = missing
+        let targetTrackId = trackId
+        let maxSets = Self.maxCachedTrackIdSets
+        let maxIdsTotal = Self.maxCachedTrackIdsTotal
         let queue = ioQueue
-        let decodedPairs: [(Int64, Set<String>)] = await withCheckedContinuation { cont in
+        let scanResult: TrackIdScanResult = await withCheckedContinuation { cont in
             queue.async {
-                var out: [(Int64, Set<String>)] = []
-                out.reserveCapacity(pendingReads.count)
+                var matchedIds = Set<Int64>()
+                var recentSets: [CachedTrackIdSetEntry] = []
+                var recentIdsTotal = 0
                 let decoder = JSONDecoder()
                 for (plId, url) in pendingReads {
-                    let ids: Set<String>
-                    if let data = try? Data(contentsOf: url),
-                       let minimal = try? decoder.decode([TrackIdOnly].self, from: data) {
-                        ids = Set(minimal.map(\.id))
-                    } else {
-                        ids = []
+                    let ids: Set<String> = autoreleasepool {
+                        guard let data = try? Data(contentsOf: url),
+                              let minimal = try? decoder.decode([TrackIdOnly].self, from: data) else {
+                            return []
+                        }
+                        return Set(minimal.map(\.id))
                     }
-                    out.append((plId, ids))
+                    if ids.contains(targetTrackId) {
+                        matchedIds.insert(plId)
+                    }
+                    recentSets.append(CachedTrackIdSetEntry(playlistId: plId, ids: ids))
+                    recentIdsTotal += ids.count
+                    while recentSets.count > 1 && (recentSets.count > maxSets || recentIdsTotal > maxIdsTotal) {
+                        let evicted = recentSets.removeFirst()
+                        recentIdsTotal -= evicted.ids.count
+                    }
                 }
-                cont.resume(returning: out)
+                cont.resume(returning: TrackIdScanResult(matchedIds: matchedIds, recentSets: recentSets))
             }
         }
-        for (plId, ids) in decodedPairs {
-            guard userPlaylists.contains(where: { $0.id == plId }) else { continue }
-            if playlistTrackIdsCache[plId] == nil {
-                playlistTrackIdsCache[plId] = ids
-            }
-            if let liveIds = playlistTrackIdsCache[plId], liveIds.contains(trackId) {
+        let livePlaylistIds = Set(userPlaylists.map(\.id))
+        result.formIntersection(livePlaylistIds)
+        for (plId, _) in pendingReads {
+            guard livePlaylistIds.contains(plId) else { continue }
+            if let liveIds = playlistTrackIdsCache[plId] {
+                touchTrackIdSetOrder(plId)
+                if liveIds.contains(trackId) {
+                    result.insert(plId)
+                }
+            } else if let liveTracks = playlistTracksCache[plId] {
+                let ids = Set(liveTracks.map(\.id))
+                cacheTrackIdSet(ids, for: plId)
+                if ids.contains(trackId) {
+                    result.insert(plId)
+                }
+            } else if scanResult.matchedIds.contains(plId) {
                 result.insert(plId)
             }
+        }
+        for entry in scanResult.recentSets {
+            guard livePlaylistIds.contains(entry.playlistId),
+                  playlistTrackIdsCache[entry.playlistId] == nil else { continue }
+            cacheTrackIdSet(entry.ids, for: entry.playlistId)
         }
         return result
     }
@@ -372,24 +456,27 @@ final class LibraryStore: ObservableObject {
         var result = Set<Int64>()
         for pl in userPlaylists {
             if let cachedIds = playlistTrackIdsCache[pl.id] {
+                touchTrackIdSetOrder(pl.id)
                 if cachedIds.contains(trackId) { result.insert(pl.id) }
                 continue
             }
             if let cachedTracks = playlistTracksCache[pl.id] {
                 let ids = Set(cachedTracks.map(\.id))
-                playlistTrackIdsCache[pl.id] = ids
+                cacheTrackIdSet(ids, for: pl.id)
                 if ids.contains(trackId) { result.insert(pl.id) }
                 continue
             }
-            let minimal: [TrackIdOnly] = readJson("playlist_\(pl.id).json") ?? []
-            let ids = Set(minimal.map(\.id))
-            playlistTrackIdsCache[pl.id] = ids
+            let ids: Set<String> = autoreleasepool {
+                let minimal: [TrackIdOnly] = readJson("playlist_\(pl.id).json") ?? []
+                return Set(minimal.map(\.id))
+            }
             if ids.contains(trackId) { result.insert(pl.id) }
+            cacheTrackIdSet(ids, for: pl.id)
         }
         return result
     }
 
-    /// Adds unique tracks to a playlist.
+    /// Adds unique tracks to a playlist up to `maxTracksPerPlaylist`.
     /// When `prepend` is true (default for manually adding songs from the player or track menu),
     /// newly added tracks appear at the very top of the playlist (#1).
     @discardableResult
@@ -399,22 +486,16 @@ final class LibraryStore: ObservableObject {
         prepend: Bool = true
     ) -> AddTracksResult {
         guard let idx = userPlaylists.firstIndex(where: { $0.id == playlistId }) else {
-            return AddTracksResult(addedCount: 0, duplicateCount: 0)
+            return AddTracksResult(addedCount: 0, duplicateCount: 0, skippedLimitCount: 0)
         }
         var existing = tracks(forPlaylistId: playlistId)
-        var existingIds = Set(existing.map(\.id))
-        var addedCount = 0
-        var duplicateCount = 0
-        var addedTracks: [Track] = []
-        for t in tracksToAdd {
-            if existingIds.insert(t.id).inserted {
-                addedTracks.append(t)
-                addedCount += 1
-            } else {
-                duplicateCount += 1
-            }
-        }
-        if addedCount > 0 {
+        let existingIds = Set(existing.map(\.id))
+        let planned = Self.planPlaylistTrackAdditions(
+            existingTrackIds: existingIds,
+            tracksToAdd: tracksToAdd
+        )
+        let addedTracks = planned.accepted
+        if !addedTracks.isEmpty {
             if prepend {
                 existing.insert(contentsOf: addedTracks, at: 0)
             } else {
@@ -431,7 +512,11 @@ final class LibraryStore: ObservableObject {
             }
             writeJson(userPlaylists, to: "playlists.json")
         }
-        return AddTracksResult(addedCount: addedCount, duplicateCount: duplicateCount)
+        return AddTracksResult(
+            addedCount: addedTracks.count,
+            duplicateCount: planned.duplicateCount,
+            skippedLimitCount: planned.skippedLimitCount
+        )
     }
 
     func removeTrack(trackId: String, fromPlaylistId playlistId: Int64) {
@@ -453,6 +538,7 @@ final class LibraryStore: ObservableObject {
         playlistTracksCache.removeValue(forKey: playlistId)
         playlistTracksCacheOrder.removeAll { $0 == playlistId }
         playlistTrackIdsCache.removeValue(forKey: playlistId)
+        playlistTrackIdsCacheOrder.removeAll { $0 == playlistId }
         playlistTracksVersion &+= 1
         writeJson(userPlaylists, to: "playlists.json")
         let url = fileURL("playlist_\(playlistId).json")
@@ -463,9 +549,9 @@ final class LibraryStore: ObservableObject {
 
     private func cachePlaylistTracks(_ tracks: [Track], for playlistId: Int64) {
         playlistTracksCache[playlistId] = tracks
-        playlistTrackIdsCache[playlistId] = Set(tracks.map(\.id))
         touchTrackCacheOrder(playlistId)
         enforceTrackCacheLimits()
+        cacheTrackIdSet(Set(tracks.map(\.id)), for: playlistId)
     }
 
     private func touchTrackCacheOrder(_ playlistId: Int64) {
@@ -481,6 +567,29 @@ final class LibraryStore: ObservableObject {
             let oldestId = playlistTracksCacheOrder.removeFirst()
             if let evicted = playlistTracksCache.removeValue(forKey: oldestId) {
                 totalTracks -= evicted.count
+            }
+        }
+    }
+
+    private func cacheTrackIdSet(_ ids: Set<String>, for playlistId: Int64) {
+        playlistTrackIdsCache[playlistId] = ids
+        touchTrackIdSetOrder(playlistId)
+        enforceTrackIdSetCacheLimits()
+    }
+
+    private func touchTrackIdSetOrder(_ playlistId: Int64) {
+        if playlistTrackIdsCacheOrder.last == playlistId { return }
+        playlistTrackIdsCacheOrder.removeAll { $0 == playlistId }
+        playlistTrackIdsCacheOrder.append(playlistId)
+    }
+
+    private func enforceTrackIdSetCacheLimits() {
+        var totalIds = playlistTrackIdsCache.values.reduce(0) { $0 + $1.count }
+        while playlistTrackIdsCacheOrder.count > 1 &&
+            (playlistTrackIdsCache.count > Self.maxCachedTrackIdSets || totalIds > Self.maxCachedTrackIdsTotal) {
+            let oldestId = playlistTrackIdsCacheOrder.removeFirst()
+            if let evicted = playlistTrackIdsCache.removeValue(forKey: oldestId) {
+                totalIds -= evicted.count
             }
         }
     }

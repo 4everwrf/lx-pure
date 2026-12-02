@@ -18,15 +18,18 @@ sealed class QueueNavigationOutcome {
  * Pure playback queue navigation state machine shared by MiniPlayer, FullPlayer,
  * MediaSession / lock-screen controls, and gapless preloading.
  *
- * Guarantees consistent behavior across all 4 playback modes:
- * - [RepeatMode.LIST_LOOP]: wraps around at both ends (`last -> 0`, `0 -> last`).
- * - [RepeatMode.SEQUENTIAL]: strict boundaries (`0` has no previous -> restart + toast;
- *   `last` has no next -> manual stay + toast, auto-advance stops cleanly at end).
- * - [RepeatMode.SHUFFLE]: Fisher-Yates no-repeat shuffle deck with bounded history so
- *   Previous steps back through actually played tracks, Next replays forward history before
- *   drawing new shuffled tracks, and cycle rollovers never repeat the current track back-to-back.
- * - [RepeatMode.SINGLE_LOOP]: auto-advance loops current track; manual Previous/Next switches
- *   tracks when `queueSize > 1`, or restarts current track when `queueSize == 1`.
+ * Implements circular doubly-linked navigation semantics over the existing O(1) indexed queue
+ * across all 4 playback modes (zero linked-node GC overhead, zero session-store schema changes):
+ * - [RepeatMode.LIST_LOOP]: wraps around at both ends (`last -> 0`, `0 -> last`) for both manual
+ *   and automatic navigation.
+ * - [RepeatMode.SEQUENTIAL]: manual Previous/Next wraps around circularly (`0 -> last`, `last -> 0`)
+ *   when `queueSize > 1`, while automatic end-of-track advance stops cleanly at the last track.
+ * - [RepeatMode.SHUFFLE]: bounded bidirectional Fisher-Yates shuffle deck so Previous steps back
+ *   through actually played tracks first and, upon reaching the start (e.g. right after cold-start
+ *   restoration or exhausting history), lazily prepends a fresh no-repeat random batch ending
+ *   with a track != current; Next replays forward history before drawing new shuffled cycles.
+ * - [RepeatMode.SINGLE_LOOP]: auto-advance loops current track; manual Previous/Next wraps
+ *   around circularly when `queueSize > 1`.
  */
 class QueueNavigator(
     private val random: Random = Random.Default
@@ -163,6 +166,7 @@ class QueueNavigator(
             buildFreshShuffleTimeline(newQueueSize, newCurrentIndex)
         }
         placePlayNextInShuffle(insertedIndex)
+        trimForwardIfNeeded(newQueueSize)
     }
 
     fun onTrackAppendedToQueue(
@@ -185,12 +189,15 @@ class QueueNavigator(
             buildFreshShuffleTimeline(newQueueSize, currentIndex)
             return
         }
-        val insertPos = if (shuffleCursor + 1 >= shuffleTimeline.size) {
-            shuffleTimeline.size
+        val maxAhead = maxOf(newQueueSize, MAX_SHUFFLE_HISTORY_BEHIND)
+        val upperBound = minOf(shuffleTimeline.size, shuffleCursor + maxAhead)
+        val insertPos = if (shuffleCursor + 1 >= upperBound) {
+            upperBound
         } else {
-            random.nextInt(shuffleCursor + 1, shuffleTimeline.size + 1)
+            random.nextInt(shuffleCursor + 1, upperBound + 1)
         }
         shuffleTimeline.add(insertPos, appendedIndex)
+        trimForwardIfNeeded(newQueueSize)
     }
 
     fun onTrackRemovedFromQueue(
@@ -260,25 +267,15 @@ class QueueNavigator(
             collapseAdjacentDuplicates()
             trimHistoryIfNeeded()
         }
+        trimForwardIfNeeded(newQueueSize)
     }
 
-    fun canSkipPrevious(queueSize: Int, currentIndex: Int, mode: RepeatMode): Boolean {
-        if (queueSize <= 1 || currentIndex !in 0 until queueSize) return false
-        return when (mode) {
-            RepeatMode.SEQUENTIAL -> currentIndex > 0
-            RepeatMode.SHUFFLE -> isShuffleTimelineValid(queueSize) &&
-                shuffleTimeline[shuffleCursor] == currentIndex &&
-                shuffleCursor > 0
-            RepeatMode.LIST_LOOP, RepeatMode.SINGLE_LOOP -> true
-        }
+    fun canSkipPrevious(queueSize: Int, currentIndex: Int, @Suppress("UNUSED_PARAMETER") mode: RepeatMode): Boolean {
+        return queueSize > 1 && currentIndex in 0 until queueSize
     }
 
-    fun canSkipNext(queueSize: Int, currentIndex: Int, mode: RepeatMode): Boolean {
-        if (queueSize <= 1 || currentIndex !in 0 until queueSize) return false
-        return when (mode) {
-            RepeatMode.SEQUENTIAL -> currentIndex < queueSize - 1
-            RepeatMode.SHUFFLE, RepeatMode.LIST_LOOP, RepeatMode.SINGLE_LOOP -> true
-        }
+    fun canSkipNext(queueSize: Int, currentIndex: Int, @Suppress("UNUSED_PARAMETER") mode: RepeatMode): Boolean {
+        return queueSize > 1 && currentIndex in 0 until queueSize
     }
 
     fun willAutoAdvanceOnEnd(queueSize: Int, currentIndex: Int, mode: RepeatMode): Boolean {
@@ -318,17 +315,13 @@ class QueueNavigator(
         }
 
         if (queueSize == 1) {
-            return when (mode) {
-                RepeatMode.SEQUENTIAL -> if (isAutoAdvance) {
+            return when {
+                isAutoAdvance && mode == RepeatMode.SEQUENTIAL ->
                     QueueNavigationOutcome.StopAtEnd("顺序播放已结束")
-                } else {
-                    QueueNavigationOutcome.StayAtBoundary("已是最后一首")
-                }
-                RepeatMode.SINGLE_LOOP, RepeatMode.LIST_LOOP, RepeatMode.SHUFFLE -> if (isAutoAdvance) {
+                isAutoAdvance ->
                     QueueNavigationOutcome.RestartCurrent(null)
-                } else {
+                else ->
                     QueueNavigationOutcome.RestartCurrent("当前队列仅 1 首，已重新播放")
-                }
             }
         }
 
@@ -339,7 +332,7 @@ class QueueNavigator(
                 } else if (isAutoAdvance) {
                     QueueNavigationOutcome.StopAtEnd("顺序播放已结束")
                 } else {
-                    QueueNavigationOutcome.StayAtBoundary("已是最后一首")
+                    QueueNavigationOutcome.SwitchTo(0)
                 }
             }
             RepeatMode.LIST_LOOP -> {
@@ -377,33 +370,22 @@ class QueueNavigator(
         }
 
         if (queueSize == 1) {
-            val msg = if (mode == RepeatMode.SEQUENTIAL) {
-                "已是第一首，已重新播放"
-            } else {
-                "当前队列仅 1 首，已重新播放"
-            }
-            return QueueNavigationOutcome.RestartCurrent(msg)
+            return QueueNavigationOutcome.RestartCurrent("当前队列仅 1 首，已重新播放")
         }
 
         return when (mode) {
-            RepeatMode.SEQUENTIAL -> {
-                if (currentIndex > 0) {
-                    QueueNavigationOutcome.SwitchTo(currentIndex - 1)
-                } else {
-                    QueueNavigationOutcome.RestartCurrent("已是第一首，已重新播放")
-                }
-            }
-            RepeatMode.LIST_LOOP, RepeatMode.SINGLE_LOOP -> {
+            RepeatMode.SEQUENTIAL, RepeatMode.LIST_LOOP, RepeatMode.SINGLE_LOOP -> {
                 val prevIdx = if (currentIndex <= 0) queueSize - 1 else currentIndex - 1
                 QueueNavigationOutcome.SwitchTo(prevIdx)
             }
             RepeatMode.SHUFFLE -> {
-                ensureShuffleTimeline(queueSize, currentIndex)
+                ensurePreviousShuffleItem(queueSize, currentIndex)
                 if (shuffleCursor > 0) {
                     shuffleCursor--
+                    trimForwardIfNeeded(queueSize)
                     QueueNavigationOutcome.SwitchTo(shuffleTimeline[shuffleCursor])
                 } else {
-                    QueueNavigationOutcome.RestartCurrent("已回到随机播放起点，已重新播放")
+                    QueueNavigationOutcome.RestartCurrent("当前队列仅 1 首，已重新播放")
                 }
             }
         }
@@ -432,6 +414,16 @@ class QueueNavigator(
         }
     }
 
+    private fun ensurePreviousShuffleItem(queueSize: Int, currentIndex: Int) {
+        ensureShuffleTimeline(queueSize, currentIndex)
+        if (queueSize <= 1) return
+        if (shuffleCursor <= 0) {
+            val prevBatch = buildPreviousShuffleBatch(queueSize, excludeLast = currentIndex)
+            shuffleTimeline.addAll(0, prevBatch)
+            shuffleCursor += prevBatch.size
+        }
+    }
+
     private fun buildFreshShuffleTimeline(queueSize: Int, startIndex: Int) {
         shuffleTimeline.clear()
         shuffleTimeline.add(startIndex)
@@ -442,15 +434,53 @@ class QueueNavigator(
     }
 
     /**
+     * Builds a bounded no-repeat backward shuffle batch of size `min(queueSize, MAX_SHUFFLE_HISTORY_BEHIND + 1)`
+     * whose last element is guaranteed to differ from [excludeLast].
+     * - For `queueSize <= MAX_SHUFFLE_HISTORY_BEHIND + 1`: full Fisher-Yates permutation of the entire queue.
+     * - For larger queues: Robert Floyd's O(k) deterministic uniform sampling without replacement + Fisher-Yates
+     *   shuffle, avoiding O(N) allocation when only `k = 201` backward history slots are retained.
+     */
+    private fun buildPreviousShuffleBatch(queueSize: Int, excludeLast: Int): List<Int> {
+        val batchSize = minOf(queueSize, MAX_SHUFFLE_HISTORY_BEHIND + 1)
+        if (batchSize == queueSize) {
+            return buildShuffledCycle(queueSize, excludeLast = excludeLast)
+        }
+        val chosen = LinkedHashSet<Int>(batchSize * 2)
+        for (j in (queueSize - batchSize) until queueSize) {
+            val t = random.nextInt(j + 1)
+            if (!chosen.add(t)) {
+                chosen.add(j)
+            }
+        }
+        val list = ArrayList(chosen)
+        for (i in list.lastIndex downTo 1) {
+            val j = random.nextInt(i + 1)
+            val tmp = list[i]
+            list[i] = list[j]
+            list[j] = tmp
+        }
+        if (list.size > 1 && list[list.lastIndex] == excludeLast) {
+            val swapIdx = random.nextInt(0, list.lastIndex)
+            val tmp = list[list.lastIndex]
+            list[list.lastIndex] = list[swapIdx]
+            list[swapIdx] = tmp
+        }
+        return list
+    }
+
+    /**
      * Generates a Fisher-Yates permutation of `0 until queueSize`.
      * - When [excludeIndex] is set, omits that index (used for the remainder of the initial cycle).
      * - When [excludeFirst] is set (for full subsequent cycles), guarantees the cycle's first
      *   track never repeats [excludeFirst] back-to-back.
+     * - When [excludeLast] is set (for full backward cycles), guarantees the cycle's last
+     *   track never repeats [excludeLast] back-to-back.
      */
     private fun buildShuffledCycle(
         queueSize: Int,
         excludeIndex: Int? = null,
-        excludeFirst: Int? = null
+        excludeFirst: Int? = null,
+        excludeLast: Int? = null
     ): List<Int> {
         val list = ArrayList<Int>(queueSize)
         for (i in 0 until queueSize) {
@@ -466,6 +496,12 @@ class QueueNavigator(
             val swapIdx = random.nextInt(1, list.size)
             val tmp = list[0]
             list[0] = list[swapIdx]
+            list[swapIdx] = tmp
+        }
+        if (excludeLast != null && list.size > 1 && list[list.lastIndex] == excludeLast) {
+            val swapIdx = random.nextInt(0, list.lastIndex)
+            val tmp = list[list.lastIndex]
+            list[list.lastIndex] = list[swapIdx]
             list[swapIdx] = tmp
         }
         return list
@@ -508,6 +544,14 @@ class QueueNavigator(
             val trimCount = shuffleCursor - MAX_SHUFFLE_HISTORY_BEHIND
             shuffleTimeline.subList(0, trimCount).clear()
             shuffleCursor -= trimCount
+        }
+    }
+
+    private fun trimForwardIfNeeded(queueSize: Int) {
+        val maxAhead = maxOf(queueSize, MAX_SHUFFLE_HISTORY_BEHIND)
+        val maxAllowedSize = shuffleCursor + 1 + maxAhead
+        if (shuffleTimeline.size > maxAllowedSize) {
+            shuffleTimeline.subList(maxAllowedSize, shuffleTimeline.size).clear()
         }
     }
 }

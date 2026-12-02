@@ -406,11 +406,12 @@ struct RootView: View {
                         )
                     },
                     onCreatePlaylist: { name in
-                        switch libraryStore.createPlaylist(name: name) {
+                        let normalizedName = LibraryStore.normalizePlaylistName(name)
+                        switch libraryStore.createPlaylist(name: normalizedName) {
                         case .created:
-                            showToast("已创建歌单《\(name)》")
+                            showToast("已创建歌单《\(normalizedName)》")
                         case .limitReached(let limit):
-                            showToast("最多支持自建 \(limit) 个歌单，请先删除不需要的歌单")
+                            showToast("歌单总数已达上限（\(limit) 个），请先删除不需要的歌单")
                         }
                     },
                     onImportExternalPlaylist: { input in
@@ -420,9 +421,6 @@ struct RootView: View {
                         libraryStore.deletePlaylist(id: pl.id)
                         path.removeAll { $0 == .userPlaylist(pl.id) }
                         showToast("已删除歌单《\(pl.name)》")
-                    },
-                    onPlaylistLimitReached: {
-                        showToast("最多支持自建 \(LibraryStore.maxCustomPlaylists) 个歌单，请先删除不需要的歌单")
                     }
                 )
                 .opacity(activeTab == .library ? 1 : 0)
@@ -891,20 +889,32 @@ struct RootView: View {
 
     private func importExternalPlaylist(_ rawInput: String) {
         guard !isImportingPlaylist else { return }
+        guard libraryStore.canCreatePlaylist else {
+            showToast("歌单总数已达上限（\(LibraryStore.maxTotalPlaylists) 个），请先删除不需要的歌单")
+            return
+        }
         isImportingPlaylist = true
         Task {
             defer { isImportingPlaylist = false }
             let res = await container.musicAggregator.importExternalPlaylist(rawInput: rawInput)
             switch res {
             case .success(let detail):
-                _ = libraryStore.createPlaylist(
-                    name: detail.playlist.name,
+                let displayName = LibraryStore.normalizePlaylistName(detail.playlist.name)
+                switch libraryStore.createPlaylist(
+                    name: displayName,
                     description: detail.playlist.description,
                     coverUrl: detail.playlist.coverUrl,
                     sourceUrl: rawInput,
                     tracks: detail.tracks
-                )
-                showToast("已导入歌单《\(detail.playlist.name)》（\(detail.tracks.count) 首）")
+                ) {
+                case .created(_, let addedCount, let truncatedCount):
+                    let suffix = truncatedCount > 0
+                        ? "，已按单歌单 \(LibraryStore.maxTracksPerPlaylist) 首上限截断"
+                        : ""
+                    showToast("已导入歌单《\(displayName)》（\(addedCount) 首\(suffix)）")
+                case .limitReached(let limit):
+                    showToast("歌单总数已达上限（\(limit) 个），请先删除不需要的歌单")
+                }
             case .failure(let err):
                 showToast("导入歌单失败：\(err.localizedDescription)")
             }
@@ -928,20 +938,22 @@ struct RootView: View {
                 let res = libraryStore.addTracks([track], toPlaylistId: pl.id)
                 if res.addedCount > 0 {
                     showToast("已添加到《\(pl.name)》")
-                } else {
+                } else if res.duplicateCount > 0 {
                     showToast("《\(track.title)》已在《\(pl.name)》中")
+                } else if res.skippedLimitCount > 0 {
+                    showToast("歌单《\(pl.name)》已达单歌单 \(LibraryStore.maxTracksPerPlaylist) 首上限")
+                } else {
+                    showToast("未找到目标歌单")
                 }
             },
             onCreateAndAdd: { name in
-                switch libraryStore.createPlaylist(name: name, tracks: [track]) {
+                let normalizedName = LibraryStore.normalizePlaylistName(name)
+                switch libraryStore.createPlaylist(name: normalizedName, tracks: [track]) {
                 case .created:
-                    showToast("已创建歌单《\(name)》并加入")
+                    showToast("已创建歌单《\(normalizedName)》并加入")
                 case .limitReached(let limit):
-                    showToast("最多支持自建 \(limit) 个歌单，请先删除不需要的歌单")
+                    showToast("歌单总数已达上限（\(limit) 个），请先删除不需要的歌单")
                 }
-            },
-            onLimitReached: {
-                showToast("最多支持自建 \(LibraryStore.maxCustomPlaylists) 个歌单，请先删除不需要的歌单")
             }
         )
         .environment(\.lxPalette, effectivePalette)
@@ -951,18 +963,24 @@ struct RootView: View {
 
     private func saveOnlinePlaylistToLibrary(_ detail: PlaylistDetailResult) {
         let sourceKey = "\(detail.playlist.source.code):\(detail.playlist.id)"
+        let displayName = LibraryStore.normalizePlaylistName(detail.playlist.name)
         if libraryStore.userPlaylists.contains(where: { $0.sourceUrl == sourceKey }) {
-            showToast("《\(detail.playlist.name)》已在我的歌单中")
+            showToast("《\(displayName)》已在我的歌单中")
             return
         }
-        _ = libraryStore.createPlaylist(
-            name: detail.playlist.name,
+        switch libraryStore.createPlaylist(
+            name: displayName,
             description: detail.playlist.description,
             coverUrl: detail.playlist.coverUrl,
             sourceUrl: sourceKey,
             tracks: detail.tracks
-        )
-        showToast("已收藏《\(detail.playlist.name)》到我的歌单")
+        ) {
+        case .created(_, let addedCount, let truncatedCount):
+            let note = truncatedCount > 0 ? "（已保留前 \(addedCount) 首）" : ""
+            showToast("已收藏《\(displayName)》到我的歌单\(note)")
+        case .limitReached(let limit):
+            showToast("歌单总数已达上限（\(limit) 个），请先删除不需要的歌单")
+        }
     }
 
     private func applyWindowInterfaceStyle(_ mode: ThemeMode) {
@@ -1063,7 +1081,6 @@ private struct AddToPlaylistSheetHost: View {
     @ObservedObject var libraryStore: LibraryStore
     let onSelectPlaylist: (UserPlaylist) -> Void
     let onCreateAndAdd: (String) -> Void
-    let onLimitReached: () -> Void
 
     @State private var containedIds: Set<Int64>?
 
@@ -1074,11 +1091,8 @@ private struct AddToPlaylistSheetHost: View {
             track: track,
             playlists: libraryStore.userPlaylists,
             containedPlaylistIds: displayedContained,
-            customPlaylistCount: libraryStore.customPlaylistCount,
-            maxCustomPlaylists: LibraryStore.maxCustomPlaylists,
             onSelectPlaylist: onSelectPlaylist,
-            onCreateAndAdd: onCreateAndAdd,
-            onLimitReached: onLimitReached
+            onCreateAndAdd: onCreateAndAdd
         )
         .task(id: "\(track.id)_\(libraryStore.playlistTracksVersion)") {
             let ids = await libraryStore.playlistIdsContainingAsync(trackId: track.id)

@@ -32,27 +32,27 @@ class QueueNavigationTest {
     }
 
     @Test
-    fun sequentialModeBoundariesAndAutoAdvance() {
+    fun sequentialModeCircularManualWrapAndAutoStopAtEnd() {
         val nav = QueueNavigator(Random(42))
         nav.onQueueReplaced(queueSize = 3, startIndex = 0, mode = RepeatMode.SEQUENTIAL)
 
-        // At index 0: no previous, has next
-        assertFalse(nav.canSkipPrevious(3, 0, RepeatMode.SEQUENTIAL))
+        // At index 0: circular manual Previous wraps to last track (index 2), Next goes to 1
+        assertTrue(nav.canSkipPrevious(3, 0, RepeatMode.SEQUENTIAL))
         assertTrue(nav.canSkipNext(3, 0, RepeatMode.SEQUENTIAL))
         assertTrue(nav.willAutoAdvanceOnEnd(3, 0, RepeatMode.SEQUENTIAL))
         assertEquals(1, nav.peekNextIndexForAutoAdvance(3, 0, RepeatMode.SEQUENTIAL))
 
-        // Previous at index 0: always restarts with boundary toast regardless of playback progress
+        // Previous at index 0 always wraps circularly to last track regardless of playback progress
         assertEquals(
-            QueueNavigationOutcome.RestartCurrent("已是第一首，已重新播放"),
+            QueueNavigationOutcome.SwitchTo(2),
             nav.navigatePrevious(3, 0, RepeatMode.SEQUENTIAL, positionMs = 5_001L)
         )
         assertEquals(
-            QueueNavigationOutcome.RestartCurrent("已是第一首，已重新播放"),
+            QueueNavigationOutcome.SwitchTo(2),
             nav.navigatePrevious(3, 0, RepeatMode.SEQUENTIAL, positionMs = 5_000L)
         )
         assertEquals(
-            QueueNavigationOutcome.RestartCurrent("已是第一首，已重新播放"),
+            QueueNavigationOutcome.SwitchTo(2),
             nav.navigatePrevious(3, 0, RepeatMode.SEQUENTIAL, positionMs = 0L)
         )
 
@@ -76,14 +76,14 @@ class QueueNavigationTest {
             nav.navigateNext(3, 1, RepeatMode.SEQUENTIAL, isAutoAdvance = true)
         )
 
-        // At last track (index 2): no next, manual stays, auto-advance stops cleanly
+        // At last track (index 2): manual Next wraps circularly to 0, while auto-advance STILL stops cleanly!
         assertTrue(nav.canSkipPrevious(3, 2, RepeatMode.SEQUENTIAL))
-        assertFalse(nav.canSkipNext(3, 2, RepeatMode.SEQUENTIAL))
+        assertTrue(nav.canSkipNext(3, 2, RepeatMode.SEQUENTIAL))
         assertFalse(nav.willAutoAdvanceOnEnd(3, 2, RepeatMode.SEQUENTIAL))
         assertNull(nav.peekNextIndexForAutoAdvance(3, 2, RepeatMode.SEQUENTIAL))
 
         assertEquals(
-            QueueNavigationOutcome.StayAtBoundary("已是最后一首"),
+            QueueNavigationOutcome.SwitchTo(0),
             nav.navigateNext(3, 2, RepeatMode.SEQUENTIAL, isAutoAdvance = false)
         )
         assertEquals(
@@ -152,29 +152,23 @@ class QueueNavigationTest {
             assertNull("peek for $mode", nav.peekNextIndexForAutoAdvance(1, 0, mode))
             assertEquals(mode != RepeatMode.SEQUENTIAL, nav.willAutoAdvanceOnEnd(1, 0, mode))
 
-            // Previous always restarts with boundary message when queue has 1 track, regardless of position
+            // Previous always restarts with single-track message when queue has 1 track, regardless of position
             val prevOutcomeOver5s = nav.navigatePrevious(1, 0, mode, positionMs = 12_000L)
-            assertTrue(prevOutcomeOver5s is QueueNavigationOutcome.RestartCurrent)
-            assertTrue((prevOutcomeOver5s as QueueNavigationOutcome.RestartCurrent).message != null)
+            assertEquals(QueueNavigationOutcome.RestartCurrent("当前队列仅 1 首，已重新播放"), prevOutcomeOver5s)
             val prevOutcome = nav.navigatePrevious(1, 0, mode, positionMs = 1_000L)
-            assertTrue(prevOutcome is QueueNavigationOutcome.RestartCurrent)
-            assertTrue((prevOutcome as QueueNavigationOutcome.RestartCurrent).message != null)
+            assertEquals(QueueNavigationOutcome.RestartCurrent("当前队列仅 1 首，已重新播放"), prevOutcome)
 
             // Next manual & auto
+            assertEquals(
+                QueueNavigationOutcome.RestartCurrent("当前队列仅 1 首，已重新播放"),
+                nav.navigateNext(1, 0, mode, isAutoAdvance = false)
+            )
             if (mode == RepeatMode.SEQUENTIAL) {
-                assertEquals(
-                    QueueNavigationOutcome.StayAtBoundary("已是最后一首"),
-                    nav.navigateNext(1, 0, mode, isAutoAdvance = false)
-                )
                 assertEquals(
                     QueueNavigationOutcome.StopAtEnd("顺序播放已结束"),
                     nav.navigateNext(1, 0, mode, isAutoAdvance = true)
                 )
             } else {
-                assertEquals(
-                    QueueNavigationOutcome.RestartCurrent("当前队列仅 1 首，已重新播放"),
-                    nav.navigateNext(1, 0, mode, isAutoAdvance = false)
-                )
                 assertEquals(
                     QueueNavigationOutcome.RestartCurrent(null),
                     nav.navigateNext(1, 0, mode, isAutoAdvance = true)
@@ -190,12 +184,21 @@ class QueueNavigationTest {
         var cur = 2
         nav.onQueueReplaced(queueSize = queueSize, startIndex = cur, mode = RepeatMode.SHUFFLE)
 
-        // Start of shuffle: cannot skip previous yet, can skip next
-        assertFalse(nav.canSkipPrevious(queueSize, cur, RepeatMode.SHUFFLE))
+        // Start of shuffle (e.g. fresh start or cold-start): BOTH Previous and Next are enabled!
+        assertTrue(nav.canSkipPrevious(queueSize, cur, RepeatMode.SHUFFLE))
         assertTrue(nav.canSkipNext(queueSize, cur, RepeatMode.SHUFFLE))
+        assertEquals(0, nav.shuffleHistoryDepth)
+
+        // Pressing Previous at cursor 0 lazily prepends a random non-repeating cycle ending != cur,
+        // and pressing Next returns deterministically back to cur without disturbing the upcoming cycle.
+        val prevAtStart = nav.navigatePrevious(queueSize, cur, RepeatMode.SHUFFLE, positionMs = 0L)
+        assertTrue(prevAtStart is QueueNavigationOutcome.SwitchTo)
+        val prevIdx = (prevAtStart as QueueNavigationOutcome.SwitchTo).targetIndex
+        assertNotEquals("Previous at shuffle origin must pick a different track", cur, prevIdx)
         assertEquals(
-            QueueNavigationOutcome.RestartCurrent("已回到随机播放起点，已重新播放"),
-            nav.navigatePrevious(queueSize, cur, RepeatMode.SHUFFLE, positionMs = 0L)
+            "Next immediately after origin Previous must return to start track",
+            QueueNavigationOutcome.SwitchTo(cur),
+            nav.navigateNext(queueSize, prevIdx, RepeatMode.SHUFFLE, isAutoAdvance = false)
         )
 
         // First full cycle visits every index 0..7 exactly once without repeats
@@ -248,6 +251,60 @@ class QueueNavigationTest {
     }
 
     @Test
+    fun coldStartRestoredSessionCircularPreviousAcrossAllModesAndLargeQueue() {
+        val nav = QueueNavigator(Random(20261128))
+
+        // 1. Cold start at non-first track (index 37 of 500) AND index 0 of 500 across all 4 modes
+        for (mode in RepeatMode.entries) {
+            for (startIdx in listOf(0, 37, 499)) {
+                nav.onQueueReplaced(queueSize = 500, startIndex = startIdx, mode = mode)
+                assertTrue("Cold start mode=$mode idx=$startIdx must enable Previous", nav.canSkipPrevious(500, startIdx, mode))
+                assertTrue("Cold start mode=$mode idx=$startIdx must enable Next", nav.canSkipNext(500, startIdx, mode))
+
+                val prevOut = nav.navigatePrevious(500, startIdx, mode, positionMs = 45_000L)
+                assertTrue("Cold start Previous must switch track for mode=$mode idx=$startIdx", prevOut is QueueNavigationOutcome.SwitchTo)
+                val prevIdx = (prevOut as QueueNavigationOutcome.SwitchTo).targetIndex
+                assertNotEquals("Previous track must differ from current", startIdx, prevIdx)
+                assertTrue(prevIdx in 0 until 500)
+
+                if (mode != RepeatMode.SHUFFLE) {
+                    val expected = if (startIdx == 0) 499 else startIdx - 1
+                    assertEquals(expected, prevIdx)
+                } else {
+                    // Returning via Next immediately restores the exact cold-start track
+                    assertEquals(
+                        QueueNavigationOutcome.SwitchTo(startIdx),
+                        nav.navigateNext(500, prevIdx, RepeatMode.SHUFFLE, isAutoAdvance = false)
+                    )
+                }
+            }
+        }
+
+        // 2. Large queue (> 201 tracks) continuous backward shuffle exercises Floyd O(k) sampler
+        val largeSize = 500
+        var cur = 37
+        nav.onQueueReplaced(queueSize = largeSize, startIndex = cur, mode = RepeatMode.SHUFFLE)
+        val firstBatchVisited = mutableListOf<Int>()
+        repeat(250) { step ->
+            val out = nav.navigatePrevious(largeSize, cur, RepeatMode.SHUFFLE, positionMs = 0L)
+            assertTrue(out is QueueNavigationOutcome.SwitchTo)
+            val prevIdx = (out as QueueNavigationOutcome.SwitchTo).targetIndex
+            assertNotEquals("No adjacent repeat at backward step $step", cur, prevIdx)
+            assertTrue(prevIdx in 0 until largeSize)
+            assertTrue(nav.shuffleHistoryDepth <= QueueNavigator.MAX_SHUFFLE_HISTORY_BEHIND)
+            cur = prevIdx
+            if (step < QueueNavigator.MAX_SHUFFLE_HISTORY_BEHIND + 1) {
+                firstBatchVisited.add(cur)
+            }
+        }
+        assertEquals(
+            "First 201 backward shuffle draws on 500-track queue must be strictly distinct",
+            QueueNavigator.MAX_SHUFFLE_HISTORY_BEHIND + 1,
+            firstBatchVisited.toSet().size
+        )
+    }
+
+    @Test
     fun shuffleQueueMutationsPlayNextAppendRemoveAndManualSelect() {
         val nav = QueueNavigator(Random(2026))
         // Queue [0, 1, 2, 3, 4], start at 0, advance once so history = [0, X]
@@ -286,10 +343,12 @@ class QueueNavigationTest {
         val freshNav = QueueNavigator(Random(77))
         freshNav.onQueueReplaced(queueSize = 3, startIndex = 0, mode = RepeatMode.SHUFFLE)
         freshNav.onTrackRemovedFromQueue(removedIndex = 0, newCurrentIndex = 0, newQueueSize = 2, mode = RepeatMode.SHUFFLE)
-        assertFalse(
+        assertEquals(
             "Removing cursor 0 track must not fabricate previous history",
-            freshNav.canSkipPrevious(2, 0, RepeatMode.SHUFFLE)
+            0,
+            freshNav.shuffleHistoryDepth
         )
+        assertTrue(freshNav.canSkipPrevious(2, 0, RepeatMode.SHUFFLE))
         assertEquals(
             QueueNavigationOutcome.SwitchTo(1),
             freshNav.navigateNext(2, 0, RepeatMode.SHUFFLE, false)

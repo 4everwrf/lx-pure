@@ -292,11 +292,7 @@ struct FullPlayerView: View {
                                     .foregroundColor(state.canSkipNext ? .white : .white.opacity(0.44))
                                     .frame(width: 50, height: 50)
                             }
-                            .accessibilityLabel(
-                                state.canSkipNext
-                                    ? "下一首"
-                                    : (state.repeatMode == .sequential ? "下一首（已到队列末尾）" : "下一首（重新播放当前曲目）")
-                            )
+                            .accessibilityLabel(state.canSkipNext ? "下一首" : "下一首（重新播放当前曲目）")
 
                             Spacer()
 

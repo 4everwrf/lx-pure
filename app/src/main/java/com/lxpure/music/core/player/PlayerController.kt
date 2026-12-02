@@ -576,6 +576,7 @@ class PlayerController(
                     Player.REPEAT_MODE_OFF
                 }
                 mediaController = controller
+                PlaybackService.refreshAvailableCommands()
                 controller
             } catch (ce: CancellationException) {
                 MediaController.releaseFuture(future)

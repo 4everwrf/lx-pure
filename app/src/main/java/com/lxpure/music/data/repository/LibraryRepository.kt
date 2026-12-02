@@ -19,27 +19,37 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 
 sealed class CreatePlaylistResult {
-    data class Created(val playlistId: Long) : CreatePlaylistResult()
+    data class Created(
+        val playlistId: Long,
+        val addedTrackCount: Int = 0,
+        val truncatedTrackCount: Int = 0
+    ) : CreatePlaylistResult()
     data class LimitReached(val maxAllowed: Int) : CreatePlaylistResult()
 }
 
 data class AddTracksResult(
     val addedCount: Int,
-    val duplicateCount: Int
+    val duplicateCount: Int,
+    val skippedLimitCount: Int = 0
 )
 
 class LibraryRepository(private val db: AppDatabase) {
 
     companion object {
-        const val MAX_CUSTOM_PLAYLISTS = 10
+        const val MAX_TOTAL_PLAYLISTS = 200
+        const val MAX_TRACKS_PER_PLAYLIST = 5_000
+        const val MAX_PLAYLIST_NAME_LENGTH = 60
 
         fun isCustomPlaylist(sourceUrl: String?): Boolean = sourceUrl.isNullOrBlank()
 
         fun customPlaylistCount(playlists: List<UserPlaylist>): Int =
             playlists.count { isCustomPlaylist(it.sourceUrl) }
 
-        fun canCreateCustomPlaylist(playlists: List<UserPlaylist>): Boolean =
-            customPlaylistCount(playlists) < MAX_CUSTOM_PLAYLISTS
+        fun canCreatePlaylist(playlists: List<UserPlaylist>): Boolean =
+            playlists.size < MAX_TOTAL_PLAYLISTS
+
+        fun normalizePlaylistName(rawName: String): String =
+            rawName.trim().take(MAX_PLAYLIST_NAME_LENGTH).trim().ifBlank { "未命名歌单" }
 
         /**
          * Computes the starting `position` value for inserting [insertCount] tracks.
@@ -72,6 +82,26 @@ class LibraryRepository(private val db: AppDatabase) {
                 }
             }
             return uniqueNew to duplicateCount
+        }
+
+        /**
+         * Applies deduplication first and then enforces the per-playlist safety ceiling
+         * ([maxTracksPerPlaylist]) so oversized imports or long-term accumulation never
+         * cause excessive JSON deserialization, CursorWindow pressure, or OOM spikes.
+         */
+        fun planPlaylistTrackAdditions(
+            existingTrackIds: Set<String>,
+            tracksToAdd: List<Track>,
+            maxTracksPerPlaylist: Int = MAX_TRACKS_PER_PLAYLIST
+        ): Triple<List<Track>, Int, Int> {
+            val (uniqueNew, duplicateCount) = filterNewTracksForPlaylist(existingTrackIds, tracksToAdd)
+            val remainingCapacity = (maxTracksPerPlaylist - existingTrackIds.size).coerceAtLeast(0)
+            if (uniqueNew.size <= remainingCapacity) {
+                return Triple(uniqueNew, duplicateCount, 0)
+            }
+            val accepted = if (remainingCapacity == 0) emptyList() else uniqueNew.take(remainingCapacity)
+            val skippedLimit = uniqueNew.size - accepted.size
+            return Triple(accepted, duplicateCount, skippedLimit)
         }
     }
 
@@ -160,28 +190,38 @@ class LibraryRepository(private val db: AppDatabase) {
         tracks: List<Track> = emptyList()
     ): CreatePlaylistResult = withContext(Dispatchers.IO) {
         db.withTransaction {
-            if (isCustomPlaylist(sourceUrl) && db.playlistDao().countCustomPlaylists() >= MAX_CUSTOM_PLAYLISTS) {
-                return@withTransaction CreatePlaylistResult.LimitReached(MAX_CUSTOM_PLAYLISTS)
+            if (db.playlistDao().countAllPlaylists() >= MAX_TOTAL_PLAYLISTS) {
+                return@withTransaction CreatePlaylistResult.LimitReached(MAX_TOTAL_PLAYLISTS)
             }
+            val (acceptedTracks, _, skippedLimit) = planPlaylistTrackAdditions(
+                existingTrackIds = emptySet(),
+                tracksToAdd = tracks
+            )
             val explicitCover = coverUrl?.trim()?.takeIf { it.isNotEmpty() }
-            val cover = explicitCover ?: tracks.firstOrNull { !it.coverUrl.isNullOrBlank() }?.coverUrl
+            val cover = explicitCover ?: acceptedTracks.firstOrNull { !it.coverUrl.isNullOrBlank() }?.coverUrl
             val id = db.playlistDao().insert(
                 PlaylistEntity(
-                    name = name.trim().ifBlank { "未命名歌单" },
+                    name = normalizePlaylistName(name),
                     coverUrl = cover,
                     description = description,
                     sourceUrl = sourceUrl?.trim()?.takeIf { it.isNotEmpty() }
                 )
             )
-            if (tracks.isNotEmpty()) {
-                addTracksToPlaylistInternal(id, tracks, prepend = false)
+            val addRes = if (acceptedTracks.isNotEmpty()) {
+                addTracksToPlaylistInternal(id, acceptedTracks, prepend = false)
+            } else {
+                AddTracksResult(0, 0, 0)
             }
-            CreatePlaylistResult.Created(id)
+            CreatePlaylistResult.Created(
+                playlistId = id,
+                addedTrackCount = addRes.addedCount,
+                truncatedTrackCount = skippedLimit + addRes.skippedLimitCount
+            )
         }
     }
 
     /**
-     * Adds unique tracks to a playlist.
+     * Adds unique tracks to a playlist up to [MAX_TRACKS_PER_PLAYLIST].
      * When [prepend] is true (default for manually adding songs from the player or track menu),
      * newly added songs are placed at the very top of the playlist using O(1) negative positions
      * without rewriting existing rows. When [prepend] is false (importing an external playlist),
@@ -202,9 +242,9 @@ class LibraryRepository(private val db: AppDatabase) {
         tracks: List<Track>,
         prepend: Boolean
     ): AddTracksResult {
-        val playlist = db.playlistDao().getById(playlistId) ?: return AddTracksResult(0, 0)
+        val playlist = db.playlistDao().getById(playlistId) ?: return AddTracksResult(0, 0, 0)
         val existingIds = db.playlistDao().getTrackIdsOnce(playlistId).toHashSet()
-        val (uniqueNew, duplicateCount) = filterNewTracksForPlaylist(existingIds, tracks)
+        val (uniqueNew, duplicateCount, skippedLimitCount) = planPlaylistTrackAdditions(existingIds, tracks)
         if (uniqueNew.isNotEmpty()) {
             val startPosition = computeInsertStartPosition(
                 minPosition = if (prepend) db.playlistDao().getMinPosition(playlistId) else 0,
@@ -220,7 +260,7 @@ class LibraryRepository(private val db: AppDatabase) {
                     position = startPosition + idx
                 )
             }
-            // Batch SQLite inserts to support large 2,400–10,000+ track playlists cleanly
+            // Batch SQLite inserts to support large up-to-5,000 track playlists cleanly
             entities.chunked(500).forEach { batch ->
                 db.playlistDao().insertTracks(batch)
             }
@@ -231,7 +271,11 @@ class LibraryRepository(private val db: AppDatabase) {
                 }
             }
         }
-        return AddTracksResult(addedCount = uniqueNew.size, duplicateCount = duplicateCount)
+        return AddTracksResult(
+            addedCount = uniqueNew.size,
+            duplicateCount = duplicateCount,
+            skippedLimitCount = skippedLimitCount
+        )
     }
 
     fun observePlaylistIdsForTrack(trackId: String): Flow<Set<Long>> =

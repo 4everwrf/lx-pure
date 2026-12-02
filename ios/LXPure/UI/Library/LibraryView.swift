@@ -35,7 +35,6 @@ struct LibraryView: View {
     let onCreatePlaylist: (String) -> Void
     let onImportExternalPlaylist: (String) -> Void
     let onDeletePlaylist: (UserPlaylist) -> Void
-    var onPlaylistLimitReached: () -> Void = {}
 
     @Environment(\.lxPalette) private var lx
     @State private var showCreateAlert = false
@@ -44,23 +43,14 @@ struct LibraryView: View {
     @State private var importInput = ""
     @State private var pendingDeletePlaylist: UserPlaylist?
 
-    private var customPlaylistCount: Int {
-        playlists.filter { LibraryStore.isCustomPlaylist(sourceUrl: $0.sourceUrl) }.count
-    }
-
     var body: some View {
         ScrollView {
-            LazyVStack(alignment: .leading, spacing: 20) {
+            LazyVStack(alignment: .leading, spacing: 0) {
                 // Header
                 HStack(alignment: .center) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("音乐库")
-                            .font(.system(size: 28, weight: .bold))
-                            .foregroundColor(lx.textPrimary)
-                        Text("轻雪 · 纯净聆听")
-                            .font(.system(size: 13))
-                            .foregroundColor(lx.textTertiary)
-                    }
+                    Text("音乐库")
+                        .font(.system(size: 28, weight: .bold))
+                        .foregroundColor(lx.textPrimary)
                     Spacer()
                     HStack(spacing: 6) {
                         Button {
@@ -91,6 +81,7 @@ struct LibraryView: View {
                 }
                 .padding(.horizontal, 20)
                 .padding(.top, 10)
+                .padding(.bottom, 20)
 
                 // Cold-Start Source Onboarding Banner
                 if !hasReadySource {
@@ -131,6 +122,7 @@ struct LibraryView: View {
                     }
                     .buttonStyle(.plain)
                     .padding(.horizontal, 18)
+                    .padding(.bottom, 20)
                 }
 
                 // 2x2 Minimalist Bento Grid
@@ -167,6 +159,7 @@ struct LibraryView: View {
                     }
                 }
                 .padding(.horizontal, 18)
+                .padding(.bottom, 20)
 
                 // Continue Listening Strip
                 if !recentHistory.isEmpty {
@@ -201,98 +194,91 @@ struct LibraryView: View {
                             .padding(.horizontal, 18)
                         }
                     }
+                    .padding(.bottom, 20)
                 }
 
-                // My Playlists
-                VStack(alignment: .leading, spacing: 12) {
-                    HStack(spacing: 8) {
-                        Text("我的歌单")
-                            .font(.system(size: 18, weight: .semibold))
-                            .foregroundColor(lx.textPrimary)
-                        Text("自建 \(customPlaylistCount)/\(LibraryStore.maxCustomPlaylists)")
-                            .font(.system(size: 12, weight: .medium))
-                            .foregroundColor(lx.textTertiary)
-                        Spacer()
-                        Button {
-                            if customPlaylistCount >= LibraryStore.maxCustomPlaylists {
-                                onPlaylistLimitReached()
-                            } else {
-                                newPlaylistName = ""
-                                showCreateAlert = true
-                            }
-                        } label: {
-                            HStack(spacing: 4) {
-                                Image(systemName: "plus")
-                                Text("新建")
-                            }
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundColor(lx.accent)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 6)
-                            .background(lx.accentSoft)
-                            .clipShape(Capsule())
+                // My Playlists Header
+                HStack(spacing: 8) {
+                    Text("我的歌单")
+                        .font(.system(size: 18, weight: .semibold))
+                        .foregroundColor(lx.textPrimary)
+                    Spacer()
+                    Button {
+                        newPlaylistName = ""
+                        showCreateAlert = true
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "plus")
+                            Text("新建")
                         }
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundColor(lx.accent)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(lx.accentSoft)
+                        .clipShape(Capsule())
                     }
-                    .padding(.horizontal, 20)
+                }
+                .padding(.horizontal, 20)
+                .padding(.bottom, 12)
 
-                    if playlists.isEmpty {
-                        GlassCard(cornerRadius: 18) {
-                            VStack(spacing: 6) {
-                                Text("还没有自建歌单")
-                                    .font(.system(size: 15, weight: .semibold))
-                                    .foregroundColor(lx.textPrimary)
-                                Text("点击右上角“新建”创建歌单（最多自建 \(LibraryStore.maxCustomPlaylists) 个），或点击顶部链接图标导入网易云 / QQ / 酷我歌单")
-                                    .font(.system(size: 12))
-                                    .foregroundColor(lx.textSecondary)
-                                    .multilineTextAlignment(.center)
-                            }
-                            .frame(maxWidth: .infinity)
-                            .padding(.horizontal, 20)
-                            .padding(.vertical, 24)
+                // Flattened directly into the top-level LazyVStack for true iOS 16+ row virtualization
+                if playlists.isEmpty {
+                    GlassCard(cornerRadius: 18) {
+                        VStack(spacing: 6) {
+                            Text("还没有歌单")
+                                .font(.system(size: 15, weight: .semibold))
+                                .foregroundColor(lx.textPrimary)
+                            Text("点击右上角“新建”创建歌单，或点击顶部链接图标导入网易云 / QQ / 酷我歌单")
+                                .font(.system(size: 12))
+                                .foregroundColor(lx.textSecondary)
+                                .multilineTextAlignment(.center)
                         }
-                        .padding(.horizontal, 18)
-                    } else {
-                        VStack(spacing: 10) {
-                            ForEach(playlists) { pl in
-                                let isExternal = !LibraryStore.isCustomPlaylist(sourceUrl: pl.sourceUrl)
-                                Button {
-                                    onOpenPlaylist(pl)
-                                } label: {
-                                    GlassCard(cornerRadius: 16) {
-                                        HStack(spacing: 12) {
-                                            AlbumArtworkView(url: pl.coverUrl, size: 52, cornerRadius: 12)
-                                            VStack(alignment: .leading, spacing: 4) {
-                                                Text(pl.name)
-                                                    .font(.system(size: 15, weight: .semibold))
-                                                    .foregroundColor(lx.textPrimary)
-                                                    .lineLimit(1)
-                                                Text(isExternal ? "\(pl.trackCount) 首歌曲 · 外部导入" : "\(pl.trackCount) 首歌曲")
-                                                    .font(.system(size: 12))
-                                                    .foregroundColor(lx.textSecondary)
-                                            }
-                                            Spacer()
-                                            Image(systemName: "chevron.right")
-                                                .font(.system(size: 13))
-                                                .foregroundColor(lx.textTertiary)
-                                        }
-                                        .padding(12)
+                        .frame(maxWidth: .infinity)
+                        .padding(.horizontal, 20)
+                        .padding(.vertical, 24)
+                    }
+                    .padding(.horizontal, 18)
+                } else {
+                    ForEach(playlists) { pl in
+                        let isExternal = !LibraryStore.isCustomPlaylist(sourceUrl: pl.sourceUrl)
+                        Button {
+                            onOpenPlaylist(pl)
+                        } label: {
+                            GlassCard(cornerRadius: 16) {
+                                HStack(spacing: 12) {
+                                    AlbumArtworkView(url: pl.coverUrl, size: 52, cornerRadius: 12)
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        Text(pl.name)
+                                            .font(.system(size: 15, weight: .semibold))
+                                            .foregroundColor(lx.textPrimary)
+                                            .lineLimit(1)
+                                        Text(isExternal ? "\(pl.trackCount) 首歌曲 · 外部导入" : "\(pl.trackCount) 首歌曲")
+                                            .font(.system(size: 12))
+                                            .foregroundColor(lx.textSecondary)
                                     }
+                                    Spacer()
+                                    Image(systemName: "chevron.right")
+                                        .font(.system(size: 13))
+                                        .foregroundColor(lx.textTertiary)
                                 }
-                                .buttonStyle(.plain)
-                                .contextMenu {
-                                    Button(role: .destructive) {
-                                        pendingDeletePlaylist = pl
-                                    } label: {
-                                        Label("删除歌单", systemImage: "trash")
-                                    }
-                                }
+                                .padding(12)
+                            }
+                        }
+                        .buttonStyle(.plain)
+                        .contextMenu {
+                            Button(role: .destructive) {
+                                pendingDeletePlaylist = pl
+                            } label: {
+                                Label("删除歌单", systemImage: "trash")
                             }
                         }
                         .padding(.horizontal, 18)
+                        .padding(.bottom, 10)
                     }
                 }
             }
-            .padding(.bottom, bottomInset)
+            .padding(.bottom, playlists.isEmpty ? bottomInset : max(bottomInset - 10, 0))
         }
         .alert("新建歌单", isPresented: $showCreateAlert) {
             TextField("歌单名称", text: $newPlaylistName)
@@ -301,8 +287,6 @@ struct LibraryView: View {
                 let name = newPlaylistName.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !name.isEmpty { onCreatePlaylist(name) }
             }
-        } message: {
-            Text("最多支持自建 \(LibraryStore.maxCustomPlaylists) 个歌单（当前 \(customPlaylistCount)/\(LibraryStore.maxCustomPlaylists)）")
         }
         .alert(
             "删除歌单",

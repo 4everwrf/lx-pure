@@ -151,6 +151,7 @@ final class QueueNavigator {
             buildFreshShuffleTimeline(queueSize: newQueueSize, startIndex: newCurrentIndex)
         }
         placePlayNextInShuffle(insertedIndex: insertedIndex)
+        trimForwardIfNeeded(queueSize: newQueueSize)
     }
 
     func onTrackAppendedToQueue(
@@ -174,13 +175,16 @@ final class QueueNavigator {
             buildFreshShuffleTimeline(queueSize: newQueueSize, startIndex: currentIndex)
             return
         }
+        let maxAhead = max(newQueueSize, Self.maxShuffleHistoryBehind)
+        let upperBound = min(shuffleTimeline.count, shuffleCursor + maxAhead)
         let insertPos: Int
-        if shuffleCursor + 1 >= shuffleTimeline.count {
-            insertPos = shuffleTimeline.count
+        if shuffleCursor + 1 >= upperBound {
+            insertPos = upperBound
         } else {
-            insertPos = Int.random(in: (shuffleCursor + 1)...shuffleTimeline.count, using: &rng)
+            insertPos = Int.random(in: (shuffleCursor + 1)...upperBound, using: &rng)
         }
         shuffleTimeline.insert(appendedIndex, at: insertPos)
+        trimForwardIfNeeded(queueSize: newQueueSize)
     }
 
     func onTrackRemovedFromQueue(
@@ -246,30 +250,17 @@ final class QueueNavigator {
             collapseAdjacentDuplicates()
             trimHistoryIfNeeded()
         }
+        trimForwardIfNeeded(queueSize: newQueueSize)
     }
 
     func canSkipPrevious(queueSize: Int, currentIndex: Int, mode: RepeatMode) -> Bool {
-        guard queueSize > 1 && currentIndex >= 0 && currentIndex < queueSize else { return false }
-        switch mode {
-        case .sequential:
-            return currentIndex > 0
-        case .shuffle:
-            return isShuffleTimelineValid(queueSize: queueSize) &&
-                shuffleTimeline[shuffleCursor] == currentIndex &&
-                shuffleCursor > 0
-        case .listLoop, .singleLoop:
-            return true
-        }
+        _ = mode
+        return queueSize > 1 && currentIndex >= 0 && currentIndex < queueSize
     }
 
     func canSkipNext(queueSize: Int, currentIndex: Int, mode: RepeatMode) -> Bool {
-        guard queueSize > 1 && currentIndex >= 0 && currentIndex < queueSize else { return false }
-        switch mode {
-        case .sequential:
-            return currentIndex < queueSize - 1
-        case .shuffle, .listLoop, .singleLoop:
-            return true
-        }
+        _ = mode
+        return queueSize > 1 && currentIndex >= 0 && currentIndex < queueSize
     }
 
     func willAutoAdvanceOnEnd(queueSize: Int, currentIndex: Int, mode: RepeatMode) -> Bool {
@@ -345,16 +336,12 @@ final class QueueNavigator {
         }
 
         if queueSize == 1 {
-            switch mode {
-            case .sequential:
-                return isAutoAdvance
-                    ? .stopAtEnd(message: "顺序播放已结束")
-                    : .stayAtBoundary(message: "已是最后一首")
-            case .singleLoop, .listLoop, .shuffle:
-                return isAutoAdvance
-                    ? .restartCurrent(message: nil)
-                    : .restartCurrent(message: "当前队列仅 1 首，已重新播放")
+            if isAutoAdvance && mode == .sequential {
+                return .stopAtEnd(message: "顺序播放已结束")
             }
+            return isAutoAdvance
+                ? .restartCurrent(message: nil)
+                : .restartCurrent(message: "当前队列仅 1 首，已重新播放")
         }
 
         switch mode {
@@ -364,7 +351,7 @@ final class QueueNavigator {
             } else if isAutoAdvance {
                 return .stopAtEnd(message: "顺序播放已结束")
             } else {
-                return .stayAtBoundary(message: "已是最后一首")
+                return .switchTo(0)
             }
         case .listLoop:
             return .switchTo((currentIndex + 1) % queueSize)
@@ -397,27 +384,21 @@ final class QueueNavigator {
         }
 
         if queueSize == 1 {
-            let msg = mode == .sequential ? "已是第一首，已重新播放" : "当前队列仅 1 首，已重新播放"
-            return .restartCurrent(message: msg)
+            return .restartCurrent(message: "当前队列仅 1 首，已重新播放")
         }
 
         switch mode {
-        case .sequential:
-            if currentIndex > 0 {
-                return .switchTo(currentIndex - 1)
-            } else {
-                return .restartCurrent(message: "已是第一首，已重新播放")
-            }
-        case .listLoop, .singleLoop:
+        case .sequential, .listLoop, .singleLoop:
             let prevIdx = currentIndex <= 0 ? (queueSize - 1) : (currentIndex - 1)
             return .switchTo(prevIdx)
         case .shuffle:
-            ensureShuffleTimeline(queueSize: queueSize, currentIndex: currentIndex)
+            ensurePreviousShuffleItem(queueSize: queueSize, currentIndex: currentIndex)
             if shuffleCursor > 0 {
                 shuffleCursor -= 1
+                trimForwardIfNeeded(queueSize: queueSize)
                 return .switchTo(shuffleTimeline[shuffleCursor])
             } else {
-                return .restartCurrent(message: "已回到随机播放起点，已重新播放")
+                return .restartCurrent(message: "当前队列仅 1 首，已重新播放")
             }
         }
     }
@@ -446,6 +427,16 @@ final class QueueNavigator {
         }
     }
 
+    private func ensurePreviousShuffleItem(queueSize: Int, currentIndex: Int) {
+        ensureShuffleTimeline(queueSize: queueSize, currentIndex: currentIndex)
+        guard queueSize > 1 else { return }
+        if shuffleCursor <= 0 {
+            let prevBatch = buildPreviousShuffleBatch(queueSize: queueSize, excludeLast: currentIndex)
+            shuffleTimeline.insert(contentsOf: prevBatch, at: 0)
+            shuffleCursor += prevBatch.count
+        }
+    }
+
     private func buildFreshShuffleTimeline(queueSize: Int, startIndex: Int) {
         shuffleTimeline = [startIndex]
         if queueSize > 1 {
@@ -454,10 +445,48 @@ final class QueueNavigator {
         shuffleCursor = 0
     }
 
+    /// Builds a bounded no-repeat backward shuffle batch of size `min(queueSize, maxShuffleHistoryBehind + 1)`
+    /// whose last element is guaranteed to differ from `excludeLast`.
+    /// Uses full Fisher-Yates for small queues and Robert Floyd's O(k) deterministic uniform sampling
+    /// without replacement for large queues (> 201 tracks).
+    private func buildPreviousShuffleBatch(queueSize: Int, excludeLast: Int) -> [Int] {
+        let batchSize = min(queueSize, Self.maxShuffleHistoryBehind + 1)
+        if batchSize == queueSize {
+            return buildShuffledCycle(queueSize: queueSize, excludeLast: excludeLast)
+        }
+        var chosen = Set<Int>()
+        chosen.reserveCapacity(batchSize * 2)
+        var list: [Int] = []
+        list.reserveCapacity(batchSize)
+        for j in (queueSize - batchSize)..<queueSize {
+            let t = Int.random(in: 0...j, using: &rng)
+            if chosen.insert(t).inserted {
+                list.append(t)
+            } else {
+                chosen.insert(j)
+                list.append(j)
+            }
+        }
+        if list.count > 1 {
+            for i in stride(from: list.count - 1, through: 1, by: -1) {
+                let j = Int.random(in: 0...i, using: &rng)
+                if i != j {
+                    list.swapAt(i, j)
+                }
+            }
+            if list[list.count - 1] == excludeLast {
+                let swapIdx = Int.random(in: 0..<(list.count - 1), using: &rng)
+                list.swapAt(list.count - 1, swapIdx)
+            }
+        }
+        return list
+    }
+
     private func buildShuffledCycle(
         queueSize: Int,
         excludeIndex: Int? = nil,
-        excludeFirst: Int? = nil
+        excludeFirst: Int? = nil,
+        excludeLast: Int? = nil
     ) -> [Int] {
         var list: [Int] = []
         list.reserveCapacity(queueSize)
@@ -475,6 +504,10 @@ final class QueueNavigator {
         if let excludeFirst, list.count > 1, list[0] == excludeFirst {
             let swapIdx = Int.random(in: 1..<list.count, using: &rng)
             list.swapAt(0, swapIdx)
+        }
+        if let excludeLast, list.count > 1, list[list.count - 1] == excludeLast {
+            let swapIdx = Int.random(in: 0..<(list.count - 1), using: &rng)
+            list.swapAt(list.count - 1, swapIdx)
         }
         return list
     }
@@ -515,6 +548,14 @@ final class QueueNavigator {
             let trimCount = shuffleCursor - Self.maxShuffleHistoryBehind
             shuffleTimeline.removeFirst(trimCount)
             shuffleCursor -= trimCount
+        }
+    }
+
+    private func trimForwardIfNeeded(queueSize: Int) {
+        let maxAhead = max(queueSize, Self.maxShuffleHistoryBehind)
+        let maxAllowedCount = shuffleCursor + 1 + maxAhead
+        if shuffleTimeline.count > maxAllowedCount {
+            shuffleTimeline.removeLast(shuffleTimeline.count - maxAllowedCount)
         }
     }
 }

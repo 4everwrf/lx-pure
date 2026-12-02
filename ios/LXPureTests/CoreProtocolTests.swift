@@ -443,10 +443,12 @@ final class CoreProtocolTests: XCTestCase {
         store.recordPlay(sample)
         XCTAssertEqual(store.recentHistory.first?.id, "wy_777")
 
-        guard case .created(let plId) = store.createPlaylist(name: "测试歌单", tracks: [sample]) else {
+        guard case .created(let plId, let addedCount, let truncatedCount) = store.createPlaylist(name: "测试歌单", tracks: [sample]) else {
             XCTFail("Expected playlist creation to succeed")
             return
         }
+        XCTAssertEqual(addedCount, 1)
+        XCTAssertEqual(truncatedCount, 0)
         XCTAssertEqual(store.userPlaylists.first?.name, "测试歌单")
         XCTAssertEqual(store.tracks(forPlaylistId: plId).count, 1)
 
@@ -627,10 +629,38 @@ final class CoreProtocolTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: tempDir) }
 
         let store = LibraryStore(baseDirectory: tempDir)
-        XCTAssertEqual(LibraryStore.maxCustomPlaylists, 10)
+        XCTAssertEqual(LibraryStore.maxTotalPlaylists, 200)
+        XCTAssertEqual(LibraryStore.maxTracksPerPlaylist, 5_000)
+        XCTAssertEqual(LibraryStore.maxPlaylistNameLength, 60)
         XCTAssertTrue(LibraryStore.isCustomPlaylist(sourceUrl: nil))
         XCTAssertTrue(LibraryStore.isCustomPlaylist(sourceUrl: "   "))
         XCTAssertFalse(LibraryStore.isCustomPlaylist(sourceUrl: "https://music.163.com/playlist?id=1"))
+
+        // Playlist name normalization: blank fallback, whitespace trim, 60-char safety cap
+        XCTAssertEqual(LibraryStore.normalizePlaylistName("   \n\t  "), "未命名歌单")
+        XCTAssertEqual(LibraryStore.normalizePlaylistName("  我的歌单  "), "我的歌单")
+        XCTAssertEqual(
+            LibraryStore.normalizePlaylistName(String(repeating: "a", count: 59) + "   extra"),
+            String(repeating: "a", count: 59)
+        )
+        XCTAssertEqual(LibraryStore.normalizePlaylistName(String(repeating: "歌", count: 80)).count, 60)
+
+        // Dedup-before-cap planner rules
+        let nearFullExisting = Set((1...4_998).map { "ex_\($0)" })
+        let plannedPartial = LibraryStore.planPlaylistTrackAdditions(
+            existingTrackIds: nearFullExisting,
+            tracksToAdd: [
+                Track(id: "ex_1", title: "Existing Dup", artist: "A"),
+                Track(id: "new_1", title: "New 1", artist: "A"),
+                Track(id: "new_1", title: "Batch Dup", artist: "A"),
+                Track(id: "new_2", title: "New 2", artist: "A"),
+                Track(id: "new_3", title: "New 3", artist: "A"),
+                Track(id: "new_4", title: "New 4", artist: "A")
+            ]
+        )
+        XCTAssertEqual(plannedPartial.accepted.map(\.id), ["new_1", "new_2"])
+        XCTAssertEqual(plannedPartial.duplicateCount, 2)
+        XCTAssertEqual(plannedPartial.skippedLimitCount, 2)
 
         let seedTrack = Track(id: "wy_seed", title: "原曲目", artist: "歌手A", source: .wy)
         let extRes = store.createPlaylist(
@@ -638,31 +668,74 @@ final class CoreProtocolTests: XCTestCase {
             sourceUrl: "https://music.163.com/playlist?id=888",
             tracks: [seedTrack]
         )
-        guard case .created(let externalId) = extRes else {
+        guard case .created(let externalId, let extAdded, let extTruncated) = extRes else {
             XCTFail("Expected external playlist creation to succeed")
             return
         }
+        XCTAssertEqual(extAdded, 1)
+        XCTAssertEqual(extTruncated, 0)
         XCTAssertEqual(store.customPlaylistCount, 0)
-        XCTAssertTrue(store.canCreateCustomPlaylist)
+        XCTAssertTrue(store.canCreatePlaylist)
 
-        var createdCustomIds: [Int64] = []
-        for idx in 1...LibraryStore.maxCustomPlaylists {
+        // Per-playlist 5,000 track safety cap on creation & incremental additions
+        let oversizedTracks = (0..<5_003).map { idx in
+            Track(id: "cap_\(idx)", title: "曲目\(idx)", artist: "歌手", source: .wy)
+        } + [
+            Track(id: "cap_0", title: "重复曲目0", artist: "歌手", source: .wy),
+            Track(id: "cap_1", title: "重复曲目1", artist: "歌手", source: .wy)
+        ]
+        guard case .created(let cappedId, let cappedAdded, let cappedTruncated) = store.createPlaylist(
+            name: "超大容量歌单",
+            tracks: oversizedTracks
+        ) else {
+            XCTFail("Expected oversized playlist creation to succeed with truncation")
+            return
+        }
+        XCTAssertEqual(cappedAdded, LibraryStore.maxTracksPerPlaylist)
+        XCTAssertEqual(cappedTruncated, 3)
+        XCTAssertEqual(store.tracks(forPlaylistId: cappedId).count, LibraryStore.maxTracksPerPlaylist)
+        XCTAssertEqual(
+            store.addTracks([Track(id: "cap_overflow", title: "溢出曲目", artist: "歌手")], toPlaylistId: cappedId),
+            AddTracksResult(addedCount: 0, duplicateCount: 0, skippedLimitCount: 1)
+        )
+        XCTAssertEqual(
+            store.addTracks([Track(id: "cap_42", title: "已存在曲目", artist: "歌手")], toPlaylistId: cappedId),
+            AddTracksResult(addedCount: 0, duplicateCount: 1, skippedLimitCount: 0)
+        )
+        store.removeTrack(trackId: "cap_0", fromPlaylistId: cappedId)
+        XCTAssertEqual(
+            store.addTracks([
+                Track(id: "cap_refill_1", title: "补位1", artist: "歌手"),
+                Track(id: "cap_refill_2", title: "补位2", artist: "歌手")
+            ], toPlaylistId: cappedId),
+            AddTracksResult(addedCount: 1, duplicateCount: 0, skippedLimitCount: 1)
+        )
+
+        // Creating well over 10 custom playlists succeeds up to maxTotalPlaylists (200)
+        var createdCustomIds: [Int64] = [cappedId]
+        let remainingSlots = LibraryStore.maxTotalPlaylists - store.userPlaylists.count
+        for idx in 1...remainingSlots {
             let res = store.createPlaylist(name: "自建歌单\(idx)")
-            guard case .created(let id) = res else {
+            guard case .created(let id, _, _) = res else {
                 XCTFail("Expected custom playlist #\(idx) to succeed")
                 return
             }
             createdCustomIds.append(id)
         }
-        XCTAssertEqual(store.customPlaylistCount, 10)
-        XCTAssertFalse(store.canCreateCustomPlaylist)
+        XCTAssertEqual(store.userPlaylists.count, LibraryStore.maxTotalPlaylists)
+        XCTAssertGreaterThan(store.customPlaylistCount, 10)
+        XCTAssertFalse(store.canCreatePlaylist)
 
-        // 11th custom playlist must be rejected
+        // 201st playlist (custom or external) must be rejected cleanly
         XCTAssertEqual(
             store.createPlaylist(name: "超出上限歌单"),
-            .limitReached(LibraryStore.maxCustomPlaylists)
+            .limitReached(LibraryStore.maxTotalPlaylists)
         )
-        XCTAssertEqual(store.userPlaylists.count, 11)
+        XCTAssertEqual(
+            store.createPlaylist(name: "超出上限外部歌单", sourceUrl: "https://music.163.com/playlist?id=999"),
+            .limitReached(LibraryStore.maxTotalPlaylists)
+        )
+        XCTAssertEqual(store.userPlaylists.count, LibraryStore.maxTotalPlaylists)
 
         // Adding a song to an externally imported playlist prepends to #1 and deduplicates properly
         let addedTrack = Track(id: "tx_new", title: "晴天", artist: "周杰伦", source: .tx, coverUrl: "https://example.com/c.jpg")
@@ -681,15 +754,16 @@ final class CoreProtocolTests: XCTestCase {
         XCTAssertEqual(dupRes, AddTracksResult(addedCount: 0, duplicateCount: 1))
         XCTAssertEqual(store.tracks(forPlaylistId: externalId).count, 3)
 
-        // Deleting one custom playlist frees a slot
+        // Deleting one playlist frees a slot
         store.deletePlaylist(id: createdCustomIds[0])
-        XCTAssertEqual(store.customPlaylistCount, 9)
-        XCTAssertTrue(store.canCreateCustomPlaylist)
+        XCTAssertEqual(store.userPlaylists.count, LibraryStore.maxTotalPlaylists - 1)
+        XCTAssertTrue(store.canCreatePlaylist)
         if case .created = store.createPlaylist(name: "补建歌单") {
-            XCTAssertEqual(store.customPlaylistCount, 10)
+            XCTAssertEqual(store.userPlaylists.count, LibraryStore.maxTotalPlaylists)
         } else {
             XCTFail("Expected creating playlist after deletion to succeed")
         }
+        store.flushPendingWrites()
     }
 
     @MainActor
@@ -705,7 +779,7 @@ final class CoreProtocolTests: XCTestCase {
             let store = LibraryStore(baseDirectory: tempDir)
             weakStore = store
 
-            // Create 8 large external playlists (600 tracks each) + 10 custom playlists (200 tracks each) = 6,800 tracks
+            // Create 8 large external playlists (600 tracks each) + 37 custom playlists (200 tracks each) = 45 playlists (> maxCachedTrackIdSets)
             for extIdx in 1...8 {
                 let tracks = (0..<600).map { i in
                     Track(
@@ -717,7 +791,7 @@ final class CoreProtocolTests: XCTestCase {
                         coverUrl: "https://p2.music.126.net/ext_\(extIdx)_\(i).jpg"
                     )
                 }
-                if case .created(let id) = store.createPlaylist(
+                if case .created(let id, _, _) = store.createPlaylist(
                     name: "外部大歌单\(extIdx)",
                     sourceUrl: "https://music.163.com/playlist?id=\(10_000 + extIdx)",
                     tracks: tracks
@@ -728,37 +802,44 @@ final class CoreProtocolTests: XCTestCase {
                 }
             }
 
-            for customIdx in 1...LibraryStore.maxCustomPlaylists {
+            for customIdx in 1...37 {
                 let tracks = (0..<200).map { i in
                     Track(id: "cus_\(customIdx)_\(i)", title: "自建曲目 \(i)", artist: "歌手", source: .tx)
                 }
-                if case .created(let id) = store.createPlaylist(name: "自建大歌单\(customIdx)", tracks: tracks) {
+                if case .created(let id, _, _) = store.createPlaylist(name: "自建大歌单\(customIdx)", tracks: tracks) {
                     createdIds.append(id)
                 } else {
                     XCTFail("Expected custom playlist \(customIdx) creation to succeed")
                 }
             }
 
-            XCTAssertEqual(createdIds.count, 18)
+            XCTAssertEqual(createdIds.count, 45)
             XCTAssertLessThanOrEqual(store.cachedTrackListCount, LibraryStore.maxCachedTrackLists)
             XCTAssertLessThanOrEqual(store.cachedTrackTotalCount, LibraryStore.maxCachedTracksTotal)
+            XCTAssertLessThanOrEqual(store.cachedTrackIdSetCount, LibraryStore.maxCachedTrackIdSets)
+            XCTAssertLessThanOrEqual(store.cachedTrackIdsTotalCount, LibraryStore.maxCachedTrackIdsTotal)
 
-            // Flush writes, clear memory caches, and verify membership lookup uses ID-only decoding without inflating full-track cache
+            // Flush writes, clear memory caches, and verify membership lookup uses ID-only decoding with bounded LRU ID-set cache
             store.flushPendingWrites()
             store.evictTrackCaches()
             XCTAssertEqual(store.cachedTrackListCount, 0)
             XCTAssertEqual(store.cachedTrackIdSetCount, 0)
+            XCTAssertEqual(store.cachedTrackIdsTotalCount, 0)
 
             let matches = store.playlistIdsContaining(trackId: "ext_3_420")
             XCTAssertEqual(matches, Set([createdIds[2]]))
             XCTAssertEqual(store.cachedTrackListCount, 0, "Membership scan must not load full Track arrays into RAM")
+            XCTAssertEqual(store.cachedTrackIdSetCount, LibraryStore.maxCachedTrackIdSets, "ID-set LRU cache must evict beyond maxCachedTrackIdSets")
+            XCTAssertLessThanOrEqual(store.cachedTrackIdsTotalCount, LibraryStore.maxCachedTrackIdsTotal)
 
-            // Repeatedly browsing all 18 playlists keeps LRU track cache strictly bounded
+            // Repeatedly browsing all 45 playlists keeps both LRU caches strictly bounded
             for id in createdIds {
                 let loaded = store.tracks(forPlaylistId: id)
                 XCTAssertFalse(loaded.isEmpty)
                 XCTAssertLessThanOrEqual(store.cachedTrackListCount, LibraryStore.maxCachedTrackLists)
                 XCTAssertLessThanOrEqual(store.cachedTrackTotalCount, LibraryStore.maxCachedTracksTotal)
+                XCTAssertLessThanOrEqual(store.cachedTrackIdSetCount, LibraryStore.maxCachedTrackIdSets)
+                XCTAssertLessThanOrEqual(store.cachedTrackIdsTotalCount, LibraryStore.maxCachedTrackIdsTotal)
             }
 
             // Deleting all playlists leaves zero cached lists, zero ID sets, and zero disk playlist files
@@ -769,6 +850,7 @@ final class CoreProtocolTests: XCTestCase {
             XCTAssertTrue(store.userPlaylists.isEmpty)
             XCTAssertEqual(store.cachedTrackListCount, 0)
             XCTAssertEqual(store.cachedTrackIdSetCount, 0)
+            XCTAssertEqual(store.cachedTrackIdsTotalCount, 0)
             for id in createdIds {
                 let path = tempDir.appendingPathComponent("playlist_\(id).json").path
                 XCTAssertFalse(FileManager.default.fileExists(atPath: path))
@@ -1083,7 +1165,7 @@ final class CoreProtocolTests: XCTestCase {
         let store = LibraryStore(baseDirectory: tempDir)
         let t1 = Track(id: "wy_r5_a", title: "Alpha", artist: "A")
         let t2 = Track(id: "wy_r5_b", title: "Beta", artist: "B")
-        guard case .created(let plId) = store.createPlaylist(name: "AsyncTest", tracks: [t1]) else {
+        guard case .created(let plId, _, _) = store.createPlaylist(name: "AsyncTest", tracks: [t1]) else {
             XCTFail("Expected playlist creation to succeed")
             return
         }
@@ -1098,6 +1180,32 @@ final class CoreProtocolTests: XCTestCase {
         store.evictTrackCaches()
         let containing = await store.playlistIdsContainingAsync(trackId: "wy_r5_b")
         XCTAssertEqual(containing, [plId])
+        XCTAssertLessThanOrEqual(store.cachedTrackIdSetCount, LibraryStore.maxCachedTrackIdSets)
+
+        // 3. Streaming async membership scan across > maxCachedTrackIdSets playlists
+        // Verifies an early playlist evicted from `recentSets` is still returned in `matchedIds`
+        // while keeping the in-memory ID-set LRU cache strictly bounded.
+        var streamIds: [Int64] = []
+        for idx in 1...45 {
+            let batch = (0..<4).map { j in
+                Track(id: "r5_stream_\(idx)_\(j)", title: "Stream \(idx)-\(j)", artist: "A")
+            }
+            guard case .created(let sid, _, _) = store.createPlaylist(name: "Stream\(idx)", tracks: batch) else {
+                XCTFail("Expected stream playlist \(idx) creation to succeed")
+                return
+            }
+            streamIds.append(sid)
+        }
+        store.flushPendingWrites()
+        store.evictTrackCaches()
+
+        // `userPlaylists` inserts newest at index 0, so `streamIds[0]` is scanned near the end and `streamIds[44]` is scanned first (and evicted from 40-slot tail `recentSets`).
+        let firstScannedMatch = await store.playlistIdsContainingAsync(trackId: "r5_stream_45_0")
+        XCTAssertEqual(firstScannedMatch, Set([streamIds[44]]))
+        XCTAssertEqual(store.cachedTrackListCount, 0)
+        XCTAssertEqual(store.cachedTrackIdSetCount, LibraryStore.maxCachedTrackIdSets)
+        XCTAssertLessThanOrEqual(store.cachedTrackIdsTotalCount, LibraryStore.maxCachedTrackIdsTotal)
+        store.flushPendingWrites()
     }
 
     func testArtistParserAndLayoutPlannerHandleMultiArtistAndOverflowEdgeCases() {
@@ -1248,18 +1356,18 @@ final class CoreProtocolTests: XCTestCase {
         XCTAssertEqual(RepeatMode.singleLoop.next(), .listLoop)
         XCTAssertEqual(RepeatMode.sequential.label, "顺序播放")
 
-        // Sequential boundaries (Previous always navigates directly regardless of positionMs)
+        // Sequential: manual Previous & Next wrap circularly while auto-advance still stops cleanly at end
         let nav = QueueNavigator(rng: SeededRNG(seed: 42))
         nav.onQueueReplaced(queueSize: 3, startIndex: 0, mode: .sequential)
-        XCTAssertFalse(nav.canSkipPrevious(queueSize: 3, currentIndex: 0, mode: .sequential))
+        XCTAssertTrue(nav.canSkipPrevious(queueSize: 3, currentIndex: 0, mode: .sequential))
         XCTAssertTrue(nav.canSkipNext(queueSize: 3, currentIndex: 0, mode: .sequential))
         XCTAssertEqual(
             nav.navigatePrevious(queueSize: 3, currentIndex: 0, mode: .sequential, positionMs: 5_001),
-            .restartCurrent(message: "已是第一首，已重新播放")
+            .switchTo(2)
         )
         XCTAssertEqual(
             nav.navigatePrevious(queueSize: 3, currentIndex: 0, mode: .sequential, positionMs: 5_000),
-            .restartCurrent(message: "已是第一首，已重新播放")
+            .switchTo(2)
         )
         XCTAssertEqual(
             nav.navigatePrevious(queueSize: 3, currentIndex: 2, mode: .sequential, positionMs: 12_000),
@@ -1269,9 +1377,10 @@ final class CoreProtocolTests: XCTestCase {
             nav.navigatePrevious(queueSize: 3, currentIndex: 2, mode: .sequential, positionMs: 1_500),
             .switchTo(1)
         )
+        XCTAssertTrue(nav.canSkipNext(queueSize: 3, currentIndex: 2, mode: .sequential))
         XCTAssertEqual(
             nav.navigateNext(queueSize: 3, currentIndex: 2, mode: .sequential, isAutoAdvance: false),
-            .stayAtBoundary(message: "已是最后一首")
+            .switchTo(0)
         )
         XCTAssertEqual(
             nav.navigateNext(queueSize: 3, currentIndex: 2, mode: .sequential, isAutoAdvance: true),
@@ -1305,13 +1414,33 @@ final class CoreProtocolTests: XCTestCase {
             XCTAssertFalse(nav.canSkipNext(queueSize: 1, currentIndex: 0, mode: mode))
             XCTAssertNil(nav.peekNextIndexForAutoAdvance(queueSize: 1, currentIndex: 0, mode: mode))
             XCTAssertEqual(nav.willAutoAdvanceOnEnd(queueSize: 1, currentIndex: 0, mode: mode), mode != .sequential)
+            XCTAssertEqual(
+                nav.navigatePrevious(queueSize: 1, currentIndex: 0, mode: mode, positionMs: 12_000),
+                .restartCurrent(message: "当前队列仅 1 首，已重新播放")
+            )
+            XCTAssertEqual(
+                nav.navigateNext(queueSize: 1, currentIndex: 0, mode: mode, isAutoAdvance: false),
+                .restartCurrent(message: "当前队列仅 1 首，已重新播放")
+            )
         }
 
-        // Shuffle no-repeat cycle, back/forward history, playNext, and cursor-0 removal safety
+        // Shuffle: cold-start Previous immediately picks a random non-self track, Next returns to origin,
+        // and forward cycle visits every track without duplicates.
         let shuffleNav = QueueNavigator(rng: SeededRNG(seed: 12345))
         var cur = 1
         shuffleNav.onQueueReplaced(queueSize: 6, startIndex: cur, mode: .shuffle)
-        XCTAssertFalse(shuffleNav.canSkipPrevious(queueSize: 6, currentIndex: cur, mode: .shuffle))
+        XCTAssertTrue(shuffleNav.canSkipPrevious(queueSize: 6, currentIndex: cur, mode: .shuffle))
+        XCTAssertEqual(shuffleNav.shuffleHistoryDepth, 0)
+        guard case .switchTo(let originPrev) = shuffleNav.navigatePrevious(queueSize: 6, currentIndex: cur, mode: .shuffle, positionMs: 0) else {
+            XCTFail("Expected switchTo for cold-start shuffle Previous")
+            return
+        }
+        XCTAssertNotEqual(originPrev, cur)
+        XCTAssertEqual(
+            shuffleNav.navigateNext(queueSize: 6, currentIndex: originPrev, mode: .shuffle, isAutoAdvance: false),
+            .switchTo(cur)
+        )
+
         var visited = [cur]
         for _ in 0..<5 {
             let peek = shuffleNav.peekNextIndexForAutoAdvance(queueSize: 6, currentIndex: cur, mode: .shuffle)
@@ -1335,11 +1464,32 @@ final class CoreProtocolTests: XCTestCase {
             .switchTo(visited[5])
         )
 
-        // Removing track at cursor 0 must not leak future unplayed track into previous history
+        // Large-queue (> 201 tracks) continuous backward shuffle exercises Floyd's O(k) sampler with zero adjacent repeats
+        let largeShuffleNav = QueueNavigator(rng: SeededRNG(seed: 20261128))
+        var largeCur = 37
+        largeShuffleNav.onQueueReplaced(queueSize: 500, startIndex: largeCur, mode: .shuffle)
+        var firstBatch = Set<Int>()
+        for step in 0..<250 {
+            guard case .switchTo(let prevIdx) = largeShuffleNav.navigatePrevious(queueSize: 500, currentIndex: largeCur, mode: .shuffle, positionMs: 0) else {
+                XCTFail("Expected switchTo at backward step \(step)")
+                return
+            }
+            XCTAssertNotEqual(largeCur, prevIdx)
+            XCTAssertTrue(prevIdx >= 0 && prevIdx < 500)
+            XCTAssertLessThanOrEqual(largeShuffleNav.shuffleHistoryDepth, QueueNavigator.maxShuffleHistoryBehind)
+            largeCur = prevIdx
+            if step < QueueNavigator.maxShuffleHistoryBehind + 1 {
+                firstBatch.insert(largeCur)
+            }
+        }
+        XCTAssertEqual(firstBatch.count, QueueNavigator.maxShuffleHistoryBehind + 1)
+
+        // Removing track at cursor 0 must not leak future unplayed track into previous history (depth stays 0)
         let removeNav = QueueNavigator(rng: SeededRNG(seed: 77))
         removeNav.onQueueReplaced(queueSize: 3, startIndex: 0, mode: .shuffle)
         removeNav.onTrackRemovedFromQueue(removedIndex: 0, newCurrentIndex: 0, newQueueSize: 2, mode: .shuffle)
-        XCTAssertFalse(removeNav.canSkipPrevious(queueSize: 2, currentIndex: 0, mode: .shuffle))
+        XCTAssertEqual(removeNav.shuffleHistoryDepth, 0)
+        XCTAssertTrue(removeNav.canSkipPrevious(queueSize: 2, currentIndex: 0, mode: .shuffle))
 
         // iOS 16-safe SF Symbol for sequential mode + resilient RepeatMode & cursor decoding
         XCTAssertEqual(RepeatMode.sequential.sfSymbol, "arrow.right.to.line")

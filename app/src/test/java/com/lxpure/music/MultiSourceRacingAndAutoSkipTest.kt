@@ -80,26 +80,24 @@ class MultiSourceRacingAndAutoSkipTest {
         for (pos in positions) {
             val nav = QueueNavigator(Random(7))
 
-            // SEQUENTIAL: index 2 -> 1 -> 0 -> restart with boundary message
+            // SEQUENTIAL: index 2 -> 1 -> 0 -> circular wrap to 2
             assertEquals(QueueNavigationOutcome.SwitchTo(1), nav.navigatePrevious(3, 2, RepeatMode.SEQUENTIAL, pos))
             assertEquals(QueueNavigationOutcome.SwitchTo(0), nav.navigatePrevious(3, 1, RepeatMode.SEQUENTIAL, pos))
-            assertEquals(
-                QueueNavigationOutcome.RestartCurrent("已是第一首，已重新播放"),
-                nav.navigatePrevious(3, 0, RepeatMode.SEQUENTIAL, pos)
-            )
+            assertEquals(QueueNavigationOutcome.SwitchTo(2), nav.navigatePrevious(3, 0, RepeatMode.SEQUENTIAL, pos))
 
             // LIST_LOOP & SINGLE_LOOP: wraps directly even >= 5s
             assertEquals(QueueNavigationOutcome.SwitchTo(2), nav.navigatePrevious(3, 0, RepeatMode.LIST_LOOP, pos))
             assertEquals(QueueNavigationOutcome.SwitchTo(2), nav.navigatePrevious(3, 0, RepeatMode.SINGLE_LOOP, pos))
 
-            // SHUFFLE: steps back through history directly even >= 5s
+            // SHUFFLE: steps back through history directly even >= 5s, and at origin draws a different random track
             nav.onQueueReplaced(4, 0, RepeatMode.SHUFFLE)
             val second = (nav.navigateNext(4, 0, RepeatMode.SHUFFLE, false) as QueueNavigationOutcome.SwitchTo).targetIndex
             assertEquals(QueueNavigationOutcome.SwitchTo(0), nav.navigatePrevious(4, second, RepeatMode.SHUFFLE, pos))
-            assertEquals(
-                QueueNavigationOutcome.RestartCurrent("已回到随机播放起点，已重新播放"),
-                nav.navigatePrevious(4, 0, RepeatMode.SHUFFLE, pos)
-            )
+            val prevFromOrigin = nav.navigatePrevious(4, 0, RepeatMode.SHUFFLE, pos)
+            assertTrue(prevFromOrigin is QueueNavigationOutcome.SwitchTo)
+            val originPrevIdx = (prevFromOrigin as QueueNavigationOutcome.SwitchTo).targetIndex
+            assertTrue(originPrevIdx in 1..3)
+            assertEquals(QueueNavigationOutcome.SwitchTo(0), nav.navigateNext(4, originPrevIdx, RepeatMode.SHUFFLE, false))
         }
     }
 
@@ -169,14 +167,23 @@ class MultiSourceRacingAndAutoSkipTest {
         forwarding.seekToPrevious()
         assertEquals(3, curIndex)
 
-        // >= 5s (10_000ms) in SHUFFLE with history -> directly steps back in history
+        // >= 5s (10_000ms) in SHUFFLE right after cold-start/mode-switch (cursor == 0) STILL exposes Previous command and switches tracks!
         curMode = RepeatMode.SHUFFLE
         nav.onModeChanged(queueSize, curIndex, curMode)
+        assertTrue(forwarding.isCommandAvailable(Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM))
+        assertTrue(forwarding.hasPreviousMediaItem())
+        val indexBeforeOriginPrev = curIndex
+        forwarding.seekToPrevious()
+        assertTrue("Origin shuffle seekToPrevious must switch to a different track", curIndex != indexBeforeOriginPrev && curIndex in 0 until queueSize)
+        forwarding.seekToNext()
+        assertEquals("seekToNext immediately returns to original track", indexBeforeOriginPrev, curIndex)
+
+        // >= 5s (10_000ms) in SHUFFLE with history -> directly steps back in history
         val nextShuffle = (nav.navigateNext(queueSize, curIndex, curMode, false) as QueueNavigationOutcome.SwitchTo).targetIndex
         curIndex = nextShuffle
         simulatedPositionMs = 10_000L
         forwarding.seekToPrevious()
-        assertEquals(3, curIndex)
+        assertEquals(indexBeforeOriginPrev, curIndex)
 
         assertTrue(
             "Underlying ExoPlayer seekToPrevious must never be invoked so Media3 3s/5s threshold is bypassed",

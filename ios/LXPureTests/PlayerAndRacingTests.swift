@@ -404,15 +404,15 @@ final class PlayerAndRacingTests: XCTestCase {
         player.previous()
         XCTAssertEqual(player.state.currentIndex, 0)
 
-        // Boundary at index 0 in sequential still restarts with message
-        var receivedMessages: [String] = []
-        let bag = player.events.sink { receivedMessages.append($0.message) }
-        defer { bag.cancel() }
-
+        // Circular wrap at index 0 in sequential jumps directly to last track (index 2),
+        // and manual next at index 2 wraps directly back to index 0.
+        XCTAssertTrue(player.state.canSkipPrevious)
         player.seek(to: 12_000)
         player.previous()
+        XCTAssertEqual(player.state.currentIndex, 2)
+        XCTAssertTrue(player.state.canSkipNext)
+        player.next(isAutoAdvance: false)
         XCTAssertEqual(player.state.currentIndex, 0)
-        XCTAssertTrue(receivedMessages.contains("已是第一首，已重新播放"))
 
         // 2. ListLoop mode: index 0 wraps to last track even when positionMs >= 5s
         player.cycleRepeatMode() // -> .shuffle
@@ -451,6 +451,98 @@ final class PlayerAndRacingTests: XCTestCase {
         player.seek(to: 16_000)
         player.handleRemotePreviousTrackCommand()
         XCTAssertEqual(player.state.currentIndex, 0)
+
+        // 5. Cold-start restored session in .shuffle (non-first index) and .sequential (index 0)
+        // must transition remote commands from disabled -> enabled and switch tracks without tapping Play first.
+        player.clearQueue()
+        XCTAssertFalse(MPRemoteCommandCenter.shared().previousTrackCommand.isEnabled)
+        XCTAssertFalse(MPRemoteCommandCenter.shared().nextTrackCommand.isEnabled)
+
+        let coldTracks = (0..<5).map { makeTrack($0) }
+        let shuffleSessionDir = env.tempDir.appendingPathComponent("cold_restore_shuffle", isDirectory: true)
+        let shuffleStore = PlaybackSessionStore(baseDirectory: shuffleSessionDir)
+        shuffleStore.saveQueueAndCursor(
+            queue: coldTracks,
+            queueSource: nil,
+            currentIndex: 3,
+            positionMs: 42_000,
+            durationMs: 180_000,
+            repeatMode: .shuffle,
+            activeQualityBadge: "HQ",
+            activeProviderName: nil,
+            synchronous: true
+        )
+        let coldShufflePlayer = PlayerController(
+            networkAdvisor: env.advisor,
+            audioCacheManager: env.audioCache,
+            settingsStore: env.settingsStore,
+            libraryStore: env.libraryStore,
+            playbackSessionStore: shuffleStore,
+            userApiManager: env.userApi,
+            musicAggregator: MusicAggregator(session: env.session),
+            downloadManager: DownloadManager(libraryStore: env.libraryStore, session: env.session, userApiManager: env.userApi),
+            autoSkipDelayNs: 60_000_000_000
+        )
+        defer { coldShufflePlayer.clearQueue() }
+        let restoredShuffle = await waitUntilOnMain(timeoutSeconds: 3.0) {
+            coldShufflePlayer.state.queue.count == 5 && coldShufflePlayer.state.currentIndex == 3
+        }
+        XCTAssertTrue(restoredShuffle)
+        XCTAssertEqual(coldShufflePlayer.state.repeatMode, .shuffle)
+        XCTAssertTrue(coldShufflePlayer.state.canSkipPrevious)
+        XCTAssertTrue(coldShufflePlayer.state.canSkipNext)
+        XCTAssertTrue(MPRemoteCommandCenter.shared().previousTrackCommand.isEnabled)
+        XCTAssertTrue(MPRemoteCommandCenter.shared().nextTrackCommand.isEnabled)
+
+        coldShufflePlayer.previous()
+        let prevAfterColdShuffle = coldShufflePlayer.state.currentIndex
+        XCTAssertNotEqual(prevAfterColdShuffle, 3)
+        XCTAssertTrue(prevAfterColdShuffle >= 0 && prevAfterColdShuffle < 5)
+        coldShufflePlayer.next(isAutoAdvance: false)
+        XCTAssertEqual(coldShufflePlayer.state.currentIndex, 3)
+        coldShufflePlayer.clearQueue()
+
+        // 5b. Cold-start restored session in .sequential at index 0 wraps Previous -> last (4) and Next -> 0
+        XCTAssertFalse(MPRemoteCommandCenter.shared().previousTrackCommand.isEnabled)
+        let seqSessionDir = env.tempDir.appendingPathComponent("cold_restore_seq", isDirectory: true)
+        let seqStore = PlaybackSessionStore(baseDirectory: seqSessionDir)
+        seqStore.saveQueueAndCursor(
+            queue: coldTracks,
+            queueSource: nil,
+            currentIndex: 0,
+            positionMs: 15_000,
+            durationMs: 180_000,
+            repeatMode: .sequential,
+            activeQualityBadge: "HQ",
+            activeProviderName: nil,
+            synchronous: true
+        )
+        let coldSeqPlayer = PlayerController(
+            networkAdvisor: env.advisor,
+            audioCacheManager: env.audioCache,
+            settingsStore: env.settingsStore,
+            libraryStore: env.libraryStore,
+            playbackSessionStore: seqStore,
+            userApiManager: env.userApi,
+            musicAggregator: MusicAggregator(session: env.session),
+            downloadManager: DownloadManager(libraryStore: env.libraryStore, session: env.session, userApiManager: env.userApi),
+            autoSkipDelayNs: 60_000_000_000
+        )
+        defer { coldSeqPlayer.clearQueue() }
+        let restoredSeq = await waitUntilOnMain(timeoutSeconds: 3.0) {
+            coldSeqPlayer.state.queue.count == 5 && coldSeqPlayer.state.currentIndex == 0
+        }
+        XCTAssertTrue(restoredSeq)
+        XCTAssertEqual(coldSeqPlayer.state.repeatMode, .sequential)
+        XCTAssertTrue(coldSeqPlayer.state.canSkipPrevious)
+        XCTAssertTrue(coldSeqPlayer.state.canSkipNext)
+        XCTAssertTrue(MPRemoteCommandCenter.shared().previousTrackCommand.isEnabled)
+        XCTAssertTrue(MPRemoteCommandCenter.shared().nextTrackCommand.isEnabled)
+
+        coldSeqPlayer.previous()
+        XCTAssertEqual(coldSeqPlayer.state.currentIndex, 4)
+        coldSeqPlayer.next(isAutoAdvance: false)
+        XCTAssertEqual(coldSeqPlayer.state.currentIndex, 0)
     }
 
     // MARK: - R3: Auto-Skip Across All 4 Modes & Stop Boundaries

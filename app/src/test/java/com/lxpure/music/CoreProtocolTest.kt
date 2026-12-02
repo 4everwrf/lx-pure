@@ -670,14 +670,30 @@ class CoreProtocolTest {
     }
 
     @Test
-    fun customPlaylistLimitAndTrackDeduplicationRules() {
-        assertEquals(10, com.lxpure.music.data.repository.LibraryRepository.MAX_CUSTOM_PLAYLISTS)
+    fun playlistSafetyGuardrailsAndTrackDeduplicationRules() {
+        assertEquals(200, com.lxpure.music.data.repository.LibraryRepository.MAX_TOTAL_PLAYLISTS)
+        assertEquals(5_000, com.lxpure.music.data.repository.LibraryRepository.MAX_TRACKS_PER_PLAYLIST)
+        assertEquals(60, com.lxpure.music.data.repository.LibraryRepository.MAX_PLAYLIST_NAME_LENGTH)
+
         assertTrue(com.lxpure.music.data.repository.LibraryRepository.isCustomPlaylist(null))
         assertTrue(com.lxpure.music.data.repository.LibraryRepository.isCustomPlaylist("   "))
         assertFalse(com.lxpure.music.data.repository.LibraryRepository.isCustomPlaylist("https://music.163.com/playlist?id=1"))
         assertFalse(com.lxpure.music.data.repository.LibraryRepository.isCustomPlaylist("wy:123456"))
 
-        val nineCustomAndTwoExternal = (1L..9L).map { id ->
+        // Playlist name normalization: blank fallback, whitespace trim, 60-char safety cap
+        assertEquals("未命名歌单", com.lxpure.music.data.repository.LibraryRepository.normalizePlaylistName("   \n\t  "))
+        assertEquals("我的歌单", com.lxpure.music.data.repository.LibraryRepository.normalizePlaylistName("  我的歌单  "))
+        assertEquals(
+            "a".repeat(59),
+            com.lxpure.music.data.repository.LibraryRepository.normalizePlaylistName("a".repeat(59) + "   extra")
+        )
+        assertEquals(
+            60,
+            com.lxpure.music.data.repository.LibraryRepository.normalizePlaylistName("歌".repeat(80)).length
+        )
+
+        // Creating more than 10 custom playlists is now allowed up to the 200 total playlist safety cap
+        val mixed199 = (1L..197L).map { id ->
             com.lxpure.music.domain.model.UserPlaylist(
                 id = id,
                 name = "自建$id",
@@ -689,40 +705,41 @@ class CoreProtocolTest {
             )
         } + listOf(
             com.lxpure.music.domain.model.UserPlaylist(
-                id = 100L,
+                id = 500L,
                 name = "网易导入",
                 coverUrl = null,
                 description = "",
                 sourceUrl = "https://music.163.com/playlist?id=1",
                 trackCount = 12,
-                createdAt = 100L
+                createdAt = 500L
             ),
             com.lxpure.music.domain.model.UserPlaylist(
-                id = 101L,
+                id = 501L,
                 name = "飙升榜",
                 coverUrl = null,
                 description = "",
                 sourceUrl = "leaderboard:wy:19723756",
                 trackCount = 50,
-                createdAt = 101L
+                createdAt = 501L
             )
         )
-        assertEquals(9, com.lxpure.music.data.repository.LibraryRepository.customPlaylistCount(nineCustomAndTwoExternal))
-        assertTrue(com.lxpure.music.data.repository.LibraryRepository.canCreateCustomPlaylist(nineCustomAndTwoExternal))
+        assertEquals(197, com.lxpure.music.data.repository.LibraryRepository.customPlaylistCount(mixed199))
+        assertTrue(com.lxpure.music.data.repository.LibraryRepository.canCreatePlaylist(mixed199))
 
-        val tenCustomAndTwoExternal = nineCustomAndTwoExternal +
+        val mixed200 = mixed199 +
             com.lxpure.music.domain.model.UserPlaylist(
-                id = 10L,
-                name = "自建10",
+                id = 200L,
+                name = "自建200",
                 coverUrl = null,
                 description = "",
                 sourceUrl = null,
                 trackCount = 0,
-                createdAt = 10L
+                createdAt = 200L
             )
-        assertEquals(10, com.lxpure.music.data.repository.LibraryRepository.customPlaylistCount(tenCustomAndTwoExternal))
-        assertFalse(com.lxpure.music.data.repository.LibraryRepository.canCreateCustomPlaylist(tenCustomAndTwoExternal))
+        assertEquals(198, com.lxpure.music.data.repository.LibraryRepository.customPlaylistCount(mixed200))
+        assertFalse(com.lxpure.music.data.repository.LibraryRepository.canCreatePlaylist(mixed200))
 
+        // Basic deduplication
         val t1 = Track(id = "wy_1", title = "Song 1", artist = "A")
         val t2 = Track(id = "tx_2", title = "Song 2", artist = "B")
         val t3 = Track(id = "kw_3", title = "Song 3", artist = "C")
@@ -733,6 +750,46 @@ class CoreProtocolTest {
         )
         assertEquals(listOf("kw_3", "wy_4"), uniqueNew.map { it.id })
         assertEquals(3, dupCount)
+
+        // Per-playlist capacity: deduplicate FIRST so duplicates never steal remaining slots
+        val nearFullExisting = (1..4_998).mapTo(HashSet()) { "ex_$it" }
+        val batch = listOf(
+            Track(id = "ex_1", title = "Existing Dup", artist = "A"),
+            Track(id = "new_1", title = "New 1", artist = "A"),
+            Track(id = "new_1", title = "Batch Dup", artist = "A"),
+            Track(id = "new_2", title = "New 2", artist = "A"),
+            Track(id = "new_3", title = "New 3", artist = "A"),
+            Track(id = "new_4", title = "New 4", artist = "A"),
+            Track(id = "new_5", title = "New 5", artist = "A")
+        )
+        val (acceptedPartial, partialDup, partialSkipped) =
+            com.lxpure.music.data.repository.LibraryRepository.planPlaylistTrackAdditions(
+                existingTrackIds = nearFullExisting,
+                tracksToAdd = batch
+            )
+        assertEquals(listOf("new_1", "new_2"), acceptedPartial.map { it.id })
+        assertEquals(2, partialDup)
+        assertEquals(3, partialSkipped)
+
+        // Full playlist (5,000): new unique track is skipped by limit; existing duplicate is counted as duplicate
+        val fullExisting = (1..5_000).mapTo(HashSet()) { "full_$it" }
+        val (acceptedFullNew, fullDupNew, fullSkippedNew) =
+            com.lxpure.music.data.repository.LibraryRepository.planPlaylistTrackAdditions(
+                existingTrackIds = fullExisting,
+                tracksToAdd = listOf(Track(id = "brand_new", title = "Brand New", artist = "B"))
+            )
+        assertTrue(acceptedFullNew.isEmpty())
+        assertEquals(0, fullDupNew)
+        assertEquals(1, fullSkippedNew)
+
+        val (acceptedFullDup, fullDupCount, fullDupSkipped) =
+            com.lxpure.music.data.repository.LibraryRepository.planPlaylistTrackAdditions(
+                existingTrackIds = fullExisting,
+                tracksToAdd = listOf(Track(id = "full_42", title = "Already There", artist = "B"))
+            )
+        assertTrue(acceptedFullDup.isEmpty())
+        assertEquals(1, fullDupCount)
+        assertEquals(0, fullDupSkipped)
     }
 
     @Test

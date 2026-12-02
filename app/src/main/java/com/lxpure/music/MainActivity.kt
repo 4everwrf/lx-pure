@@ -525,30 +525,48 @@ private fun LxPureRoot(container: AppContainer) {
                         },
                         onCreatePlaylist = { name ->
                             scope.launch {
-                                when (val result = container.libraryRepository.createPlaylist(name)) {
+                                val normalizedName = LibraryRepository.normalizePlaylistName(name)
+                                when (val result = container.libraryRepository.createPlaylist(normalizedName)) {
                                     is CreatePlaylistResult.Created ->
-                                        showToast("已创建歌单《$name》")
+                                        showToast("已创建歌单《$normalizedName》")
                                     is CreatePlaylistResult.LimitReached ->
-                                        showToast("最多支持自建 ${result.maxAllowed} 个歌单，请先删除不需要的歌单")
+                                        showToast("歌单总数已达上限（${result.maxAllowed} 个），请先删除不需要的歌单")
                                 }
                             }
                         },
                         onImportExternalPlaylist = { raw ->
                             if (isImportingPlaylist) return@LibraryScreen
+                            if (!LibraryRepository.canCreatePlaylist(playlists)) {
+                                showToast("歌单总数已达上限（${LibraryRepository.MAX_TOTAL_PLAYLISTS} 个），请先删除不需要的歌单")
+                                return@LibraryScreen
+                            }
                             scope.launch {
                                 isImportingPlaylist = true
                                 try {
                                     showToast("正在全量拉取歌单曲目，大歌单请稍候…")
                                     container.musicAggregator.importExternalPlaylist(raw)
                                         .onSuccess { res ->
-                                            container.libraryRepository.createPlaylist(
-                                                name = res.playlist.name,
-                                                description = res.playlist.description,
-                                                coverUrl = res.playlist.coverUrl,
-                                                sourceUrl = raw,
-                                                tracks = res.tracks
-                                            )
-                                            showToast("已导入《${res.playlist.name}》(${res.tracks.size} 首)")
+                                            val displayName = LibraryRepository.normalizePlaylistName(res.playlist.name)
+                                            when (
+                                                val created = container.libraryRepository.createPlaylist(
+                                                    name = displayName,
+                                                    description = res.playlist.description,
+                                                    coverUrl = res.playlist.coverUrl,
+                                                    sourceUrl = raw,
+                                                    tracks = res.tracks
+                                                )
+                                            ) {
+                                                is CreatePlaylistResult.Created -> {
+                                                    val suffix = if (created.truncatedTrackCount > 0) {
+                                                        "，已按单歌单 ${LibraryRepository.MAX_TRACKS_PER_PLAYLIST} 首上限截断"
+                                                    } else {
+                                                        ""
+                                                    }
+                                                    showToast("已导入《$displayName》(${created.addedTrackCount} 首$suffix)")
+                                                }
+                                                is CreatePlaylistResult.LimitReached ->
+                                                    showToast("歌单总数已达上限（${created.maxAllowed} 个），请先删除不需要的歌单")
+                                            }
                                         }
                                         .onFailure { err ->
                                             showToast("导入歌单失败：${err.message}")
@@ -557,9 +575,6 @@ private fun LxPureRoot(container: AppContainer) {
                                     isImportingPlaylist = false
                                 }
                             }
-                        },
-                        onPlaylistLimitReached = {
-                            showToast("最多支持自建 ${LibraryRepository.MAX_CUSTOM_PLAYLISTS} 个歌单，请先删除不需要的歌单")
                         }
                     )
 
@@ -808,15 +823,28 @@ private fun LxPureRoot(container: AppContainer) {
                                 showToast("《${res.playlist.name}》已在我的歌单中")
                                 return@OnlinePlaylistDetailScreen
                             }
+                            val displayName = LibraryRepository.normalizePlaylistName(res.playlist.name)
                             scope.launch {
-                                container.libraryRepository.createPlaylist(
-                                    name = res.playlist.name,
-                                    description = res.playlist.description,
-                                    coverUrl = res.playlist.coverUrl,
-                                    sourceUrl = srcKey,
-                                    tracks = res.tracks
-                                )
-                                showToast("已收藏到我的歌单：《${res.playlist.name}》")
+                                when (
+                                    val created = container.libraryRepository.createPlaylist(
+                                        name = displayName,
+                                        description = res.playlist.description,
+                                        coverUrl = res.playlist.coverUrl,
+                                        sourceUrl = srcKey,
+                                        tracks = res.tracks
+                                    )
+                                ) {
+                                    is CreatePlaylistResult.Created -> {
+                                        val note = if (created.truncatedTrackCount > 0) {
+                                            "（已保留前 ${created.addedTrackCount} 首）"
+                                        } else {
+                                            ""
+                                        }
+                                        showToast("已收藏到我的歌单：《$displayName》$note")
+                                    }
+                                    is CreatePlaylistResult.LimitReached ->
+                                        showToast("歌单总数已达上限（${created.maxAllowed} 个），请先删除不需要的歌单")
+                                }
                             }
                         },
                         onTrackMore = { actionSheetTrack = it }
@@ -848,15 +876,28 @@ private fun LxPureRoot(container: AppContainer) {
                                 showToast("榜单《${res.playlist.name}》已在我的歌单中")
                                 return@OnlinePlaylistDetailScreen
                             }
+                            val displayName = LibraryRepository.normalizePlaylistName(res.playlist.name)
                             scope.launch {
-                                container.libraryRepository.createPlaylist(
-                                    name = res.playlist.name,
-                                    description = res.playlist.description,
-                                    coverUrl = res.playlist.coverUrl,
-                                    sourceUrl = srcKey,
-                                    tracks = res.tracks
-                                )
-                                showToast("已收藏榜单：《${res.playlist.name}》")
+                                when (
+                                    val created = container.libraryRepository.createPlaylist(
+                                        name = displayName,
+                                        description = res.playlist.description,
+                                        coverUrl = res.playlist.coverUrl,
+                                        sourceUrl = srcKey,
+                                        tracks = res.tracks
+                                    )
+                                ) {
+                                    is CreatePlaylistResult.Created -> {
+                                        val note = if (created.truncatedTrackCount > 0) {
+                                            "（已保留前 ${created.addedTrackCount} 首）"
+                                        } else {
+                                            ""
+                                        }
+                                        showToast("已收藏榜单：《$displayName》$note")
+                                    }
+                                    is CreatePlaylistResult.LimitReached ->
+                                        showToast("歌单总数已达上限（${created.maxAllowed} 个），请先删除不需要的歌单")
+                                }
                             }
                         },
                         onTrackMore = { actionSheetTrack = it }
@@ -1117,39 +1158,37 @@ private fun LxPureRoot(container: AppContainer) {
             val containedIds by remember(track.id) {
                 container.libraryRepository.observePlaylistIdsForTrack(track.id)
             }.collectAsState(initial = emptySet())
-            val customPlaylistCount = remember(playlists) {
-                LibraryRepository.customPlaylistCount(playlists)
-            }
             AddToPlaylistSheet(
                 track = track,
                 playlists = playlists,
                 containedPlaylistIds = containedIds,
-                customPlaylistCount = customPlaylistCount,
-                maxCustomPlaylists = LibraryRepository.MAX_CUSTOM_PLAYLISTS,
                 forceDarkStatusBar = isPlayerExpanded,
                 onDismiss = { addToPlaylistTrack = null },
                 onSelectPlaylist = { playlist ->
                     scope.launch {
                         val res = container.libraryRepository.addTracksToPlaylist(playlist.id, listOf(track))
-                        if (res.addedCount > 0) {
-                            showToast("已添加到《${playlist.name}》")
-                        } else {
-                            showToast("《${track.title}》已在《${playlist.name}》中")
+                        when {
+                            res.addedCount > 0 ->
+                                showToast("已添加到《${playlist.name}》")
+                            res.duplicateCount > 0 ->
+                                showToast("《${track.title}》已在《${playlist.name}》中")
+                            res.skippedLimitCount > 0 ->
+                                showToast("歌单《${playlist.name}》已达单歌单 ${LibraryRepository.MAX_TRACKS_PER_PLAYLIST} 首上限")
+                            else ->
+                                showToast("未找到目标歌单")
                         }
                     }
                 },
                 onCreateNewPlaylist = { name ->
                     scope.launch {
-                        when (val res = container.libraryRepository.createPlaylist(name, tracks = listOf(track))) {
+                        val normalizedName = LibraryRepository.normalizePlaylistName(name)
+                        when (val res = container.libraryRepository.createPlaylist(normalizedName, tracks = listOf(track))) {
                             is CreatePlaylistResult.Created ->
-                                showToast("已创建《$name》并加入歌曲")
+                                showToast("已创建《$normalizedName》并加入歌曲")
                             is CreatePlaylistResult.LimitReached ->
-                                showToast("最多支持自建 ${res.maxAllowed} 个歌单，请先删除不需要的歌单")
+                                showToast("歌单总数已达上限（${res.maxAllowed} 个），请先删除不需要的歌单")
                         }
                     }
-                },
-                onLimitReached = {
-                    showToast("最多支持自建 ${LibraryRepository.MAX_CUSTOM_PLAYLISTS} 个歌单，请先删除不需要的歌单")
                 }
             )
         }

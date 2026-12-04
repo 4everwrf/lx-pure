@@ -12,6 +12,19 @@ struct ParsedScriptMeta: Equatable, Sendable {
 struct BundledScriptEntry: Equatable, Sendable {
     let fallbackName: String
     let script: String
+    let sourceUrl: String?
+
+    init(fallbackName: String, script: String, sourceUrl: String? = nil) {
+        self.fallbackName = fallbackName
+        self.script = script
+        self.sourceUrl = sourceUrl
+    }
+}
+
+struct ExportedScriptBundle: Equatable, Sendable {
+    let json: String
+    let exportedCount: Int
+    let skippedCount: Int
 }
 
 enum ScriptBundleParseResult: Equatable, Sendable {
@@ -92,6 +105,106 @@ enum LxScriptParser {
         return brokenJsonHintRegex.firstMatch(in: text, options: [], range: range) != nil
     }
 
+    private static func sanitizeBundledSourceUrl(_ rawUrl: String?) -> String? {
+        let clean = (rawUrl ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty, clean.count <= 1024 else { return nil }
+        for scalar in clean.unicodeScalars {
+            if CharacterSet.whitespacesAndNewlines.contains(scalar) || scalar.value < 0x20 {
+                return nil
+            }
+        }
+        let lower = clean.lowercased()
+        guard lower.hasPrefix("http://") || lower.hasPrefix("https://") else { return nil }
+        return clean
+    }
+
+    static func defaultExportFileName(date: Date = Date()) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.calendar = Calendar(identifier: .gregorian)
+        formatter.dateFormat = "yyyyMMdd"
+        return "lx-pure-sources-\(formatter.string(from: date)).json"
+    }
+
+    /// Serializes selected user-imported custom sources into a portable JSON bundle
+    /// that can be re-imported directly on Android or iOS via `parseScriptBundle`.
+    static func buildExportBundle(
+        sources: [UserApiSource],
+        exportedAtIso: String? = nil
+    ) -> Result<ExportedScriptBundle, Error> {
+        guard !sources.isEmpty else {
+            return .failure(LxRuntimeError.message("请至少选择一个音源"))
+        }
+        let ordered = sources.sorted { $0.priority < $1.priority }
+        guard ordered.count <= maxBundleScriptCount else {
+            return .failure(LxRuntimeError.message("单次最多导出 \(maxBundleScriptCount) 个音源，请取消部分勾选后分批导出"))
+        }
+
+        var scriptObjects: [[String: Any]] = []
+        var skipped = 0
+        for source in ordered {
+            let normalized = normalizeScript(source.script)
+            if isValidBundledScriptCode(normalized) {
+                let cleanName = source.name.trimmingCharacters(in: .whitespacesAndNewlines)
+                var item: [String: Any] = [
+                    "name": cleanName.isEmpty ? "自定义音源" : cleanName,
+                    "code": normalized
+                ]
+                let cleanVersion = source.version.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !cleanVersion.isEmpty { item["version"] = cleanVersion }
+                let cleanAuthor = source.author.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !cleanAuthor.isEmpty { item["author"] = cleanAuthor }
+                if let safeUrl = sanitizeBundledSourceUrl(source.sourceUrl) {
+                    item["sourceUrl"] = safeUrl
+                }
+                scriptObjects.append(item)
+            } else {
+                skipped += 1
+            }
+        }
+        guard !scriptObjects.isEmpty else {
+            return .failure(LxRuntimeError.message("所选音源中未包含可导出的有效脚本"))
+        }
+
+        let timestamp: String
+        if let exportedAtIso, !exportedAtIso.isEmpty {
+            timestamp = exportedAtIso
+        } else {
+            let iso = ISO8601DateFormatter()
+            timestamp = iso.string(from: Date())
+        }
+
+        let root: [String: Any] = [
+            "app": "lx-pure",
+            "type": "lx-sources",
+            "version": 1,
+            "exportedAt": timestamp,
+            "scripts": scriptObjects
+        ]
+
+        let data: Data
+        do {
+            data = try JSONSerialization.data(
+                withJSONObject: root,
+                options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+            )
+        } catch {
+            return .failure(LxRuntimeError.message("生成导出文件失败：\(error.localizedDescription)"))
+        }
+
+        guard data.count <= maxBundlePayloadBytes else {
+            return .failure(LxRuntimeError.message("导出内容体积超过 4 MB 上限，请取消部分音源后分批导出"))
+        }
+        let payload = String(decoding: data, as: UTF8.self)
+        return .success(
+            ExportedScriptBundle(
+                json: payload,
+                exportedCount: scriptObjects.count,
+                skippedCount: skipped
+            )
+        )
+    }
+
     /// Detects and unpacks multi-script JSON bundles (such as Melora `{"app":"melora","type":"lx-sources","scripts":[...]}`
     /// or generic `scripts`/`sources`/`userApis` arrays) while rejecting API error JSON and malformed payloads.
     static func parseScriptBundle(_ rawContent: String) -> ScriptBundleParseResult {
@@ -145,8 +258,9 @@ enum LxScriptParser {
                     let normalized = normalizeScript(singleRawCode)
                     if isValidBundledScriptCode(normalized, minLength: 80) {
                         let rawName = dict["name"] as? String
+                        let safeUrl = sanitizeBundledSourceUrl(dict["sourceUrl"] as? String)
                         return .validBundle(
-                            entries: [BundledScriptEntry(fallbackName: cleanFallbackName(rawName), script: normalized)],
+                            entries: [BundledScriptEntry(fallbackName: cleanFallbackName(rawName), script: normalized, sourceUrl: safeUrl)],
                             skippedCount: 0
                         )
                     }
@@ -169,6 +283,7 @@ enum LxScriptParser {
         for element in candidateArray {
             var rawCode: String?
             var rawName: String?
+            var rawSourceUrl: String?
             if let obj = element as? [String: Any] {
                 for key in scriptCodeKeys {
                     if let str = obj[key] as? String {
@@ -177,6 +292,7 @@ enum LxScriptParser {
                     }
                 }
                 rawName = obj["name"] as? String
+                rawSourceUrl = obj["sourceUrl"] as? String
             } else if let str = element as? String {
                 rawCode = str
             }
@@ -186,7 +302,13 @@ enum LxScriptParser {
             }
             let normalized = normalizeScript(rawCode)
             if isValidBundledScriptCode(normalized) {
-                entries.append(BundledScriptEntry(fallbackName: cleanFallbackName(rawName), script: normalized))
+                entries.append(
+                    BundledScriptEntry(
+                        fallbackName: cleanFallbackName(rawName),
+                        script: normalized,
+                        sourceUrl: sanitizeBundledSourceUrl(rawSourceUrl)
+                    )
+                )
             } else {
                 skipped += 1
             }

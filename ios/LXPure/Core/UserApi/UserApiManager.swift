@@ -420,21 +420,22 @@ final class UserApiManager: ObservableObject, @unchecked Sendable {
         skippedCount: Int
     ) async -> Result<SourceImportBatchResult, Error> {
         var orderedIds: [String] = []
-        var dedupedById: [String: (ParsedScriptMeta, String)] = [:]
+        var dedupedById: [String: (ParsedScriptMeta, String, String?)] = [:]
         for entry in entries {
             let meta = LxScriptParser.parse(entry.script, fallbackName: entry.fallbackName)
             if dedupedById[meta.id] == nil {
                 orderedIds.append(meta.id)
             }
-            dedupedById[meta.id] = (meta, entry.script)
+            let prevUrl = dedupedById[meta.id]?.2
+            dedupedById[meta.id] = (meta, entry.script, entry.sourceUrl ?? prevUrl)
         }
 
-        let orderedParsed: [(ParsedScriptMeta, String)] = orderedIds.compactMap { dedupedById[$0] }
+        let orderedParsed: [(ParsedScriptMeta, String, String?)] = orderedIds.compactMap { dedupedById[$0] }
         let (importedModels, displacedInFlight): ([UserApiSource], [LxJsRuntime]) = await MainActor.run {
             var existing = libraryStore.loadSavedUserApis()
             var nextPriority = (existing.map(\.priority).max() ?? -1) + 1
             var builtList: [UserApiSource] = []
-            for (meta, normalizedScript) in orderedParsed {
+            for (meta, normalizedScript, entrySourceUrl) in orderedParsed {
                 let existingIdx = existing.firstIndex { $0.id == meta.id }
                 let priority: Int
                 if let idx = existingIdx {
@@ -443,8 +444,8 @@ final class UserApiManager: ObservableObject, @unchecked Sendable {
                     priority = nextPriority
                     nextPriority += 1
                 }
-                // Never bind a multi-script JSON bundle URL as a single-script update URL
-                let mergedSourceUrl = existingIdx.flatMap { existing[$0].sourceUrl }
+                // Preserve existing single-script URL or per-entry backup URL; never bind a bundle's own download URL
+                let mergedSourceUrl = existingIdx.flatMap { existing[$0].sourceUrl } ?? entrySourceUrl
                 let built = UserApiSource(
                     id: meta.id,
                     name: meta.name,

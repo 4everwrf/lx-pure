@@ -1525,4 +1525,71 @@ class CoreProtocolTest {
             com.lxpure.music.core.userapi.SourceImportBatchResult(listOf(dummySource), 2).formatUserMessage()
         )
     }
+
+    @Test
+    fun exportScriptBundleRoundTripPreservesOrderSourceUrlAndEnforcesLimits() {
+        val scriptA = "/**\r\n * @name Alpha Export\r\n * @version 2.0.1\r\n * @author AuthorA\r\n */\r\n" +
+            "const { EVENT_NAMES, on, send } = globalThis.lx;\n" +
+            "on(EVENT_NAMES.request, async () => 'https://cdn.example.com/a.mp3');\n" +
+            "send(EVENT_NAMES.inited, { sources: { wy: { type: 'music', actions: ['musicUrl'], qualitys: ['128k'] } } });"
+        val scriptB = "globalThis.lx.on('request', async () => 'https://cdn.example.com/b.mp3');\n" +
+            "globalThis.lx.send('inited', { sources: { kw: { type: 'music', actions: ['musicUrl'], qualitys: ['128k'] } } });"
+
+        val srcHighPriority = com.lxpure.music.domain.model.UserApiSource(
+            id = "s_high", name = "Alpha Export", description = "", version = "2.0.1",
+            author = "AuthorA", homepage = "", script = scriptA,
+            sourceUrl = "  https://example.com/alpha.js  ", enabled = true, priority = 0
+        )
+        val srcLowPriority = com.lxpure.music.domain.model.UserApiSource(
+            id = "s_low", name = "Beta Export", description = "", version = "1.0.0",
+            author = "AuthorB", homepage = "", script = scriptB,
+            sourceUrl = "file:///local/unsafe.js", enabled = false, priority = 2
+        )
+        val srcBroken = com.lxpure.music.domain.model.UserApiSource(
+            id = "s_bad", name = "Broken", description = "", version = "1.0.0",
+            author = "Bad", homepage = "", script = "<html>not a script</html>",
+            sourceUrl = null, enabled = false, priority = 1
+        )
+
+        // 1. Out-of-order input is sorted by priority, invalid entries skipped, unsafe sourceUrl stripped
+        val exported = LxScriptParser.buildExportBundle(
+            sources = listOf(srcLowPriority, srcBroken, srcHighPriority),
+            exportedAtIso = "2026-12-04T00:00:00Z"
+        ).getOrThrow()
+        assertEquals(2, exported.exportedCount)
+        assertEquals(1, exported.skippedCount)
+        assertTrue(com.lxpure.music.core.userapi.UserApiManager.isValidDownloadedPayload(exported.json))
+        assertFalse(com.lxpure.music.core.userapi.UserApiManager.isValidDownloadedScript(exported.json))
+
+        // 2. Round-trip parseScriptBundle preserves priority order, LF normalization, and safe sourceUrl
+        val reparsed = LxScriptParser.parseScriptBundle(exported.json)
+        assertTrue(reparsed is com.lxpure.music.core.userapi.ScriptBundleParseResult.ValidBundle)
+        val valid = reparsed as com.lxpure.music.core.userapi.ScriptBundleParseResult.ValidBundle
+        assertEquals(2, valid.entries.size)
+        assertEquals(0, valid.skippedCount)
+        assertEquals("Alpha Export", valid.entries[0].fallbackName)
+        assertFalse(valid.entries[0].script.contains("\r"))
+        assertEquals("https://example.com/alpha.js", valid.entries[0].sourceUrl)
+        assertEquals("Beta Export", valid.entries[1].fallbackName)
+        assertNull(valid.entries[1].sourceUrl)
+
+        // 3. Default export filename format
+        assertEquals(
+            "lx-pure-sources-20261204.json",
+            LxScriptParser.defaultExportFileName(java.time.LocalDate.of(2026, 12, 4))
+        )
+
+        // 4. Guards: empty, all-invalid, >50 items, >4MB payload
+        assertTrue(LxScriptParser.buildExportBundle(emptyList()).isFailure)
+        assertTrue(LxScriptParser.buildExportBundle(listOf(srcBroken)).isFailure)
+
+        val fiftyOne = (1..51).map { idx -> srcLowPriority.copy(id = "s_$idx", name = "Src $idx", priority = idx) }
+        assertTrue(LxScriptParser.buildExportBundle(fiftyOne).isFailure)
+
+        val bigScript = scriptB + "\n//" + "x".repeat(900_000)
+        val oversizedBatch = (1..5).map { idx ->
+            srcHighPriority.copy(id = "big_$idx", name = "Big $idx", script = bigScript, priority = idx)
+        }
+        assertTrue(LxScriptParser.buildExportBundle(oversizedBatch).isFailure)
+    }
 }

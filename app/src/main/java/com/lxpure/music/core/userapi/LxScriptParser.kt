@@ -1,10 +1,17 @@
 package com.lxpure.music.core.userapi
 
+import com.lxpure.music.domain.model.UserApiSource
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import java.nio.charset.StandardCharsets
+import java.time.Instant
+import java.time.LocalDate
+import java.time.format.DateTimeFormatter
 import java.util.UUID
 
 data class ParsedScriptMeta(
@@ -18,7 +25,14 @@ data class ParsedScriptMeta(
 
 data class BundledScriptEntry(
     val fallbackName: String,
-    val script: String
+    val script: String,
+    val sourceUrl: String? = null
+)
+
+data class ExportedScriptBundle(
+    val json: String,
+    val exportedCount: Int,
+    val skippedCount: Int = 0
 )
 
 sealed class ScriptBundleParseResult {
@@ -83,6 +97,90 @@ object LxScriptParser {
         return hasLxScriptMarkers(trimmed)
     }
 
+    private val exportJson = Json { prettyPrint = true }
+
+    private fun sanitizeBundledSourceUrl(rawUrl: String?): String? {
+        val clean = rawUrl.orEmpty().trim()
+        if (clean.isEmpty() || clean.length > 1024) return null
+        if (clean.any { it.isWhitespace() || it.code < 0x20 }) return null
+        val isHttp = clean.startsWith("http://", ignoreCase = true) ||
+            clean.startsWith("https://", ignoreCase = true)
+        return if (isHttp) clean else null
+    }
+
+    fun defaultExportFileName(date: LocalDate = LocalDate.now()): String =
+        "lx-pure-sources-${date.format(DateTimeFormatter.BASIC_ISO_DATE)}.json"
+
+    /**
+     * Serializes selected user-imported custom sources into a portable JSON bundle
+     * that can be re-imported directly on Android or iOS via `parseScriptBundle`.
+     */
+    fun buildExportBundle(
+        sources: List<UserApiSource>,
+        exportedAtIso: String = Instant.now().toString()
+    ): Result<ExportedScriptBundle> {
+        if (sources.isEmpty()) {
+            return Result.failure(IllegalArgumentException("请至少选择一个音源"))
+        }
+        val ordered = sources.sortedBy { it.priority }
+        if (ordered.size > MAX_BUNDLE_SCRIPT_COUNT) {
+            return Result.failure(
+                IllegalArgumentException("单次最多导出 $MAX_BUNDLE_SCRIPT_COUNT 个音源，请取消部分勾选后分批导出")
+            )
+        }
+
+        val validEntries = mutableListOf<Triple<UserApiSource, String, String?>>()
+        var skipped = 0
+        for (source in ordered) {
+            val normalized = normalizeScript(source.script)
+            if (isValidBundledScriptCode(normalized)) {
+                validEntries.add(Triple(source, normalized, sanitizeBundledSourceUrl(source.sourceUrl)))
+            } else {
+                skipped++
+            }
+        }
+        if (validEntries.isEmpty()) {
+            return Result.failure(IllegalArgumentException("所选音源中未包含可导出的有效脚本"))
+        }
+
+        val root = buildJsonObject {
+            put("app", "lx-pure")
+            put("type", "lx-sources")
+            put("version", 1)
+            put("exportedAt", exportedAtIso)
+            put(
+                "scripts",
+                buildJsonArray {
+                    for ((source, normalizedCode, safeUrl) in validEntries) {
+                        add(
+                            buildJsonObject {
+                                put("name", source.name.trim().ifEmpty { "自定义音源" })
+                                if (source.version.isNotBlank()) put("version", source.version.trim())
+                                if (source.author.isNotBlank()) put("author", source.author.trim())
+                                if (safeUrl != null) put("sourceUrl", safeUrl)
+                                put("code", normalizedCode)
+                            }
+                        )
+                    }
+                }
+            )
+        }
+
+        val payload = exportJson.encodeToString(JsonObject.serializer(), root)
+        if (payload.toByteArray(StandardCharsets.UTF_8).size > MAX_BUNDLE_PAYLOAD_BYTES) {
+            return Result.failure(
+                IllegalArgumentException("导出内容体积超过 4 MB 上限，请取消部分音源后分批导出")
+            )
+        }
+        return Result.success(
+            ExportedScriptBundle(
+                json = payload,
+                exportedCount = validEntries.size,
+                skippedCount = skipped
+            )
+        )
+    }
+
     /**
      * Detects and unpacks multi-script JSON bundles (such as Melora `{"app":"melora","type":"lx-sources","scripts":[...]}`
      * or generic `scripts`/`sources`/`userApis` arrays) while rejecting API error JSON and malformed payloads.
@@ -122,8 +220,11 @@ object LxScriptParser {
                         val normalized = normalizeScript(singleRawCode)
                         if (isValidBundledScriptCode(normalized, minLength = 80)) {
                             val rawName = (root["name"] as? JsonPrimitive)?.takeIf { it.isString }?.content
+                            val safeSourceUrl = sanitizeBundledSourceUrl(
+                                (root["sourceUrl"] as? JsonPrimitive)?.takeIf { it.isString }?.content
+                            )
                             return ScriptBundleParseResult.ValidBundle(
-                                entries = listOf(BundledScriptEntry(cleanFallbackName(rawName), normalized)),
+                                entries = listOf(BundledScriptEntry(cleanFallbackName(rawName), normalized, safeSourceUrl)),
                                 skippedCount = 0
                             )
                         }
@@ -146,20 +247,24 @@ object LxScriptParser {
         for (element in candidateArray) {
             val rawCode: String?
             val rawName: String?
+            val rawSourceUrl: String?
             when (element) {
                 is JsonObject -> {
                     rawCode = scriptCodeKeys.firstNotNullOfOrNull { key ->
                         (element[key] as? JsonPrimitive)?.takeIf { it.isString }?.content
                     }
                     rawName = (element["name"] as? JsonPrimitive)?.takeIf { it.isString }?.content
+                    rawSourceUrl = (element["sourceUrl"] as? JsonPrimitive)?.takeIf { it.isString }?.content
                 }
                 is JsonPrimitive -> {
                     rawCode = if (element.isString) element.content else null
                     rawName = null
+                    rawSourceUrl = null
                 }
                 else -> {
                     rawCode = null
                     rawName = null
+                    rawSourceUrl = null
                 }
             }
             if (rawCode == null) {
@@ -168,7 +273,13 @@ object LxScriptParser {
             }
             val normalized = normalizeScript(rawCode)
             if (isValidBundledScriptCode(normalized)) {
-                entries.add(BundledScriptEntry(cleanFallbackName(rawName), normalized))
+                entries.add(
+                    BundledScriptEntry(
+                        fallbackName = cleanFallbackName(rawName),
+                        script = normalized,
+                        sourceUrl = sanitizeBundledSourceUrl(rawSourceUrl)
+                    )
+                )
             } else {
                 skipped++
             }

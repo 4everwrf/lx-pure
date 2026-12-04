@@ -1855,6 +1855,120 @@ final class CoreProtocolTests: XCTestCase {
         store.flushPendingWrites()
     }
 
+    @MainActor
+    func testExportScriptBundleRoundTripAndMigrationRestoreParity() async throws {
+        let scriptA = "/**\r\n * @name Alpha Export\r\n * @version 2.0.1\r\n * @author AuthorA\r\n */\r\n" +
+            "const { EVENT_NAMES, on, send } = globalThis.lx;\n" +
+            "on(EVENT_NAMES.request, async () => 'https://cdn.example.com/a.mp3');\n" +
+            "send(EVENT_NAMES.inited, { sources: { wy: { type: 'music', actions: ['musicUrl'], qualitys: ['128k'] } } });"
+        let scriptB = "globalThis.lx.on('request', async () => 'https://cdn.example.com/b.mp3');\n" +
+            "globalThis.lx.send('inited', { sources: { kw: { type: 'music', actions: ['musicUrl'], qualitys: ['128k'] } } });"
+
+        let srcHigh = UserApiSource(
+            id: "s_high", name: "Alpha Export", description: "", version: "2.0.1",
+            author: "AuthorA", homepage: "", script: scriptA,
+            sourceUrl: "  https://example.com/alpha.js  ", enabled: true, priority: 0
+        )
+        let srcLow = UserApiSource(
+            id: "s_low", name: "Beta Export", description: "", version: "1.0.0",
+            author: "AuthorB", homepage: "", script: scriptB,
+            sourceUrl: "file:///local/unsafe.js", enabled: false, priority: 2
+        )
+        let srcBroken = UserApiSource(
+            id: "s_bad", name: "Broken", description: "", version: "1.0.0",
+            author: "Bad", homepage: "", script: "<html>not a script</html>",
+            sourceUrl: nil, enabled: false, priority: 1
+        )
+
+        // 1. Export orders by priority, skips invalid entries, strips unsafe sourceUrl
+        let exported = try LxScriptParser.buildExportBundle(
+            sources: [srcLow, srcBroken, srcHigh],
+            exportedAtIso: "2026-12-04T00:00:00Z"
+        ).get()
+        XCTAssertEqual(exported.exportedCount, 2)
+        XCTAssertEqual(exported.skippedCount, 1)
+        XCTAssertTrue(UserApiManager.isValidDownloadedPayload(exported.json))
+        XCTAssertFalse(UserApiManager.isValidDownloadedScript(exported.json))
+
+        // 2. Round-trip parseScriptBundle preserves order, LF normalization, and safe sourceUrl
+        guard case .validBundle(let entries, let skipped) = LxScriptParser.parseScriptBundle(exported.json) else {
+            XCTFail("Expected validBundle when parsing exported bundle JSON")
+            return
+        }
+        XCTAssertEqual(entries.count, 2)
+        XCTAssertEqual(skipped, 0)
+        XCTAssertEqual(entries[0].fallbackName, "Alpha Export")
+        XCTAssertFalse(entries[0].script.contains("\r"))
+        XCTAssertEqual(entries[0].sourceUrl, "https://example.com/alpha.js")
+        XCTAssertEqual(entries[1].fallbackName, "Beta Export")
+        XCTAssertNil(entries[1].sourceUrl)
+
+        // 3. End-to-end migration import into a fresh LibraryStore restores priority order & safe sourceUrl
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("lxpure_export_roundtrip_\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let store = LibraryStore(baseDirectory: tempDir)
+        let advisor = NetworkQualityAdvisor(startMonitoring: false, initialConnected: true, initialMetered: false)
+        let userApi = UserApiManager(
+            libraryStore: store,
+            session: .shared,
+            aggregator: MusicAggregator(session: .shared),
+            networkAdvisor: advisor
+        )
+        await userApi.awaitInitialLoadIfNeeded(timeoutSec: 2.0)
+
+        let restored = try await userApi.importRawPayload(exported.json).get()
+        XCTAssertEqual(restored.imported.count, 2)
+        XCTAssertEqual(restored.skippedCount, 0)
+        XCTAssertEqual(restored.imported[0].name, "Alpha Export")
+        XCTAssertEqual(restored.imported[0].priority, 0)
+        XCTAssertEqual(restored.imported[0].sourceUrl, "https://example.com/alpha.js")
+        XCTAssertEqual(restored.imported[1].name, "Beta Export")
+        XCTAssertEqual(restored.imported[1].priority, 1)
+        XCTAssertNil(restored.imported[1].sourceUrl)
+
+        for item in restored.imported {
+            await userApi.removeSource(id: item.id)
+        }
+        store.flushPendingWrites()
+
+        // 4. Guards: empty, all-invalid, >50 items, >4MB payload, filename format
+        var comps = DateComponents()
+        comps.calendar = Calendar(identifier: .gregorian)
+        comps.year = 2026
+        comps.month = 12
+        comps.day = 4
+        if let fixedDate = comps.date {
+            XCTAssertEqual(LxScriptParser.defaultExportFileName(date: fixedDate), "lx-pure-sources-20261204.json")
+        }
+        if case .success = LxScriptParser.buildExportBundle(sources: []) {
+            XCTFail("Expected empty export selection to fail")
+        }
+        if case .success = LxScriptParser.buildExportBundle(sources: [srcBroken]) {
+            XCTFail("Expected all-invalid export selection to fail")
+        }
+        let fiftyOne = (1...51).map { idx in
+            UserApiSource(
+                id: "s_\(idx)", name: "Src \(idx)", description: "", version: "1.0.0",
+                author: "A", homepage: "", script: scriptB, sourceUrl: nil, enabled: true, priority: idx
+            )
+        }
+        if case .success = LxScriptParser.buildExportBundle(sources: fiftyOne) {
+            XCTFail("Expected >50 sources export to fail")
+        }
+        let bigScript = scriptB + "\n//" + String(repeating: "x", count: 900_000)
+        let oversizedBatch = (1...5).map { idx in
+            UserApiSource(
+                id: "big_\(idx)", name: "Big \(idx)", description: "", version: "1.0.0",
+                author: "A", homepage: "", script: bigScript, sourceUrl: nil, enabled: true, priority: idx
+            )
+        }
+        if case .success = LxScriptParser.buildExportBundle(sources: oversizedBatch) {
+            XCTFail("Expected >4MB export payload to fail")
+        }
+    }
+
     func testWeakNetworkAutoResumePolicyAndBufferContract() {
         XCTAssertEqual(PlayerController.preferredForwardBufferDurationSec, 60.0)
         XCTAssertEqual(PlaybackRecoveryPolicy.networkAutoResumeWindowMs, 120_000)

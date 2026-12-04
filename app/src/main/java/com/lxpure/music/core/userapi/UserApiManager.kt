@@ -671,17 +671,18 @@ class UserApiManager private constructor(
     }
 
     private suspend fun importParsedBundle(parsed: ScriptBundleParseResult.ValidBundle): Result<SourceImportBatchResult> {
-        val deduped = LinkedHashMap<String, Pair<ParsedScriptMeta, String>>()
+        val deduped = LinkedHashMap<String, Triple<ParsedScriptMeta, String, String?>>()
         for (entry in parsed.entries) {
             val meta = LxScriptParser.parse(entry.script, entry.fallbackName)
-            deduped[meta.id] = meta to entry.script
+            val prevUrl = deduped[meta.id]?.third
+            deduped[meta.id] = Triple(meta, entry.script, entry.sourceUrl ?: prevUrl)
         }
 
         val importedModels = priorityMutex.withLock {
             val existingById = requireDao().getAllOnce().associateBy { it.id }
             var nextPriority = (existingById.values.maxOfOrNull { it.priority } ?: -1) + 1
             val models = mutableListOf<UserApiSource>()
-            for ((meta, normalizedScript) in deduped.values) {
+            for ((meta, normalizedScript, entrySourceUrl) in deduped.values) {
                 val existingMatch = existingById[meta.id]
                 val priority = existingMatch?.priority ?: nextPriority++
                 val entity = UserApiEntity(
@@ -692,8 +693,8 @@ class UserApiManager private constructor(
                     author = meta.author,
                     homepage = meta.homepage,
                     script = normalizedScript,
-                    // Never bind a multi-script JSON bundle URL as a single-script update URL
-                    sourceUrl = existingMatch?.sourceUrl,
+                    // Preserve existing single-script URL or per-entry URL from backup; never bind a bundle's own download URL
+                    sourceUrl = existingMatch?.sourceUrl ?: entrySourceUrl,
                     enabled = true,
                     priority = priority,
                     addedAt = existingMatch?.addedAt ?: System.currentTimeMillis()

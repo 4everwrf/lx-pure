@@ -85,6 +85,8 @@ final class PlayerController: ObservableObject {
     let progress = PlaybackProgressModel()
     let events = PassthroughSubject<PlayerUiEvent, Never>()
 
+    nonisolated static let preferredForwardBufferDurationSec: TimeInterval = 60.0
+
     private static let preloadWindowMs: Int64 = 20_000
     private static let minTrackDurationForPreloadMs: Int64 = 25_000
     private static let preloadMaxAgeSec: TimeInterval = 300.0
@@ -105,6 +107,7 @@ final class PlayerController: ObservableObject {
     private let musicAggregator: MusicAggregator
     private let downloadManager: DownloadManager
     private let autoSkipDelayNs: UInt64
+    private let monotonicNowMs: () -> Int64
 
     private var timeObserver: Any?
     private var statusObservation: NSKeyValueObservation?
@@ -115,6 +118,7 @@ final class PlayerController: ObservableObject {
     private var interruptionObserver: NSObjectProtocol?
     private var routeChangeObserver: NSObjectProtocol?
     private var sourcesCancellable: AnyCancellable?
+    private var networkObserverToken: UUID?
 
     private var resolveTask: Task<Void, Never>?
     private var recoveryTask: Task<Void, Never>?
@@ -145,9 +149,11 @@ final class PlayerController: ObservableObject {
     private var runtimeRetryCount = 0
     private var autoSkippedTrackIndices = Set<Int>()
     private var allowAutoSkipForCurrentLoad = true
+    private var preserveExclusionsForCurrentLoad = false
     private var isRecoveringError = false
     private var resumeAfterInterruption = false
     private var hasUserInitiatedPlayback = false
+    private var pendingNetworkRecovery: PendingNetworkRecovery?
 
     private var preloadAttemptedForTrackId: String?
     private var preloadedNext: PreloadedNextItem?
@@ -171,7 +177,8 @@ final class PlayerController: ObservableObject {
         userApiManager: UserApiManager,
         musicAggregator: MusicAggregator,
         downloadManager: DownloadManager,
-        autoSkipDelayNs: UInt64 = 1_200_000_000
+        autoSkipDelayNs: UInt64 = 1_200_000_000,
+        monotonicNowMs: @escaping () -> Int64 = { Int64(ProcessInfo.processInfo.systemUptime * 1000.0) }
     ) {
         self.networkAdvisor = networkAdvisor
         self.audioCacheManager = audioCacheManager
@@ -182,6 +189,7 @@ final class PlayerController: ObservableObject {
         self.musicAggregator = musicAggregator
         self.downloadManager = downloadManager
         self.autoSkipDelayNs = autoSkipDelayNs
+        self.monotonicNowMs = monotonicNowMs
 
         player.automaticallyWaitsToMinimizeStalling = true
         configureAudioSession()
@@ -189,7 +197,49 @@ final class PlayerController: ObservableObject {
         observePlayerState()
         observeAudioSessionNotifications()
         observeSourceConfigChanges()
+        observeNetworkConnectivity()
         restoreLastSessionAsync()
+    }
+
+    private func observeNetworkConnectivity() {
+        networkObserverToken = networkAdvisor.addConnectivityObserver { [weak self] isConnected in
+            guard isConnected else { return }
+            Task { @MainActor [weak self] in
+                self?.maybeAutoResumeOnNetworkRestored()
+            }
+        }
+    }
+
+    private func maybeAutoResumeOnNetworkRestored() {
+        guard let pending = pendingNetworkRecovery else { return }
+        let nowMs = monotonicNowMs()
+        if nowMs < pending.armedAtMs ||
+            (nowMs - pending.armedAtMs) > PlaybackRecoveryPolicy.networkAutoResumeWindowMs {
+            pendingNetworkRecovery = nil
+            return
+        }
+        let hasReadySource = userApiManager.hasReadySource()
+        guard state.currentTrack?.id == pending.trackId,
+              hasReadySource else {
+            pendingNetworkRecovery = nil
+            return
+        }
+        let shouldTrigger = PlaybackRecoveryPolicy.shouldTriggerNetworkAutoResume(
+            pending: pending,
+            isNetworkConnected: networkAdvisor.isNetworkConnected(),
+            hasReadySource: hasReadySource,
+            currentTrackId: state.currentTrack?.id,
+            isPlaying: state.isPlaying,
+            isBuffering: state.isBuffering,
+            isTransitioningOrRecovering: isRecoveringError || resolveTask != nil || recoveryTask != nil,
+            nowMs: nowMs
+        )
+        guard shouldTrigger else { return }
+
+        pendingNetworkRecovery = nil
+        runtimeRetryCount = 0
+        events.send(PlayerUiEvent(message: "网络已恢复，正在自动续播…"))
+        loadAndPlayCurrent(resetRecoveryState: true, seekToMs: pending.resumePositionMs)
     }
 
     private func observeSourceConfigChanges() {
@@ -388,6 +438,9 @@ final class PlayerController: ObservableObject {
     }
 
     deinit {
+        if let token = networkObserverToken {
+            networkAdvisor.removeConnectivityObserver(token)
+        }
         if let timeObserver {
             player.removeTimeObserver(timeObserver)
         }
@@ -434,6 +487,7 @@ final class PlayerController: ObservableObject {
 
     func playTracks(_ tracks: [Track], startIndex: Int = 0, queueSource: PlaybackQueueSource? = nil) {
         guard !tracks.isEmpty else { return }
+        pendingNetworkRecovery = nil
         hasUserInitiatedPlayback = true
         let safeIndex = min(max(startIndex, 0), tracks.count - 1)
         if resolveTask != nil &&
@@ -461,6 +515,7 @@ final class PlayerController: ObservableObject {
 
     func selectQueueIndex(_ index: Int) {
         guard index >= 0 && index < state.queue.count else { return }
+        pendingNetworkRecovery = nil
         hasUserInitiatedPlayback = true
         autoSkippedTrackIndices.removeAll()
         pendingQualityOverride = nil
@@ -545,6 +600,7 @@ final class PlayerController: ObservableObject {
     func removeFromQueue(at index: Int) {
         hasUserInitiatedPlayback = true
         guard index >= 0 && index < state.queue.count else { return }
+        pendingNetworkRecovery = nil
         cancelPendingAutoSkipCountdown()
         autoSkippedTrackIndices.removeAll()
         let removingCurrent = (index == state.currentIndex)
@@ -599,20 +655,11 @@ final class PlayerController: ObservableObject {
         stopAndReset()
     }
 
-    func togglePlayPause() {
-        if state.currentTrack == nil { return }
-        // If user taps Play while an auto-skip countdown is pending after a failure (button visibly shows ▶),
-        // cancel the countdown and immediately retry playing the current track instead of swallowing the tap.
-        if recoveryTask != nil && resolveTask == nil && !isRecoveringError && !state.isPlaying && !state.isBuffering {
-            recoveryTask?.cancel()
-            recoveryTask = nil
-            autoSkippedTrackIndices.removeAll()
-            let resumeMs = max(progress.positionMs, pendingResumePositionMs)
-            loadAndPlayCurrent(resetRecoveryState: true, seekToMs: resumeMs)
-            return
-        }
+    func pause() {
+        pendingNetworkRecovery = nil
+        wantsPlayback = false
+        resumeAfterInterruption = false
         if resolveTask != nil || recoveryTask != nil || isRecoveringError {
-            wantsPlayback = false
             autoSkippedTrackIndices.removeAll()
             resolveTask?.cancel()
             resolveTask = nil
@@ -625,7 +672,6 @@ final class PlayerController: ObservableObject {
             isSeeking = false
             isRestartingForPlay = false
             isRecoveringError = false
-            resumeAfterInterruption = false
             player.pause()
             state.isBuffering = false
             state.isPlaying = false
@@ -634,15 +680,8 @@ final class PlayerController: ObservableObject {
             updateNowPlayingInfo()
             return
         }
-        if player.currentItem == nil || player.currentItem?.status == .failed {
-            let resumeMs = max(progress.positionMs, pendingResumePositionMs)
-            loadAndPlayCurrent(resetRecoveryState: true, seekToMs: resumeMs)
-            return
-        }
         if state.isPlaying || state.isBuffering || isRestartingForPlay || player.timeControlStatus != .paused {
             let wasStuckBeforeReady = !hasEnteredReadyForActiveMedia
-            wantsPlayback = false
-            resumeAfterInterruption = false
             activeSeekToken = UUID()
             isSeeking = false
             isRestartingForPlay = false
@@ -659,6 +698,33 @@ final class PlayerController: ObservableObject {
             pendingResumePositionMs = progress.positionMs
             persistCursor(force: true)
             updateNowPlayingInfo()
+        }
+    }
+
+    func togglePlayPause() {
+        pendingNetworkRecovery = nil
+        if state.currentTrack == nil { return }
+        // If user taps Play while an auto-skip countdown is pending after a failure (button visibly shows ▶),
+        // cancel the countdown and immediately retry playing the current track instead of swallowing the tap.
+        if recoveryTask != nil && resolveTask == nil && !isRecoveringError && !state.isPlaying && !state.isBuffering {
+            recoveryTask?.cancel()
+            recoveryTask = nil
+            autoSkippedTrackIndices.removeAll()
+            let resumeMs = max(progress.positionMs, pendingResumePositionMs)
+            loadAndPlayCurrent(resetRecoveryState: true, seekToMs: resumeMs)
+            return
+        }
+        if resolveTask != nil || recoveryTask != nil || isRecoveringError {
+            pause()
+            return
+        }
+        if player.currentItem == nil || player.currentItem?.status == .failed {
+            let resumeMs = max(progress.positionMs, pendingResumePositionMs)
+            loadAndPlayCurrent(resetRecoveryState: true, seekToMs: resumeMs)
+            return
+        }
+        if state.isPlaying || state.isBuffering || isRestartingForPlay || player.timeControlStatus != .paused {
+            pause()
         } else {
             wantsPlayback = true
             activateAudioSession()
@@ -684,6 +750,14 @@ final class PlayerController: ObservableObject {
         progress.positionMs = clamped
         state.positionMs = clamped
         pendingResumePositionMs = clamped
+        if let pending = pendingNetworkRecovery, pending.trackId == state.currentTrack?.id {
+            pendingNetworkRecovery = PendingNetworkRecovery(
+                trackId: pending.trackId,
+                queueIndex: pending.queueIndex,
+                resumePositionMs: clamped,
+                armedAtMs: pending.armedAtMs
+            )
+        }
         let resumePlayAfterSeek = isRestartingForPlay || (pendingInitialSeekMs != nil && state.isPlaying)
         isRestartingForPlay = false
         if let item = player.currentItem {
@@ -726,6 +800,7 @@ final class PlayerController: ObservableObject {
 
     func next(isAutoAdvance: Bool = false) {
         guard !state.queue.isEmpty else { return }
+        pendingNetworkRecovery = nil
         hasUserInitiatedPlayback = true
         if !isAutoAdvance { autoSkippedTrackIndices.removeAll() }
 
@@ -761,6 +836,7 @@ final class PlayerController: ObservableObject {
             failedTrackIdsForCurrentTrack.removeAll()
             runtimeRetryCount = 0
             allowAutoSkipForCurrentLoad = true
+            preserveExclusionsForCurrentLoad = false
             isRecoveringError = false
             lastRecoveryStartPositionMs = 0
             pendingResumePositionMs = 0
@@ -820,6 +896,7 @@ final class PlayerController: ObservableObject {
 
     func previous() {
         guard !state.queue.isEmpty else { return }
+        pendingNetworkRecovery = nil
         hasUserInitiatedPlayback = true
         let outcome = queueNavigator.navigatePrevious(
             queueSize: state.queue.count,
@@ -852,6 +929,7 @@ final class PlayerController: ObservableObject {
 
     private func restartCurrentTrack(forcePlay: Bool, message: String?) {
         guard state.currentTrack != nil else { return }
+        pendingNetworkRecovery = nil
         let alreadyLoadingFromStart = resolveTask != nil &&
             !isRecoveringError &&
             pendingResumePositionMs == 0 &&
@@ -952,6 +1030,7 @@ final class PlayerController: ObservableObject {
     }
 
     private func stopAtQueueEnd(message: String?) {
+        pendingNetworkRecovery = nil
         resolveTask?.cancel()
         resolveTask = nil
         recoveryTask?.cancel()
@@ -999,6 +1078,7 @@ final class PlayerController: ObservableObject {
     }
 
     func changePreferredQuality(_ quality: AudioQuality) {
+        pendingNetworkRecovery = nil
         autoSkippedTrackIndices.removeAll()
         settingsStore.update { $0.preferredQuality = quality }
         clearPreloadedNext()
@@ -1027,6 +1107,7 @@ final class PlayerController: ObservableObject {
     }
 
     func switchSource(sourceId: String) {
+        pendingNetworkRecovery = nil
         guard let track = state.currentTrack else { return }
         if track.isLocal {
             events.send(PlayerUiEvent(message: "当前播放本地音频，无需切换在线音源"))
@@ -1047,6 +1128,7 @@ final class PlayerController: ObservableObject {
     }
 
     func switchToAlternateSource() {
+        pendingNetworkRecovery = nil
         guard let track = state.currentTrack else { return }
         if track.isLocal {
             events.send(PlayerUiEvent(message: "当前播放本地音频，无需换源"))
@@ -1102,6 +1184,7 @@ final class PlayerController: ObservableObject {
                 try? await Task.sleep(nanoseconds: sleepNs)
             }
             guard !Task.isCancelled, let self else { return }
+            self.pendingNetworkRecovery = nil
             self.wantsPlayback = false
             self.resumeAfterInterruption = false
             self.resolveTask?.cancel()
@@ -1138,12 +1221,14 @@ final class PlayerController: ObservableObject {
         allowAutoSkipOnFailure: Bool = true
     ) {
         guard let track = state.currentTrack else { return }
+        pendingNetworkRecovery = nil
 
         let effectiveQualityOverride = qualityOverride ?? pendingQualityOverride
         pendingQualityOverride = nil
         let previousActiveSourceId = activeStreamSourceId
         if resetRecoveryState {
             allowAutoSkipForCurrentLoad = !preserveExclusions && allowAutoSkipOnFailure
+            preserveExclusionsForCurrentLoad = preserveExclusions
         }
 
         resolveTask?.cancel()
@@ -1165,7 +1250,7 @@ final class PlayerController: ObservableObject {
             activeCacheKey = nil
             runtimeRetryCount = 0
             isRecoveringError = false
-            lastRecoveryStartPositionMs = 0
+            lastRecoveryStartPositionMs = preserveExclusions ? max(seekToMs, 0) : 0
         }
 
         let loadToken = UUID()
@@ -1303,7 +1388,11 @@ final class PlayerController: ObservableObject {
             switch result {
             case .success(let resolved):
                 guard let remoteUrl = LxJsRuntime.parseLenientURL(resolved.url) else {
-                    self.handleResolutionFailure(track: track, message: "返回的音频地址无效")
+                    self.handleResolutionFailure(
+                        track: track,
+                        message: "返回的音频地址无效",
+                        allowNetworkAutoResume: !preserveExclusions && !self.preserveExclusionsForCurrentLoad
+                    )
                     return
                 }
                 let actuallySwitchedSource = resolved.switchedSource ||
@@ -1378,7 +1467,8 @@ final class PlayerController: ObservableObject {
                     message: msg,
                     openSourceManager: noSource,
                     allowAutoSkip: self.allowAutoSkipForCurrentLoad && !unsupportedWithoutFallback,
-                    preferFallbackErrorOnStop: preferFallbackErrorOnStop
+                    preferFallbackErrorOnStop: preferFallbackErrorOnStop,
+                    allowNetworkAutoResume: !preserveExclusions && !self.preserveExclusionsForCurrentLoad && !unsupportedWithoutFallback
                 )
             }
         }
@@ -1444,6 +1534,7 @@ final class PlayerController: ObservableObject {
     ) {
         // Clear resolveTask before arming bufferingWatchdogTask (loadAndPlayCurrent's defer runs after return)
         resolveTask = nil
+        pendingNetworkRecovery = nil
         activateAudioSession()
         wantsPlayback = true
         hasEnteredReadyForActiveMedia = false
@@ -1474,7 +1565,7 @@ final class PlayerController: ObservableObject {
         let asset = prebuiltAsset ?? Self.makeURLAsset(url: url, isRemote: isRemote)
         let item = AVPlayerItem(asset: asset)
         if isRemote {
-            item.preferredForwardBufferDuration = 8.0
+            item.preferredForwardBufferDuration = Self.preferredForwardBufferDurationSec
         }
         pendingInitialSeekMs = effectiveSeekMs > 0 ? effectiveSeekMs : nil
         if effectiveSeekMs > 0 {
@@ -1570,8 +1661,16 @@ final class PlayerController: ObservableObject {
         message: String,
         openSourceManager: Bool = false,
         allowAutoSkip: Bool = true,
-        preferFallbackErrorOnStop: Bool = false
+        preferFallbackErrorOnStop: Bool = false,
+        allowNetworkAutoResume: Bool = true
     ) {
+        let wasUserPausedOrSuppressed = !wantsPlayback &&
+            !state.isPlaying &&
+            !state.isBuffering &&
+            !isRecoveringError &&
+            resolveTask == nil
+        pendingNetworkRecovery = nil
+        resolveTask = nil
         wantsPlayback = false
         detachCurrentPlayerItem()
         isRecoveringError = false
@@ -1635,6 +1734,22 @@ final class PlayerController: ObservableObject {
         }
 
         autoSkippedTrackIndices.removeAll()
+        if PlaybackRecoveryPolicy.shouldArmNetworkAutoResume(
+            isLocalTrack: track.isLocal,
+            hasReadySource: userApiManager.hasReadySource(),
+            isNetworkConnected: networkAdvisor.isNetworkConnected(),
+            isUserPausedOrSuppressed: !allowNetworkAutoResume || wasUserPausedOrSuppressed,
+            preserveExclusions: !allowNetworkAutoResume
+        ) {
+            pendingNetworkRecovery = PendingNetworkRecovery(
+                trackId: track.id,
+                queueIndex: state.currentIndex,
+                resumePositionMs: max(pendingResumePositionMs, progress.positionMs),
+                armedAtMs: monotonicNowMs()
+            )
+            events.send(PlayerUiEvent(message: "网络波动导致播放中断，2 分钟内恢复网络将自动续播"))
+            return
+        }
         events.send(PlayerUiEvent(message: message))
     }
 
@@ -1667,7 +1782,11 @@ final class PlayerController: ObservableObject {
     private func handleRuntimePlaybackError(item: AVPlayerItem, error: Error?) {
         guard let track = state.currentTrack, !isRecoveringError else { return }
         if track.isLocal {
-            handleResolutionFailure(track: track, message: "本地音频《\(track.title)》无法播放")
+            handleResolutionFailure(
+                track: track,
+                message: "本地音频《\(track.title)》无法播放",
+                allowNetworkAutoResume: false
+            )
             return
         }
         // Use wantsPlayback so a .paused KVO task firing ahead of .failed never silently kills auto-recovery
@@ -1691,7 +1810,8 @@ final class PlayerController: ObservableObject {
                 track: track,
                 message: "《\(track.title)》播放中断，已尝试切换其他音源",
                 openSourceManager: noSource,
-                allowAutoSkip: allowAutoSkipForCurrentLoad
+                allowAutoSkip: allowAutoSkipForCurrentLoad,
+                allowNetworkAutoResume: !preserveExclusionsForCurrentLoad
             )
             return
         }
@@ -2013,12 +2133,7 @@ final class PlayerController: ObservableObject {
         center.pauseCommand.isEnabled = true
         let pauseToken = center.pauseCommand.addTarget { [weak self] _ in
             Task { @MainActor in
-                guard let self else { return }
-                let isActive = self.state.isPlaying || self.state.isBuffering ||
-                    self.isRestartingForPlay || self.resolveTask != nil ||
-                    self.recoveryTask != nil || self.isRecoveringError ||
-                    self.player.timeControlStatus != .paused
-                if isActive { self.togglePlayPause() }
+                self?.pause()
             }
             return .success
         }
@@ -2070,6 +2185,7 @@ final class PlayerController: ObservableObject {
                 guard let self else { return }
                 switch self.player.timeControlStatus {
                 case .playing:
+                    self.pendingNetworkRecovery = nil
                     self.hasEnteredReadyForActiveMedia = true
                     self.bufferingWatchdogTask?.cancel()
                     self.bufferingWatchdogTask = nil
@@ -2116,6 +2232,7 @@ final class PlayerController: ObservableObject {
             MainActor.assumeIsolated {
                 guard let self, self.player.currentItem != nil, self.resolveTask == nil, !self.isRecoveringError else { return }
                 if self.player.timeControlStatus == .playing && (!self.state.isPlaying || self.state.isBuffering) {
+                    self.pendingNetworkRecovery = nil
                     self.state.isPlaying = true
                     self.state.isBuffering = false
                     self.updateNowPlayingInfo()
@@ -2129,9 +2246,10 @@ final class PlayerController: ObservableObject {
                     let posMs = Int64(posSec * 1000.0)
                     nextPos = posMs
                     self.pendingResumePositionMs = posMs
-                    if self.runtimeRetryCount > 0 &&
+                    if (self.runtimeRetryCount > 0 || self.preserveExclusionsForCurrentLoad) &&
                         posMs >= self.lastRecoveryStartPositionMs + Self.stablePlaybackResetDeltaMs {
                         self.runtimeRetryCount = 0
+                        self.preserveExclusionsForCurrentLoad = false
                         self.failedSourcePlatformsForCurrentTrack.removeAll()
                         self.failedSourceTracksForCurrentTrack.removeAll()
                         self.failedTrackIdsForCurrentTrack.removeAll()
@@ -2221,6 +2339,7 @@ final class PlayerController: ObservableObject {
                         let status = self.player.timeControlStatus
                         self.state.isBuffering = (status == .waitingToPlayAtSpecifiedRate)
                         if status == .playing {
+                            self.pendingNetworkRecovery = nil
                             self.state.isPlaying = true
                             self.bufferingWatchdogTask?.cancel()
                             self.bufferingWatchdogTask = nil
@@ -2288,6 +2407,7 @@ final class PlayerController: ObservableObject {
             Task { @MainActor in
                 guard let self else { return }
                 if type == .began {
+                    self.pendingNetworkRecovery = nil
                     self.resumeAfterInterruption = self.wantsPlayback || self.state.isPlaying || self.state.isBuffering ||
                         self.isRestartingForPlay || self.resolveTask != nil || self.player.rate > 0
                     self.wantsPlayback = false
@@ -2344,6 +2464,7 @@ final class PlayerController: ObservableObject {
                   reason == .oldDeviceUnavailable else { return }
             Task { @MainActor in
                 guard let self else { return }
+                self.pendingNetworkRecovery = nil
                 self.wantsPlayback = false
                 self.resumeAfterInterruption = false
                 self.resolveTask?.cancel()
@@ -2394,6 +2515,7 @@ final class PlayerController: ObservableObject {
     }
 
     private func stopAndReset() {
+        pendingNetworkRecovery = nil
         queueNavigator.reset()
         resolveTask?.cancel()
         resolveTask = nil
@@ -2429,6 +2551,7 @@ final class PlayerController: ObservableObject {
         runtimeRetryCount = 0
         autoSkippedTrackIndices.removeAll()
         allowAutoSkipForCurrentLoad = true
+        preserveExclusionsForCurrentLoad = false
         visualsTrackId = nil
         lyricsLoadedForTrackId = nil
         cachedArtworkImage = nil

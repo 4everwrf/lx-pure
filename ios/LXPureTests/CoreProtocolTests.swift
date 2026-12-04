@@ -1854,6 +1854,264 @@ final class CoreProtocolTests: XCTestCase {
         }
         store.flushPendingWrites()
     }
+
+    func testWeakNetworkAutoResumePolicyAndBufferContract() {
+        XCTAssertEqual(PlayerController.preferredForwardBufferDurationSec, 60.0)
+        XCTAssertEqual(PlaybackRecoveryPolicy.networkAutoResumeWindowMs, 120_000)
+
+        // shouldArmNetworkAutoResume truth table
+        XCTAssertTrue(
+            PlaybackRecoveryPolicy.shouldArmNetworkAutoResume(
+                isLocalTrack: false,
+                hasReadySource: true,
+                isNetworkConnected: false,
+                isUserPausedOrSuppressed: false,
+                preserveExclusions: false
+            )
+        )
+        XCTAssertFalse(
+            PlaybackRecoveryPolicy.shouldArmNetworkAutoResume(
+                isLocalTrack: false,
+                hasReadySource: true,
+                isNetworkConnected: true,
+                isUserPausedOrSuppressed: false,
+                preserveExclusions: false
+            )
+        )
+        XCTAssertFalse(
+            PlaybackRecoveryPolicy.shouldArmNetworkAutoResume(
+                isLocalTrack: true,
+                hasReadySource: true,
+                isNetworkConnected: false,
+                isUserPausedOrSuppressed: false,
+                preserveExclusions: false
+            )
+        )
+        XCTAssertFalse(
+            PlaybackRecoveryPolicy.shouldArmNetworkAutoResume(
+                isLocalTrack: false,
+                hasReadySource: false,
+                isNetworkConnected: false,
+                isUserPausedOrSuppressed: false,
+                preserveExclusions: false
+            )
+        )
+        XCTAssertFalse(
+            PlaybackRecoveryPolicy.shouldArmNetworkAutoResume(
+                isLocalTrack: false,
+                hasReadySource: true,
+                isNetworkConnected: false,
+                isUserPausedOrSuppressed: true,
+                preserveExclusions: false
+            )
+        )
+        XCTAssertFalse(
+            PlaybackRecoveryPolicy.shouldArmNetworkAutoResume(
+                isLocalTrack: false,
+                hasReadySource: true,
+                isNetworkConnected: false,
+                isUserPausedOrSuppressed: false,
+                preserveExclusions: true
+            )
+        )
+
+        // shouldTriggerNetworkAutoResume boundaries & guards
+        let pending = PendingNetworkRecovery(
+            trackId: "wy_1001",
+            queueIndex: 2,
+            resumePositionMs: 42_000,
+            armedAtMs: 10_000
+        )
+
+        XCTAssertTrue(
+            PlaybackRecoveryPolicy.shouldTriggerNetworkAutoResume(
+                pending: pending,
+                isNetworkConnected: true,
+                currentTrackId: "wy_1001",
+                isPlaying: false,
+                isBuffering: false,
+                isTransitioningOrRecovering: false,
+                nowMs: 10_000
+            )
+        )
+        XCTAssertTrue(
+            PlaybackRecoveryPolicy.shouldTriggerNetworkAutoResume(
+                pending: pending,
+                isNetworkConnected: true,
+                currentTrackId: "wy_1001",
+                isPlaying: false,
+                isBuffering: false,
+                isTransitioningOrRecovering: false,
+                nowMs: 130_000
+            )
+        )
+        XCTAssertFalse(
+            PlaybackRecoveryPolicy.shouldTriggerNetworkAutoResume(
+                pending: pending,
+                isNetworkConnected: true,
+                currentTrackId: "wy_1001",
+                isPlaying: false,
+                isBuffering: false,
+                isTransitioningOrRecovering: false,
+                nowMs: 130_001
+            )
+        )
+        XCTAssertFalse(
+            PlaybackRecoveryPolicy.shouldTriggerNetworkAutoResume(
+                pending: pending,
+                isNetworkConnected: true,
+                currentTrackId: "wy_1001",
+                isPlaying: false,
+                isBuffering: false,
+                isTransitioningOrRecovering: false,
+                nowMs: 9_999
+            )
+        )
+        XCTAssertFalse(
+            PlaybackRecoveryPolicy.shouldTriggerNetworkAutoResume(
+                pending: nil,
+                isNetworkConnected: true,
+                currentTrackId: "wy_1001",
+                isPlaying: false,
+                isBuffering: false,
+                isTransitioningOrRecovering: false,
+                nowMs: 20_000
+            )
+        )
+        XCTAssertFalse(
+            PlaybackRecoveryPolicy.shouldTriggerNetworkAutoResume(
+                pending: pending,
+                isNetworkConnected: false,
+                currentTrackId: "wy_1001",
+                isPlaying: false,
+                isBuffering: false,
+                isTransitioningOrRecovering: false,
+                nowMs: 20_000
+            )
+        )
+        XCTAssertFalse(
+            PlaybackRecoveryPolicy.shouldTriggerNetworkAutoResume(
+                pending: pending,
+                isNetworkConnected: true,
+                hasReadySource: false,
+                currentTrackId: "wy_1001",
+                isPlaying: false,
+                isBuffering: false,
+                isTransitioningOrRecovering: false,
+                nowMs: 20_000
+            )
+        )
+        XCTAssertFalse(
+            PlaybackRecoveryPolicy.shouldTriggerNetworkAutoResume(
+                pending: pending,
+                isNetworkConnected: true,
+                currentTrackId: "wy_9999",
+                isPlaying: false,
+                isBuffering: false,
+                isTransitioningOrRecovering: false,
+                nowMs: 20_000
+            )
+        )
+        XCTAssertFalse(
+            PlaybackRecoveryPolicy.shouldTriggerNetworkAutoResume(
+                pending: pending,
+                isNetworkConnected: true,
+                currentTrackId: nil,
+                isPlaying: false,
+                isBuffering: false,
+                isTransitioningOrRecovering: false,
+                nowMs: 20_000
+            )
+        )
+        XCTAssertFalse(
+            PlaybackRecoveryPolicy.shouldTriggerNetworkAutoResume(
+                pending: pending,
+                isNetworkConnected: true,
+                currentTrackId: "wy_1001",
+                isPlaying: true,
+                isBuffering: false,
+                isTransitioningOrRecovering: false,
+                nowMs: 20_000
+            )
+        )
+        XCTAssertFalse(
+            PlaybackRecoveryPolicy.shouldTriggerNetworkAutoResume(
+                pending: pending,
+                isNetworkConnected: true,
+                currentTrackId: "wy_1001",
+                isPlaying: false,
+                isBuffering: true,
+                isTransitioningOrRecovering: false,
+                nowMs: 20_000
+            )
+        )
+        XCTAssertFalse(
+            PlaybackRecoveryPolicy.shouldTriggerNetworkAutoResume(
+                pending: pending,
+                isNetworkConnected: true,
+                currentTrackId: "wy_1001",
+                isPlaying: false,
+                isBuffering: false,
+                isTransitioningOrRecovering: true,
+                nowMs: 20_000
+            )
+        )
+    }
+
+    func testNetworkQualityAdvisorConnectivityObserverNotificationAndRemoval() {
+        let advisor = NetworkQualityAdvisor(startMonitoring: false, initialConnected: true, initialMetered: false)
+        let logA = SendableBoolLog()
+        let logB = SendableBoolLog()
+
+        let tokenA = advisor.addConnectivityObserver { connected in
+            logA.append(connected)
+        }
+        let tokenB = advisor.addConnectivityObserver { connected in
+            logB.append(connected)
+        }
+
+        // Same-state update must not emit duplicate connectivity transition notifications
+        advisor.simulateConnectivityChangeForTesting(isConnected: true, isMetered: true)
+        XCTAssertTrue(advisor.isNetworkConnected())
+        XCTAssertTrue(advisor.isMeteredNetwork())
+        XCTAssertEqual(logA.values, [])
+        XCTAssertEqual(logB.values, [])
+
+        // Transition true -> false delivers to both observers
+        advisor.simulateConnectivityChangeForTesting(isConnected: false, isMetered: true)
+        XCTAssertFalse(advisor.isNetworkConnected())
+        XCTAssertEqual(logA.values, [false])
+        XCTAssertEqual(logB.values, [false])
+
+        // Removing observer B prevents further notifications while observer A continues receiving transitions
+        advisor.removeConnectivityObserver(tokenB)
+        advisor.simulateConnectivityChangeForTesting(isConnected: true, isMetered: false)
+        XCTAssertTrue(advisor.isNetworkConnected())
+        XCTAssertFalse(advisor.isMeteredNetwork())
+        XCTAssertEqual(logA.values, [false, true])
+        XCTAssertEqual(logB.values, [false])
+
+        advisor.removeConnectivityObserver(tokenA)
+        advisor.simulateConnectivityChangeForTesting(isConnected: false)
+        XCTAssertEqual(logA.values, [false, true])
+    }
+}
+
+private final class SendableBoolLog: @unchecked Sendable {
+    private let lock = NSLock()
+    private var items: [Bool] = []
+
+    func append(_ value: Bool) {
+        lock.lock()
+        items.append(value)
+        lock.unlock()
+    }
+
+    var values: [Bool] {
+        lock.lock()
+        defer { lock.unlock() }
+        return items
+    }
 }
 
 private final class FinalUrlStubURLProtocol: URLProtocol {

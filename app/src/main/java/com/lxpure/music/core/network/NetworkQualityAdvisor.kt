@@ -2,8 +2,10 @@ package com.lxpure.music.core.network
 
 import android.content.Context
 import android.net.ConnectivityManager
+import android.net.Network
 import android.net.NetworkCapabilities
 import com.lxpure.music.domain.model.AudioQuality
+import java.util.concurrent.atomic.AtomicBoolean
 
 data class EffectiveQualityDecision(
     val quality: AudioQuality,
@@ -24,6 +26,39 @@ class NetworkQualityAdvisor(context: Context) {
             val caps = cm.getNetworkCapabilities(network) ?: return@runCatching false
             caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
         }.getOrDefault(true)
+    }
+
+    /**
+     * Observes default network transitions and invokes [onAvailable] when an internet-capable
+     * network becomes available. Returns a safe, idempotent unregister lambda.
+     */
+    fun observeNetworkAvailable(onAvailable: () -> Unit): () -> Unit {
+        val cm = connectivityManager ?: return {}
+        val unregistered = AtomicBoolean(false)
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                val caps = runCatching { cm.getNetworkCapabilities(network) }.getOrNull()
+                if (caps == null || caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
+                    onAvailable()
+                }
+            }
+
+            override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
+                if (networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
+                    onAvailable()
+                }
+            }
+        }
+        val registered = runCatching {
+            cm.registerDefaultNetworkCallback(callback)
+            true
+        }.getOrDefault(false)
+        if (!registered) return {}
+        return {
+            if (unregistered.compareAndSet(false, true)) {
+                runCatching { cm.unregisterNetworkCallback(callback) }
+            }
+        }
     }
 
     /**

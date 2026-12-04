@@ -16,9 +16,17 @@ struct PlaybackRecoveryPlan: Equatable, Sendable {
     let backoffMs: Int64
 }
 
+struct PendingNetworkRecovery: Equatable, Sendable {
+    let trackId: String
+    let queueIndex: Int
+    let resumePositionMs: Int64
+    let armedAtMs: Int64
+}
+
 enum PlaybackRecoveryPolicy {
     static let maxRuntimeRetries = 4
     static let maxAutoSkipTracksCap = 10
+    static let networkAutoResumeWindowMs: Int64 = 120_000
 
     static func maxAutoSkipCount(queueSize: Int) -> Int {
         min(max(queueSize, 0), maxAutoSkipTracksCap)
@@ -182,5 +190,39 @@ enum PlaybackRecoveryPolicy {
                 backoffMs: 250
             )
         }
+    }
+
+    static func shouldArmNetworkAutoResume(
+        isLocalTrack: Bool,
+        hasReadySource: Bool,
+        isNetworkConnected: Bool,
+        isUserPausedOrSuppressed: Bool,
+        preserveExclusions: Bool
+    ) -> Bool {
+        if isLocalTrack { return false }
+        if !hasReadySource { return false }
+        if isNetworkConnected { return false }
+        if isUserPausedOrSuppressed { return false }
+        if preserveExclusions { return false }
+        return true
+    }
+
+    static func shouldTriggerNetworkAutoResume(
+        pending: PendingNetworkRecovery?,
+        isNetworkConnected: Bool,
+        hasReadySource: Bool = true,
+        currentTrackId: String?,
+        isPlaying: Bool,
+        isBuffering: Bool,
+        isTransitioningOrRecovering: Bool,
+        nowMs: Int64,
+        windowMs: Int64 = networkAutoResumeWindowMs
+    ) -> Bool {
+        guard let pending else { return false }
+        guard isNetworkConnected, hasReadySource else { return false }
+        guard currentTrackId == pending.trackId else { return false }
+        guard !isPlaying, !isBuffering, !isTransitioningOrRecovering else { return false }
+        guard windowMs >= 0, nowMs >= pending.armedAtMs else { return false }
+        return (nowMs - pending.armedAtMs) <= windowMs
     }
 }

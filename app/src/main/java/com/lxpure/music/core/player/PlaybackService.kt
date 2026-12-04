@@ -44,6 +44,10 @@ class PlaybackService : MediaSessionService() {
     companion object {
         internal const val HINT_INTERNAL_CONTROLLER = "com.lxpure.music.INTERNAL_CONTROLLER"
         internal const val BUFFER_FOR_PLAYBACK_MS = 700
+        internal const val MIN_BUFFER_MS = 30_000
+        internal const val MAX_BUFFER_MS = 90_000
+        internal const val BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MS = 3_000
+        internal const val TARGET_BUFFER_BYTES = 20 * 1024 * 1024
         private val mainHandler = Handler(Looper.getMainLooper())
 
         @Volatile
@@ -124,15 +128,15 @@ class PlaybackService : MediaSessionService() {
         val mediaSourceFactory = DefaultMediaSourceFactory(cachedDataSourceFactory)
             .setLoadErrorHandlingPolicy(FastFailLoadErrorHandlingPolicy())
 
-        // Balanced load control: 700ms fast start, 15s-30s anti-jitter buffer, capped at 10 MB RAM
+        // Anti-jitter load control: 700ms fast start, 30s-90s anti-jitter buffer, capped at 20 MB RAM
         val loadControl = DefaultLoadControl.Builder()
             .setBufferDurationsMs(
-                /* minBufferMs = */ 15_000,
-                /* maxBufferMs = */ 30_000,
+                /* minBufferMs = */ MIN_BUFFER_MS,
+                /* maxBufferMs = */ MAX_BUFFER_MS,
                 /* bufferForPlaybackMs = */ BUFFER_FOR_PLAYBACK_MS,
-                /* bufferForPlaybackAfterRebufferMs = */ 3_000
+                /* bufferForPlaybackAfterRebufferMs = */ BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MS
             )
-            .setTargetBufferBytes(10 * 1024 * 1024)
+            .setTargetBufferBytes(TARGET_BUFFER_BYTES)
             .setPrioritizeTimeOverSizeThresholds(false)
             .build()
 
@@ -237,10 +241,7 @@ class PlaybackService : MediaSessionService() {
                     mediaSession: MediaSession,
                     controller: MediaSession.ControllerInfo
                 ): com.google.common.util.concurrent.ListenableFuture<MediaSession.MediaItemsWithStartPosition> {
-                    if (app.container.playerController.hasQueue()) {
-                        app.container.playerController.resumeOrReloadCurrent()
-                    }
-                    return super.onPlaybackResumption(mediaSession, controller)
+                    return app.container.playerController.requestPlaybackResumption()
                 }
             })
             .build()
@@ -260,7 +261,8 @@ class PlaybackService : MediaSessionService() {
             playWhenReady = player.playWhenReady,
             willAutoAdvanceOnEnd = controller.willAutoAdvanceOnEnd(),
             hasPlayerError = player.playerError != null,
-            canAutoRecoverFromError = controller.canAutoRecoverFromError()
+            canAutoRecoverFromError = controller.canAutoRecoverFromError(),
+            isAwaitingPlaybackStart = controller.isAwaitingPlaybackStart()
         )
         if (!startInForegroundRequired && keepForeground) {
             return
@@ -274,7 +276,12 @@ class PlaybackService : MediaSessionService() {
         val player = mediaSession?.player
         val keepAlive = isPlaybackOngoing ||
             app.container.playerController.isTransitioningOrRecovering() ||
-            (player != null && player.playWhenReady && player.mediaItemCount > 0)
+            app.container.playerController.isAwaitingPlaybackStart() ||
+            (player != null &&
+                player.playWhenReady &&
+                player.playbackState != Player.STATE_IDLE &&
+                player.playbackState != Player.STATE_ENDED &&
+                player.mediaItemCount > 0)
         if (!keepAlive) {
             stopSelf()
         }

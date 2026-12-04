@@ -64,6 +64,50 @@ private final class SendableStringLog: @unchecked Sendable {
     }
 }
 
+private final class SendableOnlineFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var _isOnline: Bool
+
+    init(_ initial: Bool) {
+        self._isOnline = initial
+    }
+
+    var isOnline: Bool {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return _isOnline
+        }
+        set {
+            lock.lock()
+            _isOnline = newValue
+            lock.unlock()
+        }
+    }
+}
+
+private final class SendableClockBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var _nowMs: Int64
+
+    init(_ initialMs: Int64) {
+        self._nowMs = initialMs
+    }
+
+    var nowMs: Int64 {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return _nowMs
+        }
+        set {
+            lock.lock()
+            _nowMs = newValue
+            lock.unlock()
+        }
+    }
+}
+
 private final class MockURLProtocol: URLProtocol {
     private static let lock = NSLock()
     private static var requestHandler: (@Sendable (URLRequest) -> MockHttpStub)?
@@ -2083,5 +2127,347 @@ final class PlayerAndRacingTests: XCTestCase {
         try? await Task.sleep(nanoseconds: 80_000_000)
         XCTAssertEqual(player.state.currentIndex, 0, "Unsupported Qishui track with fallback disabled must not auto-skip")
         XCTAssertFalse(player.state.isPlaying)
+    }
+
+    // MARK: - Weak-Network Auto-Resume Parity
+
+    @MainActor
+    func testOfflineFailureAutoResumesFromSavedPositionWhenConnectivityRestored() async throws {
+        let onlineFlag = SendableOnlineFlag(false)
+        MockURLProtocol.configure { req in
+            let url = req.url?.absoluteString ?? ""
+            if url.contains("mock.autoresume.test/resolve") {
+                if !onlineFlag.isOnline {
+                    return MockHttpStub(
+                        error: NSError(
+                            domain: NSURLErrorDomain,
+                            code: NSURLErrorNotConnectedToInternet,
+                            userInfo: [NSLocalizedDescriptionKey: "网络连接已断开"]
+                        )
+                    )
+                }
+                return MockHttpStub(
+                    statusCode: 200,
+                    body: Data(#"{"url":"https://mock.autoresume.test/stream.mp3"}"#.utf8)
+                )
+            }
+            if url.contains("mock.autoresume.test/stream.mp3") {
+                return MockHttpStub(
+                    statusCode: 206,
+                    headers: ["Content-Type": "audio/mpeg", "Content-Length": "4096"],
+                    body: Data(repeating: 0x33, count: 128)
+                )
+            }
+            return MockHttpStub(statusCode: 404, body: Data())
+        }
+
+        let env = try await makeTestEnvironment(isConnected: false, autoSkipDelayNs: 20_000_000)
+        defer { env.player.clearQueue() }
+        let source = try await importAndWaitReady(
+            makeHttpScript(name: "AutoResumeSource", requestUrlExpr: "'https://mock.autoresume.test/resolve'"),
+            into: env.userApi
+        )
+
+        let track0 = makeTrack(0)
+        let track1 = makeTrack(1)
+        let savedPositionMs: Int64 = 37_500
+        let sessionDir = env.tempDir.appendingPathComponent("autoresume_session", isDirectory: true)
+        let sessionStore = PlaybackSessionStore(baseDirectory: sessionDir)
+        sessionStore.saveQueueAndCursor(
+            queue: [track0, track1],
+            queueSource: nil,
+            currentIndex: 0,
+            positionMs: savedPositionMs,
+            durationMs: 180_000,
+            repeatMode: .listLoop,
+            activeQualityBadge: "HQ",
+            activeProviderName: nil,
+            synchronous: true
+        )
+
+        let clock = SendableClockBox(10_000)
+        let resumePlayer = PlayerController(
+            networkAdvisor: env.advisor,
+            audioCacheManager: env.audioCache,
+            settingsStore: env.settingsStore,
+            libraryStore: env.libraryStore,
+            playbackSessionStore: sessionStore,
+            userApiManager: env.userApi,
+            musicAggregator: MusicAggregator(session: env.session),
+            downloadManager: DownloadManager(
+                libraryStore: env.libraryStore,
+                session: env.session,
+                userApiManager: env.userApi
+            ),
+            autoSkipDelayNs: 20_000_000,
+            monotonicNowMs: { clock.nowMs }
+        )
+        defer { resumePlayer.clearQueue() }
+
+        let restored = await waitUntilOnMain(timeoutSeconds: 3.0) {
+            resumePlayer.state.queue.count == 2 &&
+                resumePlayer.state.currentIndex == 0 &&
+                resumePlayer.progress.positionMs == savedPositionMs
+        }
+        XCTAssertTrue(restored)
+
+        var uiEvents: [PlayerUiEvent] = []
+        let bag = resumePlayer.events.sink { uiEvents.append($0) }
+        defer { bag.cancel() }
+
+        // Start playback while offline -> must stop cleanly on track 0 and arm pending auto-resume
+        resumePlayer.togglePlayPause()
+        let armedOffline = await waitUntilOnMain(timeoutSeconds: 6.0) {
+            uiEvents.contains { $0.message == "网络波动导致播放中断，2 分钟内恢复网络将自动续播" } &&
+                !resumePlayer.state.isBuffering &&
+                !resumePlayer.state.isPlaying
+        }
+        XCTAssertTrue(armedOffline)
+        XCTAssertEqual(resumePlayer.state.currentIndex, 0)
+        XCTAssertEqual(resumePlayer.state.currentTrack?.id, track0.id)
+        XCTAssertFalse(uiEvents.contains { $0.message.contains("已自动跳至下一首") })
+
+        // Connectivity returns within 2-minute window -> automatically resumes same track from saved position
+        clock.nowMs = 10_000 + 60_000
+        let resolveRequestsBefore = MockURLProtocol.requestedURLs.filter {
+            $0.contains("mock.autoresume.test/resolve")
+        }.count
+        onlineFlag.isOnline = true
+        env.advisor.simulateConnectivityChangeForTesting(isConnected: true)
+
+        let autoResumed = await waitUntilOnMain(timeoutSeconds: 6.0) {
+            uiEvents.contains { $0.message == "网络已恢复，正在自动续播…" } &&
+                resumePlayer.state.activeProviderName == source.name
+        }
+        XCTAssertTrue(autoResumed)
+        XCTAssertEqual(resumePlayer.state.currentIndex, 0)
+        XCTAssertEqual(resumePlayer.state.currentTrack?.id, track0.id)
+        XCTAssertEqual(resumePlayer.state.activeStreamSourceId, source.id)
+        XCTAssertEqual(resumePlayer.state.positionMs, savedPositionMs)
+        XCTAssertEqual(resumePlayer.progress.positionMs, savedPositionMs)
+        let resolveRequestsAfter = MockURLProtocol.requestedURLs.filter {
+            $0.contains("mock.autoresume.test/resolve")
+        }.count
+        XCTAssertGreaterThan(resolveRequestsAfter, resolveRequestsBefore)
+    }
+
+    @MainActor
+    func testManualPauseExpiryAndRouteDisconnectDisarmPendingNetworkAutoResume() async throws {
+        let onlineFlag = SendableOnlineFlag(false)
+        MockURLProtocol.configure { req in
+            let url = req.url?.absoluteString ?? ""
+            if url.contains("mock.disarm.test/resolve") {
+                if !onlineFlag.isOnline {
+                    return MockHttpStub(
+                        error: NSError(
+                            domain: NSURLErrorDomain,
+                            code: NSURLErrorNotConnectedToInternet,
+                            userInfo: [NSLocalizedDescriptionKey: "网络连接已断开"]
+                        )
+                    )
+                }
+                return MockHttpStub(
+                    statusCode: 200,
+                    body: Data(#"{"url":"https://mock.disarm.test/stream.mp3"}"#.utf8)
+                )
+            }
+            if url.contains("mock.disarm.test/stream.mp3") {
+                return MockHttpStub(
+                    statusCode: 206,
+                    headers: ["Content-Type": "audio/mpeg", "Content-Length": "4096"],
+                    body: Data(repeating: 0x22, count: 128)
+                )
+            }
+            return MockHttpStub(statusCode: 404, body: Data())
+        }
+
+        let env = try await makeTestEnvironment(isConnected: false, autoSkipDelayNs: 20_000_000)
+        defer { env.player.clearQueue() }
+        _ = try await importAndWaitReady(
+            makeHttpScript(name: "DisarmSource", requestUrlExpr: "'https://mock.disarm.test/resolve'"),
+            into: env.userApi
+        )
+
+        let clock = SendableClockBox(50_000)
+        let sessionStore = PlaybackSessionStore(
+            baseDirectory: env.tempDir.appendingPathComponent("disarm_session", isDirectory: true)
+        )
+        let player = PlayerController(
+            networkAdvisor: env.advisor,
+            audioCacheManager: env.audioCache,
+            settingsStore: env.settingsStore,
+            libraryStore: env.libraryStore,
+            playbackSessionStore: sessionStore,
+            userApiManager: env.userApi,
+            musicAggregator: MusicAggregator(session: env.session),
+            downloadManager: DownloadManager(
+                libraryStore: env.libraryStore,
+                session: env.session,
+                userApiManager: env.userApi
+            ),
+            autoSkipDelayNs: 20_000_000,
+            monotonicNowMs: { clock.nowMs }
+        )
+        defer { player.clearQueue() }
+
+        var uiEvents: [PlayerUiEvent] = []
+        let bag = player.events.sink { uiEvents.append($0) }
+        defer { bag.cancel() }
+
+        let tracks = [makeTrack(0), makeTrack(1)]
+
+        // 1. Calling pause() disarms pending network recovery
+        player.playTracks(tracks, startIndex: 0)
+        let armed1 = await waitUntilOnMain(timeoutSeconds: 6.0) {
+            uiEvents.contains { $0.message == "网络波动导致播放中断，2 分钟内恢复网络将自动续播" } &&
+                !player.state.isBuffering &&
+                !player.state.isPlaying
+        }
+        XCTAssertTrue(armed1)
+
+        player.pause()
+        let requestsBeforeReconnect1 = MockURLProtocol.requestedURLs.filter {
+            $0.contains("mock.disarm.test/resolve")
+        }.count
+        onlineFlag.isOnline = true
+        env.advisor.simulateConnectivityChangeForTesting(isConnected: true)
+        try? await Task.sleep(nanoseconds: 150_000_000)
+
+        XCTAssertFalse(uiEvents.contains { $0.message == "网络已恢复，正在自动续播…" })
+        XCTAssertEqual(
+            MockURLProtocol.requestedURLs.filter { $0.contains("mock.disarm.test/resolve") }.count,
+            requestsBeforeReconnect1
+        )
+        XCTAssertFalse(player.state.isPlaying)
+        XCTAssertFalse(player.state.isBuffering)
+
+        // 2. Exceeding the 2-minute window disarms pending network recovery
+        uiEvents.removeAll()
+        onlineFlag.isOnline = false
+        env.advisor.simulateConnectivityChangeForTesting(isConnected: false)
+        player.playTracks(tracks, startIndex: 0)
+        let armed2 = await waitUntilOnMain(timeoutSeconds: 6.0) {
+            uiEvents.contains { $0.message == "网络波动导致播放中断，2 分钟内恢复网络将自动续播" } &&
+                !player.state.isBuffering &&
+                !player.state.isPlaying
+        }
+        XCTAssertTrue(armed2)
+
+        clock.nowMs += PlaybackRecoveryPolicy.networkAutoResumeWindowMs + 1
+        let requestsBeforeReconnect2 = MockURLProtocol.requestedURLs.filter {
+            $0.contains("mock.disarm.test/resolve")
+        }.count
+        onlineFlag.isOnline = true
+        env.advisor.simulateConnectivityChangeForTesting(isConnected: true)
+        try? await Task.sleep(nanoseconds: 150_000_000)
+
+        XCTAssertFalse(uiEvents.contains { $0.message == "网络已恢复，正在自动续播…" })
+        XCTAssertEqual(
+            MockURLProtocol.requestedURLs.filter { $0.contains("mock.disarm.test/resolve") }.count,
+            requestsBeforeReconnect2
+        )
+        XCTAssertFalse(player.state.isPlaying)
+
+        // 3. Bluetooth / headphone disconnect (.oldDeviceUnavailable) disarms pending network recovery
+        uiEvents.removeAll()
+        onlineFlag.isOnline = false
+        env.advisor.simulateConnectivityChangeForTesting(isConnected: false)
+        player.playTracks(tracks, startIndex: 0)
+        let armed3 = await waitUntilOnMain(timeoutSeconds: 6.0) {
+            uiEvents.contains { $0.message == "网络波动导致播放中断，2 分钟内恢复网络将自动续播" } &&
+                !player.state.isBuffering &&
+                !player.state.isPlaying
+        }
+        XCTAssertTrue(armed3)
+
+        NotificationCenter.default.post(
+            name: AVAudioSession.routeChangeNotification,
+            object: nil,
+            userInfo: [AVAudioSessionRouteChangeReasonKey: AVAudioSession.RouteChangeReason.oldDeviceUnavailable.rawValue]
+        )
+        try? await Task.sleep(nanoseconds: 60_000_000)
+
+        let requestsBeforeReconnect3 = MockURLProtocol.requestedURLs.filter {
+            $0.contains("mock.disarm.test/resolve")
+        }.count
+        onlineFlag.isOnline = true
+        env.advisor.simulateConnectivityChangeForTesting(isConnected: true)
+        try? await Task.sleep(nanoseconds: 150_000_000)
+
+        XCTAssertFalse(uiEvents.contains { $0.message == "网络已恢复，正在自动续播…" })
+        XCTAssertEqual(
+            MockURLProtocol.requestedURLs.filter { $0.contains("mock.disarm.test/resolve") }.count,
+            requestsBeforeReconnect3
+        )
+        XCTAssertFalse(player.state.isPlaying)
+    }
+
+    @MainActor
+    func testSeekWhileOfflineArmedUpdatesAutoResumePosition() async throws {
+        let onlineFlag = SendableOnlineFlag(false)
+        MockURLProtocol.configure { req in
+            let url = req.url?.absoluteString ?? ""
+            if url.contains("mock.seekresume.test/resolve") {
+                if !onlineFlag.isOnline {
+                    return MockHttpStub(
+                        error: NSError(
+                            domain: NSURLErrorDomain,
+                            code: NSURLErrorNotConnectedToInternet,
+                            userInfo: [NSLocalizedDescriptionKey: "网络连接已断开"]
+                        )
+                    )
+                }
+                return MockHttpStub(
+                    statusCode: 200,
+                    body: Data(#"{"url":"https://mock.seekresume.test/stream.mp3"}"#.utf8)
+                )
+            }
+            if url.contains("mock.seekresume.test/stream.mp3") {
+                return MockHttpStub(
+                    statusCode: 206,
+                    headers: ["Content-Type": "audio/mpeg", "Content-Length": "4096"],
+                    body: Data(repeating: 0x11, count: 128)
+                )
+            }
+            return MockHttpStub(statusCode: 404, body: Data())
+        }
+
+        let env = try await makeTestEnvironment(isConnected: false, autoSkipDelayNs: 20_000_000)
+        defer { env.player.clearQueue() }
+        let source = try await importAndWaitReady(
+            makeHttpScript(name: "SeekResumeSource", requestUrlExpr: "'https://mock.seekresume.test/resolve'"),
+            into: env.userApi
+        )
+
+        var uiEvents: [PlayerUiEvent] = []
+        let bag = env.player.events.sink { uiEvents.append($0) }
+        defer { bag.cancel() }
+
+        let track0 = makeTrack(0)
+        env.player.playTracks([track0], startIndex: 0)
+        let armed = await waitUntilOnMain(timeoutSeconds: 6.0) {
+            uiEvents.contains { $0.message == "网络波动导致播放中断，2 分钟内恢复网络将自动续播" } &&
+                !env.player.state.isBuffering &&
+                !env.player.state.isPlaying
+        }
+        XCTAssertTrue(armed)
+
+        // Manual seek while offline-armed must update the pending auto-resume target position
+        let targetSeekMs: Int64 = 88_000
+        env.player.seek(to: targetSeekMs)
+        XCTAssertEqual(env.player.state.positionMs, targetSeekMs)
+        XCTAssertEqual(env.player.progress.positionMs, targetSeekMs)
+
+        onlineFlag.isOnline = true
+        env.advisor.simulateConnectivityChangeForTesting(isConnected: true)
+
+        let autoResumed = await waitUntilOnMain(timeoutSeconds: 6.0) {
+            uiEvents.contains { $0.message == "网络已恢复，正在自动续播…" } &&
+                env.player.state.activeProviderName == source.name
+        }
+        XCTAssertTrue(autoResumed)
+        XCTAssertEqual(env.player.state.currentTrack?.id, track0.id)
+        XCTAssertEqual(env.player.state.positionMs, targetSeekMs)
+        XCTAssertEqual(env.player.progress.positionMs, targetSeekMs)
     }
 }

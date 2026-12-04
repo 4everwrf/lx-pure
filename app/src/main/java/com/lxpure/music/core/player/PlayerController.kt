@@ -1,20 +1,33 @@
 package com.lxpure.music.core.player
 
+import android.content.BroadcastReceiver
 import android.content.ComponentName
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.graphics.Bitmap
 import android.graphics.drawable.BitmapDrawable
+import android.media.AudioDeviceCallback
+import android.media.AudioDeviceInfo
+import android.media.AudioManager
 import android.net.Uri
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
 import androidx.compose.ui.graphics.Color
+import androidx.core.content.ContextCompat
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.common.util.UnstableApi
 import androidx.media3.session.MediaController
+import androidx.media3.session.MediaSession
 import androidx.media3.session.SessionToken
+import com.google.common.util.concurrent.ListenableFuture
+import com.google.common.util.concurrent.SettableFuture
 import androidx.palette.graphics.Palette
 import coil.ImageLoader
 import coil.request.CachePolicy
@@ -42,6 +55,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -62,6 +76,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.util.concurrent.atomic.AtomicLong
 
@@ -178,6 +193,9 @@ class PlayerController(
     private val controllerMutex = Mutex()
     private var resolveJob: Job? = null
     private var recoveryDelayJob: Job? = null
+    private var bufferingWatchdogJob: Job? = null
+    private var bufferingWatchdogKey: Pair<Long, String>? = null
+    private var fgsHandoffTimeoutJob: Job? = null
     private var preloadJob: Job? = null
     private var coverJob: Job? = null
     private var lyricJob: Job? = null
@@ -193,9 +211,18 @@ class PlayerController(
     private var isErrorRecoverySuppressed = false
     @Volatile
     private var requiresFreshReloadOnPlay = false
+    @Volatile
+    private var fgsHandoffUntilRealtimeMs: Long = 0L
+    @Volatile
+    private var pendingNetworkRecovery: PendingNetworkRecovery? = null
+    @Volatile
+    private var suppressResumptionFailureFallbackPlay = false
     private var hasEnteredReadyForActiveMedia = false
     private var activeExpectedMediaId: String? = null
     private var playbackRequestId = 0L
+    private var unregisterNetworkObserver: (() -> Unit)? = null
+    private var pendingRecoveryNoisyReceiver: BroadcastReceiver? = null
+    private var pendingRecoveryAudioDeviceCallback: AudioDeviceCallback? = null
 
     // Tracks failed sources & playback retries for the currently playing song
     private var activeStreamSourceId: String? = null
@@ -211,6 +238,7 @@ class PlayerController(
     private val autoSkippedTrackIndices = mutableSetOf<Int>()
     private var runtimeRetryCount = 0
     private var allowAutoSkipForCurrentLoad = true
+    private var preserveExclusionsForCurrentLoad = false
 
     // Gapless next-track preload state (eliminates STATE_ENDED between songs in background)
     private var preloadAttemptedForTrackId: String? = null
@@ -231,6 +259,13 @@ class PlayerController(
     init {
         startProgressTicker()
         observeSourceConfigChanges()
+        unregisterNetworkObserver = networkAdvisor.observeNetworkAvailable {
+            if (pendingNetworkRecovery != null) {
+                scope.launch {
+                    maybeAutoResumeOnNetworkRestored()
+                }
+            }
+        }
         restoreLastSessionAsync()
     }
 
@@ -453,6 +488,221 @@ class PlayerController(
      */
     fun isTransitioningOrRecovering(): Boolean = isAwaitingMediaLoad || isRecoveringError
 
+    /**
+     * Bridges the brief async IPC window between calling MediaController.play() / completing
+     * onPlaybackResumption() and PlaybackService's ExoPlayer transitioning to active playback.
+     */
+    fun isAwaitingPlaybackStart(): Boolean = PlaybackRecoveryPolicy.isFgsHandoffActive(
+        handoffUntilMs = fgsHandoffUntilRealtimeMs,
+        nowMs = SystemClock.elapsedRealtime()
+    )
+
+    private fun armFgsHandoffGuard() {
+        val deadline = SystemClock.elapsedRealtime() + PlaybackRecoveryPolicy.FGS_HANDOFF_TIMEOUT_MS
+        fgsHandoffUntilRealtimeMs = deadline
+        fgsHandoffTimeoutJob?.cancel()
+        fgsHandoffTimeoutJob = scope.launch {
+            delay(PlaybackRecoveryPolicy.FGS_HANDOFF_TIMEOUT_MS)
+            if (!isActive) return@launch
+            if (fgsHandoffUntilRealtimeMs == deadline) {
+                fgsHandoffUntilRealtimeMs = 0L
+                fgsHandoffTimeoutJob = null
+                PlaybackService.refreshNotificationIfNeeded()
+            }
+        }
+    }
+
+    private fun clearFgsHandoffGuard(refreshNotification: Boolean = false) {
+        fgsHandoffUntilRealtimeMs = 0L
+        fgsHandoffTimeoutJob?.cancel()
+        fgsHandoffTimeoutJob = null
+        if (refreshNotification) {
+            PlaybackService.refreshNotificationIfNeeded()
+        }
+    }
+
+    private fun armPendingNetworkRecovery(pending: PendingNetworkRecovery) {
+        clearPendingNetworkRecovery()
+        pendingNetworkRecovery = pending
+        val appContext = context.applicationContext
+
+        val noisyReceiver = object : BroadcastReceiver() {
+            override fun onReceive(ctx: Context?, intent: Intent?) {
+                if (intent?.action == AudioManager.ACTION_AUDIO_BECOMING_NOISY) {
+                    scope.launch { clearPendingNetworkRecovery() }
+                }
+            }
+        }
+        val noisyRegistered = runCatching {
+            ContextCompat.registerReceiver(
+                appContext,
+                noisyReceiver,
+                IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY),
+                ContextCompat.RECEIVER_NOT_EXPORTED
+            )
+            true
+        }.getOrDefault(false)
+        if (noisyRegistered) {
+            pendingRecoveryNoisyReceiver = noisyReceiver
+        }
+
+        val audioManager = appContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+        if (audioManager != null) {
+            val deviceCallback = object : AudioDeviceCallback() {
+                override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>?) {
+                    val removedExternalOutput = removedDevices?.any { device ->
+                        device.isSink && PlaybackRecoveryPolicy.isExternalAudioOutputDeviceType(device.type)
+                    } == true
+                    if (removedExternalOutput) {
+                        scope.launch { clearPendingNetworkRecovery() }
+                    }
+                }
+            }
+            val callbackRegistered = runCatching {
+                audioManager.registerAudioDeviceCallback(deviceCallback, Handler(Looper.getMainLooper()))
+                true
+            }.getOrDefault(false)
+            if (callbackRegistered) {
+                pendingRecoveryAudioDeviceCallback = deviceCallback
+            }
+        }
+    }
+
+    private fun clearPendingNetworkRecovery() {
+        pendingNetworkRecovery = null
+        pendingRecoveryNoisyReceiver?.let { receiver ->
+            pendingRecoveryNoisyReceiver = null
+            runCatching { context.applicationContext.unregisterReceiver(receiver) }
+        }
+        pendingRecoveryAudioDeviceCallback?.let { callback ->
+            pendingRecoveryAudioDeviceCallback = null
+            val audioManager = context.applicationContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+            runCatching { audioManager?.unregisterAudioDeviceCallback(callback) }
+        }
+    }
+
+    private fun cancelBufferingWatchdog() {
+        bufferingWatchdogJob?.cancel()
+        bufferingWatchdogJob = null
+        bufferingWatchdogKey = null
+    }
+
+    private fun isActiveMediaOfflineCached(controller: MediaController): Boolean {
+        val st = _state.value
+        if (st.activeQualityBadge == "离线" || st.activeProviderName == "离线缓存") return true
+        val scheme = controller.currentMediaItem?.localConfiguration?.uri?.scheme?.lowercase()
+        return scheme == "file" || scheme == "content"
+    }
+
+    private fun syncBufferingWatchdog(controller: MediaController) {
+        val currentMediaId = controller.currentMediaItem?.mediaId
+        val expectedId = activeExpectedMediaId
+        val curTrack = _state.value.currentTrack
+        val matchesActive = currentMediaId != null &&
+            expectedId != null &&
+            currentMediaId == expectedId &&
+            curTrack != null &&
+            curTrack.id == expectedId
+        if (!matchesActive) {
+            cancelBufferingWatchdog()
+            return
+        }
+        val shouldArm = PlaybackRecoveryPolicy.shouldArmBufferingWatchdog(
+            isRemoteTrack = !curTrack!!.isLocal,
+            isOfflineCached = isActiveMediaOfflineCached(controller),
+            isAwaitingMediaLoad = isAwaitingMediaLoad,
+            isRecoveringError = isRecoveringError,
+            isErrorRecoverySuppressed = isErrorRecoverySuppressed,
+            playWhenReady = controller.playWhenReady,
+            playbackState = controller.playbackState,
+            isPlaying = controller.isPlaying,
+            playbackSuppressionReason = controller.playbackSuppressionReason
+        )
+        if (!shouldArm) {
+            cancelBufferingWatchdog()
+            return
+        }
+        val key = playbackRequestId to expectedId!!
+        if (bufferingWatchdogKey == key && bufferingWatchdogJob?.isActive == true) {
+            return
+        }
+        cancelBufferingWatchdog()
+        bufferingWatchdogKey = key
+        val armedRequestId = playbackRequestId
+        val armedTrackId = expectedId
+        bufferingWatchdogJob = scope.launch {
+            delay(PlaybackRecoveryPolicy.BUFFERING_STALL_WATCHDOG_MS)
+            if (!isActive) return@launch
+            if (playbackRequestId != armedRequestId || activeExpectedMediaId != armedTrackId) return@launch
+            val liveCtrl = mediaController
+            if (liveCtrl == null || !liveCtrl.isConnected) return@launch
+            if (liveCtrl.currentMediaItem?.mediaId != armedTrackId) return@launch
+            val liveTrack = _state.value.currentTrack
+            if (liveTrack == null || liveTrack.id != armedTrackId) return@launch
+            val stillStalled = PlaybackRecoveryPolicy.shouldArmBufferingWatchdog(
+                isRemoteTrack = !liveTrack.isLocal,
+                isOfflineCached = isActiveMediaOfflineCached(liveCtrl),
+                isAwaitingMediaLoad = isAwaitingMediaLoad,
+                isRecoveringError = isRecoveringError,
+                isErrorRecoverySuppressed = isErrorRecoverySuppressed,
+                playWhenReady = liveCtrl.playWhenReady,
+                playbackState = liveCtrl.playbackState,
+                isPlaying = liveCtrl.isPlaying,
+                playbackSuppressionReason = liveCtrl.playbackSuppressionReason
+            )
+            if (!stillStalled) return@launch
+            bufferingWatchdogKey = null
+            bufferingWatchdogJob = null
+            triggerRuntimeRecovery(
+                controller = liveCtrl,
+                errorKind = PlaybackErrorKind.TRANSIENT_NETWORK,
+                errorSummary = "音频缓冲超时",
+                allowPreloadedNextFastRescue = false
+            )
+        }
+    }
+
+    private fun maybeAutoResumeOnNetworkRestored() {
+        val pending = pendingNetworkRecovery ?: return
+        val nowMs = SystemClock.elapsedRealtime()
+        if (nowMs < pending.armedAtMs || nowMs - pending.armedAtMs > PlaybackRecoveryPolicy.NETWORK_AUTO_RESUME_WINDOW_MS) {
+            clearPendingNetworkRecovery()
+            return
+        }
+        val hasReadySource = userApiManager.hasReadySource()
+        if (!hasReadySource) {
+            clearPendingNetworkRecovery()
+            return
+        }
+        val st = _state.value
+        val isNetworkConnected = networkAdvisor.isNetworkConnected()
+        val shouldTrigger = PlaybackRecoveryPolicy.shouldTriggerNetworkAutoResume(
+            pending = pending,
+            isNetworkConnected = isNetworkConnected,
+            currentTrackId = st.currentTrack?.id,
+            isPlaying = st.isPlaying,
+            isBuffering = st.isBuffering,
+            isTransitioningOrRecovering = isTransitioningOrRecovering(),
+            nowMs = nowMs,
+            hasReadySource = hasReadySource
+        )
+        if (!shouldTrigger) {
+            if (st.currentTrack?.id != pending.trackId) {
+                clearPendingNetworkRecovery()
+            }
+            return
+        }
+        clearPendingNetworkRecovery()
+        val liveIdx = st.queue.indexOfFirst { it.id == pending.trackId }
+            .takeIf { it >= 0 }
+            ?: st.currentIndex.takeIf { it in st.queue.indices && st.queue[it].id == pending.trackId }
+            ?: return
+        runtimeRetryCount = 0
+        isErrorRecoverySuppressed = false
+        emitMessage("网络已恢复，正在自动续播…")
+        loadAndPlayIndex(liveIdx, resumePositionMs = pending.resumePositionMs)
+    }
+
     fun willAutoAdvanceOnEnd(): Boolean {
         val st = _state.value
         return queueNavigator.willAutoAdvanceOnEnd(st.queue.size, st.currentIndex, st.repeatMode)
@@ -462,6 +712,7 @@ class PlayerController(
 
     fun onExternalPlayRequested() {
         isErrorRecoverySuppressed = false
+        clearPendingNetworkRecovery()
     }
 
     private fun PlayerState.withNavCapabilities(): PlayerState {
@@ -504,6 +755,8 @@ class PlayerController(
      */
     fun onExternalPauseRequested() {
         isErrorRecoverySuppressed = true
+        clearPendingNetworkRecovery()
+        cancelBufferingWatchdog()
         if (isAwaitingMediaLoad || isRecoveringError) {
             playbackRequestId++
             recoveryDelayJob?.cancel()
@@ -511,9 +764,9 @@ class PlayerController(
             isAwaitingMediaLoad = false
             isRecoveringError = false
             _state.update { it.copy(isBuffering = false, isPlaying = false) }
-            PlaybackService.refreshNotificationIfNeeded()
-        } else if (mediaController?.playerError != null) {
-            PlaybackService.refreshNotificationIfNeeded()
+            clearFgsHandoffGuard(refreshNotification = true)
+        } else {
+            clearFgsHandoffGuard(refreshNotification = true)
         }
     }
 
@@ -521,6 +774,11 @@ class PlayerController(
      * Called when Play is requested from lock screen / Bluetooth after playback stopped or errored.
      */
     fun resumeOrReloadCurrent() {
+        if (suppressResumptionFailureFallbackPlay) {
+            suppressResumptionFailureFallbackPlay = false
+            return
+        }
+        clearPendingNetworkRecovery()
         if (isAwaitingMediaLoad) return
         val ctrl = mediaController
         if (ctrl != null &&
@@ -535,6 +793,246 @@ class PlayerController(
         if (idx >= 0) {
             loadAndPlayIndex(idx, resumePositionMs = pendingResumePositionMs)
         }
+    }
+
+    @androidx.annotation.OptIn(UnstableApi::class)
+    private fun failResumptionFuture(
+        future: SettableFuture<MediaSession.MediaItemsWithStartPosition>,
+        error: Throwable
+    ) {
+        if (future.isDone) return
+        suppressResumptionFailureFallbackPlay = true
+        try {
+            future.setException(error)
+        } finally {
+            suppressResumptionFailureFallbackPlay = false
+        }
+    }
+
+    /**
+     * Real Media3 playback resumption handler for Bluetooth / headset / SystemUI media resumption
+     * (including cold-start process relaunch via MediaButtonReceiver).
+     */
+    @androidx.annotation.OptIn(UnstableApi::class)
+    fun requestPlaybackResumption(): ListenableFuture<MediaSession.MediaItemsWithStartPosition> {
+        val future = SettableFuture.create<MediaSession.MediaItemsWithStartPosition>()
+        clearPendingNetworkRecovery()
+        cancelBufferingWatchdog()
+        recoveryDelayJob?.cancel()
+        resolveJob?.cancel()
+        coverJob?.cancel()
+
+        val job = scope.launch {
+            var activeRequestId: Long? = null
+            try {
+                if (_state.value.queue.isEmpty()) {
+                    val restored = withContext(Dispatchers.IO) {
+                        playbackSessionStore.loadSession()
+                    }
+                    if (restored != null && _state.value.queue.isEmpty()) {
+                        val restoredTrack = restored.queue.getOrNull(restored.currentIndex)
+                        if (restoredTrack != null) {
+                            pendingResumePositionMs = restored.positionMs
+                            lastRecoveryStartPositionMs = restored.positionMs
+                            lastPersistedQueueSize = restored.queue.size
+                            lastPersistedSliceStart = 0
+                            lastPersistedSliceCount = restored.queue.size
+                            queueNavigator.onQueueReplaced(
+                                restored.queue.size,
+                                restored.currentIndex,
+                                restored.repeatMode
+                            )
+                            _progress.value = PlaybackProgress(
+                                positionMs = restored.positionMs,
+                                durationMs = restored.durationMs
+                            )
+                            _state.value = PlayerState(
+                                queue = restored.queue,
+                                currentIndex = restored.currentIndex,
+                                queueSource = restored.queueSource,
+                                isPlaying = false,
+                                isBuffering = false,
+                                positionMs = restored.positionMs,
+                                durationMs = restored.durationMs,
+                                repeatMode = restored.repeatMode,
+                                activeQualityBadge = restored.activeQualityBadge,
+                                activeProviderName = restored.activeProviderName,
+                                lyrics = ParsedLyrics(),
+                                isLoadingLyrics = true
+                            ).withNavCapabilities()
+                        }
+                    }
+                }
+
+                val snapshot = _state.value
+                val currentIndex = snapshot.currentIndex
+                val track = snapshot.currentTrack
+                if (track == null || currentIndex !in snapshot.queue.indices) {
+                    failResumptionFuture(future, IllegalStateException("播放队列为空，无法恢复播放"))
+                    return@launch
+                }
+
+                hasUserInitiatedPlayback = true
+                clearPendingNetworkRecovery()
+                cancelBufferingWatchdog()
+                clearPreloadedNext(removeFromPlayer = true, resetAttemptFlag = true)
+
+                val requestId = ++playbackRequestId
+                activeRequestId = requestId
+                isAwaitingMediaLoad = true
+                isRecoveringError = false
+                isErrorRecoverySuppressed = false
+                requiresFreshReloadOnPlay = true
+                hasEnteredReadyForActiveMedia = false
+                activeExpectedMediaId = track.id
+                activeStreamSourceId = null
+                activeResolvedTrackId = null
+                activeResolvedPlatformCode = null
+                activeCacheKey = null
+                failedSourcePlatformsForCurrentTrack.clear()
+                failedSourceTracksForCurrentTrack.clear()
+                failedTrackIdsForCurrentTrack.clear()
+                runtimeRetryCount = 0
+                allowAutoSkipForCurrentLoad = true
+                preserveExclusionsForCurrentLoad = false
+                val startPos = pendingResumePositionMs.coerceAtLeast(0L)
+                lastRecoveryStartPositionMs = startPos
+
+                val reuseLyrics = lyricsLoadedForTrackId == track.id
+                val targetDuration = _progress.value.durationMs.takeIf { it > 0L }
+                    ?: snapshot.durationMs.takeIf { it > 0L }
+                    ?: track.durationMs
+                _progress.update { it.copy(positionMs = startPos, durationMs = targetDuration) }
+                _state.update {
+                    it.copy(
+                        isPlaying = false,
+                        isBuffering = true,
+                        positionMs = startPos,
+                        durationMs = targetDuration,
+                        lyrics = if (reuseLyrics) it.lyrics else ParsedLyrics(),
+                        isLoadingLyrics = !reuseLyrics
+                    )
+                }
+
+                if (!reuseLyrics && lyricJob?.isActive != true) {
+                    loadLyricsAsync(track)
+                }
+                if (!track.coverUrl.isNullOrBlank()) {
+                    extractAmbientPaletteAsync(track.coverUrl)
+                } else {
+                    resolveCoverAsync(currentIndex, track)
+                }
+
+                val ensureControllerJob = async { ensureController(emitError = false) }
+                val qualityOverride = pendingQualityOverride
+                pendingQualityOverride = null
+                val preparedResult = resolveTrackToPreparedItemResult(
+                    track = track,
+                    qualityOverride = qualityOverride,
+                    preferredSourceId = null,
+                    excludedSourceIds = emptySet(),
+                    excludedTrackIds = emptySet()
+                )
+                withTimeoutOrNull(2_000L) { ensureControllerJob.await() }
+
+                if (!isActive || requestId != playbackRequestId || activeExpectedMediaId != track.id) {
+                    failResumptionFuture(future, CancellationException("恢复播放请求已取消"))
+                    return@launch
+                }
+
+                val prepared = preparedResult.getOrNull()
+                if (prepared != null) {
+                    val latestTrack = _state.value.queue.firstOrNull { it.id == track.id } ?: track
+                    val mediaUri = prepared.mediaItem.localConfiguration?.uri
+                    val finalMediaItem = if (mediaUri != null && latestTrack.coverUrl != track.coverUrl) {
+                        buildMediaItem(latestTrack, mediaUri, prepared.cacheKey)
+                    } else {
+                        prepared.mediaItem
+                    }
+
+                    activeExpectedMediaId = latestTrack.id
+                    activeStreamSourceId = prepared.sourceId
+                    activeResolvedTrackId = prepared.resolvedTrackId
+                    activeResolvedPlatformCode = prepared.resolvedPlatformCode ?: latestTrack.source.code
+                    activeCacheKey = prepared.cacheKey
+                    requiresFreshReloadOnPlay = false
+                    hasEnteredReadyForActiveMedia = false
+                    pendingResumePositionMs = startPos
+
+                    mediaController?.takeIf { it.isConnected }?.let { ctrl ->
+                        ctrl.repeatMode = if (_state.value.repeatMode == RepeatMode.SINGLE_LOOP) {
+                            Player.REPEAT_MODE_ONE
+                        } else {
+                            Player.REPEAT_MODE_OFF
+                        }
+                    }
+
+                    _state.update {
+                        it.copy(
+                            activeQualityBadge = prepared.qualityBadge,
+                            activeProviderName = prepared.providerName,
+                            activeStreamSourceId = prepared.sourceId,
+                            positionMs = startPos
+                        )
+                    }
+
+                    armFgsHandoffGuard()
+                    isAwaitingMediaLoad = false
+                    isRecoveringError = false
+
+                    future.set(
+                        MediaSession.MediaItemsWithStartPosition(
+                            listOf(finalMediaItem),
+                            0,
+                            startPos
+                        )
+                    )
+                    persistCursorAsync(force = true, livePosOverride = startPos, liveDurOverride = targetDuration)
+                    scope.launch(Dispatchers.IO) {
+                        libraryRepository.recordPlay(latestTrack)
+                    }
+                } else {
+                    val err = preparedResult.exceptionOrNull()
+                    val errorMsg = err?.message ?: "无法恢复播放：《${track.title}》"
+                    val isUnsupportedPlatformError = err is UserApiManager.UnsupportedSourcePlatformException
+                    val disableAutoSkipForUnsupportedPlatform =
+                        err is UserApiManager.UnsupportedSourcePlatformException && !err.allowCrossPlatformFallback
+
+                    // Fail Media3 resumption future BEFORE handleAllSourcesFailed so Media3's inline
+                    // onFailure -> Util.handlePlayButtonAction(forwardingPlayer) runs while
+                    // requiresFreshReloadOnPlay/isAwaitingMediaLoad are still active and cannot
+                    // collide with an auto-skipped next track.
+                    failResumptionFuture(future, IllegalStateException(errorMsg))
+
+                    val liveIdx = _state.value.queue.indexOfFirst { it.id == track.id }
+                        .takeIf { it >= 0 } ?: currentIndex
+                    handleAllSourcesFailed(
+                        failedIndex = liveIdx,
+                        failedTrack = track,
+                        preserveExclusions = false,
+                        allowAutoSkip = allowAutoSkipForCurrentLoad && !disableAutoSkipForUnsupportedPlatform,
+                        allowNetworkAutoResume = !disableAutoSkipForUnsupportedPlatform,
+                        resumePositionMs = startPos,
+                        fallbackErrorMessage = errorMsg,
+                        preferFallbackErrorOnStop = isUnsupportedPlatformError
+                    )
+                }
+            } catch (ce: CancellationException) {
+                failResumptionFuture(future, ce)
+                throw ce
+            } catch (t: Throwable) {
+                failResumptionFuture(future, t)
+                if (activeRequestId == null || activeRequestId == playbackRequestId) {
+                    isAwaitingMediaLoad = false
+                    isRecoveringError = false
+                    requiresFreshReloadOnPlay = true
+                    _state.update { it.copy(isBuffering = false, isPlaying = false) }
+                    clearFgsHandoffGuard(refreshNotification = true)
+                }
+            }
+        }
+        resolveJob = job
+        return future
     }
 
     private suspend fun ensureController(emitError: Boolean = true): MediaController? {
@@ -555,11 +1053,13 @@ class PlayerController(
                     override fun onDisconnected(controller: MediaController) {
                         if (mediaController === controller) {
                             mediaController = null
+                            cancelBufferingWatchdog()
                             val hasInFlightLoad = resolveJob?.isActive == true || recoveryDelayJob?.isActive == true
                             if (!hasInFlightLoad) {
                                 isAwaitingMediaLoad = false
                                 isRecoveringError = false
                                 _state.update { it.copy(isPlaying = false, isBuffering = false) }
+                                clearFgsHandoffGuard(refreshNotification = true)
                             } else {
                                 _state.update { it.copy(isPlaying = false) }
                             }
@@ -576,6 +1076,32 @@ class PlayerController(
                     Player.REPEAT_MODE_OFF
                 }
                 mediaController = controller
+                if (!isAwaitingMediaLoad &&
+                    activeExpectedMediaId != null &&
+                    controller.currentMediaItem?.mediaId == activeExpectedMediaId &&
+                    (controller.isPlaying || controller.playbackState == Player.STATE_READY)
+                ) {
+                    val livePlaying = controller.isPlaying
+                    if (livePlaying) {
+                        hasEnteredReadyForActiveMedia = true
+                        isRecoveringError = false
+                        isErrorRecoverySuppressed = false
+                        clearPendingNetworkRecovery()
+                        cancelBufferingWatchdog()
+                    }
+                    clearFgsHandoffGuard(refreshNotification = false)
+                    val dur = controller.duration.takeIf { it > 0L }
+                        ?: _progress.value.durationMs.takeIf { it > 0L }
+                        ?: _state.value.durationMs
+                    _progress.update { it.copy(durationMs = dur) }
+                    _state.update {
+                        it.copy(
+                            isPlaying = livePlaying,
+                            isBuffering = false,
+                            durationMs = dur
+                        )
+                    }
+                }
                 PlaybackService.refreshAvailableCommands()
                 controller
             } catch (ce: CancellationException) {
@@ -594,18 +1120,28 @@ class PlayerController(
     private fun attachPlayerListener(controller: MediaController) {
         controller.addListener(object : Player.Listener {
             override fun onIsPlayingChanged(isPlaying: Boolean) {
-                if (isAwaitingMediaLoad || (isRecoveringError && !isPlaying)) return
+                if (isAwaitingMediaLoad || (isRecoveringError && !isPlaying)) {
+                    if (!isPlaying) cancelBufferingWatchdog()
+                    return
+                }
                 val currentMediaId = controller.currentMediaItem?.mediaId
                 val matchesActiveTrack = currentMediaId != null && currentMediaId == activeExpectedMediaId
                 if (!matchesActiveTrack && (isPlaying || currentMediaId != null)) return
                 if (isPlaying) {
                     isErrorRecoverySuppressed = false
                     requiresFreshReloadOnPlay = false
-                    if (matchesActiveTrack && controller.playbackState == Player.STATE_READY) {
-                        hasEnteredReadyForActiveMedia = true
-                        isRecoveringError = false
-                        autoSkippedTrackIndices.clear()
+                    clearPendingNetworkRecovery()
+                    cancelBufferingWatchdog()
+                    if (matchesActiveTrack) {
+                        clearFgsHandoffGuard(refreshNotification = false)
+                        if (controller.playbackState == Player.STATE_READY) {
+                            hasEnteredReadyForActiveMedia = true
+                            isRecoveringError = false
+                            autoSkippedTrackIndices.clear()
+                        }
                     }
+                } else {
+                    syncBufferingWatchdog(controller)
                 }
                 _state.update {
                     it.copy(
@@ -621,6 +1157,22 @@ class PlayerController(
             }
 
             override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+                if (!playWhenReady && (
+                        reason == Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_BECOMING_NOISY ||
+                        reason == Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_FOCUS_LOSS ||
+                        reason == Player.PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST
+                    )
+                ) {
+                    clearPendingNetworkRecovery()
+                }
+                if (!playWhenReady) {
+                    cancelBufferingWatchdog()
+                    if (!isAwaitingMediaLoad &&
+                        PlaybackRecoveryPolicy.shouldClearFgsHandoffOnPlayWhenReadyFalse(reason)
+                    ) {
+                        clearFgsHandoffGuard(refreshNotification = true)
+                    }
+                }
                 if (isAwaitingMediaLoad) return
                 if (controller.currentMediaItem?.mediaId != activeExpectedMediaId) return
                 val livePlaying = controller.isPlaying
@@ -632,6 +1184,11 @@ class PlayerController(
                     hasEnteredReadyForActiveMedia = true
                     isRecoveringError = false
                     autoSkippedTrackIndices.clear()
+                    clearPendingNetworkRecovery()
+                    cancelBufferingWatchdog()
+                    clearFgsHandoffGuard(refreshNotification = false)
+                } else if (controller.playbackState == Player.STATE_BUFFERING && playWhenReady) {
+                    clearFgsHandoffGuard(refreshNotification = false)
                 }
                 _state.update {
                     if (it.isPlaying == livePlaying && it.isBuffering == liveBuffering) {
@@ -639,6 +1196,17 @@ class PlayerController(
                     } else {
                         it.copy(isPlaying = livePlaying, isBuffering = liveBuffering)
                     }
+                }
+                if (!livePlaying) {
+                    syncBufferingWatchdog(controller)
+                }
+            }
+
+            override fun onPlaybackSuppressionReasonChanged(playbackSuppressionReason: Int) {
+                if (playbackSuppressionReason != Player.PLAYBACK_SUPPRESSION_REASON_NONE) {
+                    cancelBufferingWatchdog()
+                } else {
+                    syncBufferingWatchdog(controller)
                 }
             }
 
@@ -658,11 +1226,18 @@ class PlayerController(
                 if (livePlaying) {
                     isErrorRecoverySuppressed = false
                     requiresFreshReloadOnPlay = false
+                    clearPendingNetworkRecovery()
+                    cancelBufferingWatchdog()
+                    clearFgsHandoffGuard(refreshNotification = false)
                     if (controller.playbackState == Player.STATE_READY) {
                         hasEnteredReadyForActiveMedia = true
                         isRecoveringError = false
                         autoSkippedTrackIndices.clear()
                     }
+                } else if (controller.playbackState == Player.STATE_READY ||
+                    (controller.playbackState == Player.STATE_BUFFERING && controller.playWhenReady)
+                ) {
+                    clearFgsHandoffGuard(refreshNotification = false)
                 }
                 _state.update {
                     if (it.isPlaying == livePlaying && it.isBuffering == liveBuffering) {
@@ -670,6 +1245,9 @@ class PlayerController(
                     } else {
                         it.copy(isPlaying = livePlaying, isBuffering = liveBuffering)
                     }
+                }
+                if (!livePlaying) {
+                    syncBufferingWatchdog(controller)
                 }
             }
 
@@ -709,6 +1287,9 @@ class PlayerController(
                         hasEnteredReadyForActiveMedia = true
                         isErrorRecoverySuppressed = false
                         requiresFreshReloadOnPlay = false
+                        clearPendingNetworkRecovery()
+                        cancelBufferingWatchdog()
+                        clearFgsHandoffGuard(refreshNotification = false)
                         activeStreamSourceId = null
                         activeResolvedTrackId = null
                         activeResolvedPlatformCode = null
@@ -718,6 +1299,7 @@ class PlayerController(
                         lastRecoveryStartPositionMs = 0L
                         runtimeRetryCount = 0
                         allowAutoSkipForCurrentLoad = true
+                        preserveExclusionsForCurrentLoad = false
                         autoSkippedTrackIndices.clear()
                         failedSourcePlatformsForCurrentTrack.clear()
                         failedSourceTracksForCurrentTrack.clear()
@@ -749,6 +1331,7 @@ class PlayerController(
                             resolveCoverAsync(matchedIdx, matchedTrack)
                         }
                         persistCursorAsync(force = true)
+                        syncBufferingWatchdog(controller)
                         scope.launch(Dispatchers.IO) {
                             libraryRepository.recordPlay(matchedTrack)
                         }
@@ -767,22 +1350,29 @@ class PlayerController(
                     Player.STATE_BUFFERING -> {
                         if (matchesActiveTrack) {
                             val livePlaying = controller.isPlaying
+                            if (controller.playWhenReady) {
+                                clearFgsHandoffGuard(refreshNotification = false)
+                            }
                             _state.update {
                                 it.copy(
                                     isBuffering = controller.playWhenReady && !livePlaying,
                                     isPlaying = livePlaying
                                 )
                             }
+                            syncBufferingWatchdog(controller)
                         }
                     }
                     Player.STATE_READY -> {
+                        cancelBufferingWatchdog()
                         if (matchesActiveTrack) {
+                            clearFgsHandoffGuard(refreshNotification = false)
                             hasEnteredReadyForActiveMedia = true
                             isRecoveringError = false
                             val livePlaying = controller.isPlaying
                             if (livePlaying) {
                                 isErrorRecoverySuppressed = false
                                 autoSkippedTrackIndices.clear()
+                                clearPendingNetworkRecovery()
                             }
                             val dur = controller.duration.takeIf { it > 0L }
                                 ?: _progress.value.durationMs.takeIf { it > 0L }
@@ -798,6 +1388,7 @@ class PlayerController(
                         }
                     }
                     Player.STATE_ENDED -> {
+                        cancelBufferingWatchdog()
                         _state.update { it.copy(isBuffering = false, isPlaying = false) }
                         // Only auto-advance if this exact track truly played after reaching STATE_READY
                         if (matchesActiveTrack && hasEnteredReadyForActiveMedia) {
@@ -806,10 +1397,11 @@ class PlayerController(
                         } else if (matchesActiveTrack && controller.playWhenReady) {
                             requiresFreshReloadOnPlay = true
                             controller.pause()
-                            PlaybackService.refreshNotificationIfNeeded()
+                            clearFgsHandoffGuard(refreshNotification = true)
                         }
                     }
                     Player.STATE_IDLE -> {
+                        cancelBufferingWatchdog()
                         if (!isRecoveringError) {
                             _state.update { it.copy(isBuffering = false, isPlaying = false) }
                         }
@@ -843,165 +1435,186 @@ class PlayerController(
             }
 
             override fun onPlayerError(error: PlaybackException) {
+                cancelBufferingWatchdog()
                 if (isAwaitingMediaLoad) return
                 if (isErrorRecoverySuppressed || (!controller.playWhenReady && !isRecoveringError)) {
                     hasEnteredReadyForActiveMedia = false
                     isRecoveringError = false
                     requiresFreshReloadOnPlay = true
                     _state.update { it.copy(isBuffering = false, isPlaying = false) }
-                    PlaybackService.refreshNotificationIfNeeded()
+                    clearFgsHandoffGuard(refreshNotification = true)
                     return
                 }
-                val wasReady = hasEnteredReadyForActiveMedia
-                val hadPreloadedNext = preloadedNext != null
-                hasEnteredReadyForActiveMedia = false
-                val curTrack = _state.value.currentTrack
-                val livePos = controller.currentPosition.coerceAtLeast(0L)
-                val resumePos = maxOf(livePos, _progress.value.positionMs, pendingResumePositionMs)
-                pendingResumePositionMs = resumePos
-
                 val errorKind = PlaybackRecoveryPolicy.classifyPlaybackException(error)
-                Log.w(
-                    TAG,
-                    "Playback error (${error.errorCodeName}, kind=$errorKind) on ${curTrack?.title} at ${resumePos}ms: ${error.message}"
+                triggerRuntimeRecovery(
+                    controller = controller,
+                    errorKind = errorKind,
+                    errorSummary = "${error.errorCodeName}: ${error.message.orEmpty()}",
+                    allowPreloadedNextFastRescue = true
                 )
-
-                // If Track A was already playing cleanly and a preloaded Track B failed in background,
-                // strip Track B (without resetting preloadAttemptedForTrackId) and resume Track A cleanly.
-                if (curTrack != null &&
-                    !curTrack.isLocal &&
-                    hadPreloadedNext &&
-                    wasReady &&
-                    controller.currentMediaItem?.mediaId == activeExpectedMediaId &&
-                    runtimeRetryCount < PlaybackRecoveryPolicy.MAX_RUNTIME_RETRIES
-                ) {
-                    runtimeRetryCount++
-                    isRecoveringError = true
-                    isErrorRecoverySuppressed = false
-                    clearPreloadedNext(removeFromPlayer = true, resetAttemptFlag = false)
-                    val preferredSource = activeStreamSourceId
-                    lastRecoveryStartPositionMs = resumePos
-                    _progress.update { it.copy(positionMs = resumePos) }
-                    _state.update { it.copy(isBuffering = true, isPlaying = false, positionMs = resumePos) }
-
-                    recoveryDelayJob?.cancel()
-                    resolveJob?.cancel()
-                    recoveryDelayJob = scope.launch {
-                        delay(200L)
-                        val liveIdx = _state.value.queue.indexOfFirst { it.id == curTrack.id }
-                        if (!isActive || liveIdx < 0 || _state.value.currentTrack?.id != curTrack.id) return@launch
-                        loadAndPlayIndex(
-                            index = liveIdx,
-                            preferredSourceId = preferredSource,
-                            isRuntimeFallbackRetry = true,
-                            resumePositionMs = pendingResumePositionMs
-                        )
-                    }
-                    return
-                }
-
-                if (curTrack != null && !curTrack.isLocal && runtimeRetryCount < PlaybackRecoveryPolicy.MAX_RUNTIME_RETRIES) {
-                    val attempt = runtimeRetryCount
-                    runtimeRetryCount++
-                    val plan = PlaybackRecoveryPolicy.decideRecovery(
-                        kind = errorKind,
-                        retryAttemptIndex = attempt,
-                        primaryTrackId = curTrack.id,
-                        resolvedTrackId = activeResolvedTrackId,
-                        wasReady = wasReady
-                    )
-                    isRecoveringError = true
-                    isErrorRecoverySuppressed = false
-                    clearPreloadedNext(removeFromPlayer = true, resetAttemptFlag = false)
-
-                    val keyToEvict = if (plan.evictStreamCache) activeCacheKey else null
-                    if (!keyToEvict.isNullOrBlank()) {
-                        // Release ExoPlayer's SimpleCache span lock before evicting the corrupted cache entry
-                        runCatching { controller.stop() }
-                    }
-                    if (plan.excludeCurrentSource) {
-                        activeStreamSourceId?.let { sid ->
-                            val plat = activeResolvedPlatformCode ?: curTrack.source.code
-                            failedSourcePlatformsForCurrentTrack.add(UserApiManager.sourcePlatformKey(sid, plat))
-                            val rtid = activeResolvedTrackId ?: curTrack.id
-                            failedSourceTracksForCurrentTrack.add(UserApiManager.sourceTrackKey(sid, rtid))
-                        }
-                    }
-                    if (plan.excludeResolvedTrack) {
-                        activeResolvedTrackId?.let { failedTrackIdsForCurrentTrack.add(it) }
-                    }
-
-                    val preferredSource = if (plan.preferSameSourceFirst) activeStreamSourceId else null
-                    val targetPos = if (plan.preservePosition) resumePos else 0L
-                    lastRecoveryStartPositionMs = targetPos
-
-                    _progress.update { it.copy(positionMs = targetPos) }
-                    _state.update { it.copy(isBuffering = true, isPlaying = false, positionMs = targetPos) }
-                    when (plan.kind) {
-                        PlaybackErrorKind.TRANSIENT_NETWORK ->
-                            emitMessage("网络波动，正在自动恢复播放…")
-                        PlaybackErrorKind.EXPIRED_OR_DENIED_URL ->
-                            emitMessage(if (plan.excludeCurrentSource) "当前音源不可用，正在自动换源播放…" else "音频链接已刷新，正在无缝续播…")
-                        PlaybackErrorKind.STREAM_OR_SOURCE_BROKEN ->
-                            emitMessage("音频流异常，正在自动切换备用音源续播…")
-                    }
-
-                    recoveryDelayJob?.cancel()
-                    resolveJob?.cancel()
-                    recoveryDelayJob = scope.launch {
-                        if (!keyToEvict.isNullOrBlank()) {
-                            withContext(Dispatchers.IO) {
-                                mediaCacheManager.removeCacheKey(keyToEvict)
-                            }
-                        }
-                        delay(plan.backoffMs)
-                        if (plan.kind == PlaybackErrorKind.TRANSIENT_NETWORK && !networkAdvisor.isNetworkConnected()) {
-                            // Wait up to 8s for Wi-Fi <-> 5G handoff to settle before resolving
-                            repeat(16) {
-                                if (networkAdvisor.isNetworkConnected()) return@repeat
-                                delay(500L)
-                            }
-                        }
-                        val liveIdx = _state.value.queue.indexOfFirst { it.id == curTrack.id }
-                        if (!isActive || liveIdx < 0 || _state.value.currentTrack?.id != curTrack.id) return@launch
-                        val effectiveResumePos = if (plan.preservePosition) pendingResumePositionMs else 0L
-                        loadAndPlayIndex(
-                            index = liveIdx,
-                            preferredSourceId = preferredSource,
-                            isRuntimeFallbackRetry = true,
-                            resumePositionMs = effectiveResumePos
-                        )
-                    }
-                } else {
-                    val liveIdx = _state.value.queue.indexOfFirst { it.id == curTrack?.id }
-                    val terminalMsg = if (errorKind == PlaybackErrorKind.TRANSIENT_NETWORK && !networkAdvisor.isNetworkConnected()) {
-                        "网络波动导致播放中断，恢复网络后点击播放可从原位置继续"
-                    } else {
-                        "当前曲目播放失败，可尝试切换音质或手动下一首"
-                    }
-                    if (curTrack != null && liveIdx >= 0) {
-                        handleAllSourcesFailed(
-                            failedIndex = liveIdx,
-                            failedTrack = curTrack,
-                            preserveExclusions = false,
-                            allowAutoSkip = allowAutoSkipForCurrentLoad,
-                            resumePositionMs = resumePos,
-                            fallbackErrorMessage = terminalMsg
-                        )
-                    } else {
-                        autoSkippedTrackIndices.clear()
-                        isRecoveringError = false
-                        isAwaitingMediaLoad = false
-                        isErrorRecoverySuppressed = true
-                        requiresFreshReloadOnPlay = true
-                        _progress.update { it.copy(positionMs = resumePos) }
-                        _state.update { it.copy(isBuffering = false, isPlaying = false, positionMs = resumePos) }
-                        PlaybackService.refreshNotificationIfNeeded()
-                        emitMessage(terminalMsg)
-                    }
-                }
             }
         })
+    }
+
+    private fun triggerRuntimeRecovery(
+        controller: MediaController,
+        errorKind: PlaybackErrorKind,
+        errorSummary: String,
+        allowPreloadedNextFastRescue: Boolean = false
+    ) {
+        cancelBufferingWatchdog()
+        val wasReady = hasEnteredReadyForActiveMedia
+        val hadPreloadedNext = preloadedNext != null
+        hasEnteredReadyForActiveMedia = false
+        val curTrack = _state.value.currentTrack
+        val livePos = controller.currentPosition.coerceAtLeast(0L)
+        val resumePos = maxOf(livePos, _progress.value.positionMs, pendingResumePositionMs)
+        pendingResumePositionMs = resumePos
+
+        Log.w(
+            TAG,
+            "Playback recovery ($errorSummary, kind=$errorKind) on ${curTrack?.title} at ${resumePos}ms"
+        )
+
+        // If Track A was already playing cleanly and a preloaded Track B failed in background,
+        // strip Track B (without resetting preloadAttemptedForTrackId) and resume Track A cleanly.
+        if (allowPreloadedNextFastRescue &&
+            curTrack != null &&
+            !curTrack.isLocal &&
+            hadPreloadedNext &&
+            wasReady &&
+            controller.currentMediaItem?.mediaId == activeExpectedMediaId &&
+            runtimeRetryCount < PlaybackRecoveryPolicy.MAX_RUNTIME_RETRIES
+        ) {
+            runtimeRetryCount++
+            isRecoveringError = true
+            isErrorRecoverySuppressed = false
+            clearPreloadedNext(removeFromPlayer = true, resetAttemptFlag = false)
+            val preferredSource = activeStreamSourceId
+            lastRecoveryStartPositionMs = resumePos
+            _progress.update { it.copy(positionMs = resumePos) }
+            _state.update { it.copy(isBuffering = true, isPlaying = false, positionMs = resumePos) }
+
+            recoveryDelayJob?.cancel()
+            resolveJob?.cancel()
+            recoveryDelayJob = scope.launch {
+                delay(200L)
+                val liveIdx = _state.value.queue.indexOfFirst { it.id == curTrack.id }
+                if (!isActive || liveIdx < 0 || _state.value.currentTrack?.id != curTrack.id) return@launch
+                loadAndPlayIndex(
+                    index = liveIdx,
+                    preferredSourceId = preferredSource,
+                    isRuntimeFallbackRetry = true,
+                    resumePositionMs = pendingResumePositionMs
+                )
+            }
+            return
+        }
+
+        if (curTrack != null && !curTrack.isLocal && runtimeRetryCount < PlaybackRecoveryPolicy.MAX_RUNTIME_RETRIES) {
+            val attempt = runtimeRetryCount
+            runtimeRetryCount++
+            val plan = PlaybackRecoveryPolicy.decideRecovery(
+                kind = errorKind,
+                retryAttemptIndex = attempt,
+                primaryTrackId = curTrack.id,
+                resolvedTrackId = activeResolvedTrackId,
+                wasReady = wasReady
+            )
+            isRecoveringError = true
+            isErrorRecoverySuppressed = false
+            clearPreloadedNext(removeFromPlayer = true, resetAttemptFlag = false)
+
+            val keyToEvict = if (plan.evictStreamCache) activeCacheKey else null
+            if (!keyToEvict.isNullOrBlank()) {
+                // Release ExoPlayer's SimpleCache span lock before evicting the corrupted cache entry
+                runCatching { controller.stop() }
+            } else if (!allowPreloadedNextFastRescue) {
+                // Watchdog-triggered stall: silence stuck player during backoff while preserving FGS
+                PlaybackService.silenceForTransition()
+            }
+            if (plan.excludeCurrentSource) {
+                activeStreamSourceId?.let { sid ->
+                    val plat = activeResolvedPlatformCode ?: curTrack.source.code
+                    failedSourcePlatformsForCurrentTrack.add(UserApiManager.sourcePlatformKey(sid, plat))
+                    val rtid = activeResolvedTrackId ?: curTrack.id
+                    failedSourceTracksForCurrentTrack.add(UserApiManager.sourceTrackKey(sid, rtid))
+                }
+            }
+            if (plan.excludeResolvedTrack) {
+                activeResolvedTrackId?.let { failedTrackIdsForCurrentTrack.add(it) }
+            }
+
+            val preferredSource = if (plan.preferSameSourceFirst) activeStreamSourceId else null
+            val targetPos = if (plan.preservePosition) resumePos else 0L
+            lastRecoveryStartPositionMs = targetPos
+
+            _progress.update { it.copy(positionMs = targetPos) }
+            _state.update { it.copy(isBuffering = true, isPlaying = false, positionMs = targetPos) }
+            when (plan.kind) {
+                PlaybackErrorKind.TRANSIENT_NETWORK ->
+                    emitMessage(if (errorSummary == "音频缓冲超时") "音频缓冲超时，正在自动恢复播放…" else "网络波动，正在自动恢复播放…")
+                PlaybackErrorKind.EXPIRED_OR_DENIED_URL ->
+                    emitMessage(if (plan.excludeCurrentSource) "当前音源不可用，正在自动换源播放…" else "音频链接已刷新，正在无缝续播…")
+                PlaybackErrorKind.STREAM_OR_SOURCE_BROKEN ->
+                    emitMessage("音频流异常，正在自动切换备用音源续播…")
+            }
+
+            recoveryDelayJob?.cancel()
+            resolveJob?.cancel()
+            recoveryDelayJob = scope.launch {
+                if (!keyToEvict.isNullOrBlank()) {
+                    withContext(Dispatchers.IO) {
+                        mediaCacheManager.removeCacheKey(keyToEvict)
+                    }
+                }
+                delay(plan.backoffMs)
+                if (plan.kind == PlaybackErrorKind.TRANSIENT_NETWORK && !networkAdvisor.isNetworkConnected()) {
+                    // Wait up to 8s for Wi-Fi <-> 5G handoff to settle before resolving
+                    repeat(16) {
+                        if (networkAdvisor.isNetworkConnected()) return@repeat
+                        delay(500L)
+                    }
+                }
+                val liveIdx = _state.value.queue.indexOfFirst { it.id == curTrack.id }
+                if (!isActive || liveIdx < 0 || _state.value.currentTrack?.id != curTrack.id) return@launch
+                val effectiveResumePos = if (plan.preservePosition) pendingResumePositionMs else 0L
+                loadAndPlayIndex(
+                    index = liveIdx,
+                    preferredSourceId = preferredSource,
+                    isRuntimeFallbackRetry = true,
+                    resumePositionMs = effectiveResumePos
+                )
+            }
+        } else {
+            val liveIdx = _state.value.queue.indexOfFirst { it.id == curTrack?.id }
+            val terminalMsg = if (errorKind == PlaybackErrorKind.TRANSIENT_NETWORK && !networkAdvisor.isNetworkConnected()) {
+                "网络波动导致播放中断，恢复网络后点击播放可从原位置继续"
+            } else {
+                "当前曲目播放失败，可尝试切换音质或手动下一首"
+            }
+            if (curTrack != null && liveIdx >= 0) {
+                handleAllSourcesFailed(
+                    failedIndex = liveIdx,
+                    failedTrack = curTrack,
+                    preserveExclusions = preserveExclusionsForCurrentLoad,
+                    allowAutoSkip = allowAutoSkipForCurrentLoad,
+                    resumePositionMs = resumePos,
+                    fallbackErrorMessage = terminalMsg
+                )
+            } else {
+                autoSkippedTrackIndices.clear()
+                isRecoveringError = false
+                isAwaitingMediaLoad = false
+                isErrorRecoverySuppressed = true
+                requiresFreshReloadOnPlay = true
+                runCatching { controller.stop() }
+                _progress.update { it.copy(positionMs = resumePos) }
+                _state.update { it.copy(isBuffering = false, isPlaying = false, positionMs = resumePos) }
+                clearFgsHandoffGuard(refreshNotification = true)
+                emitMessage(terminalMsg)
+            }
+        }
     }
 
     private fun promotePreloadedNextTrack(controller: MediaController, next: PreloadedNextItem) {
@@ -1019,6 +1632,9 @@ class PlayerController(
         hasEnteredReadyForActiveMedia = true
         isErrorRecoverySuppressed = false
         requiresFreshReloadOnPlay = false
+        clearPendingNetworkRecovery()
+        cancelBufferingWatchdog()
+        clearFgsHandoffGuard(refreshNotification = false)
         // Trim the finished track from ExoPlayer so memory stays strictly bounded to 1-2 items
         if (controller.mediaItemCount > 1 && controller.currentMediaItemIndex > 0) {
             runCatching { controller.removeMediaItems(0, controller.currentMediaItemIndex) }
@@ -1032,6 +1648,7 @@ class PlayerController(
         lastRecoveryStartPositionMs = 0L
         runtimeRetryCount = 0
         allowAutoSkipForCurrentLoad = true
+        preserveExclusionsForCurrentLoad = false
         autoSkippedTrackIndices.clear()
         failedSourcePlatformsForCurrentTrack.clear()
         failedSourceTracksForCurrentTrack.clear()
@@ -1065,6 +1682,7 @@ class PlayerController(
             resolveCoverAsync(validIdx, next.track)
         }
         persistCursorAsync(force = true)
+        syncBufferingWatchdog(controller)
         scope.launch(Dispatchers.IO) {
             libraryRepository.recordPlay(next.track)
         }
@@ -1077,6 +1695,7 @@ class PlayerController(
     ) {
         if (tracks.isEmpty()) return
         hasUserInitiatedPlayback = true
+        clearPendingNetworkRecovery()
         autoSkippedTrackIndices.clear()
         val clamped = startIndex.coerceIn(0, tracks.lastIndex)
         val targetTrack = tracks[clamped]
@@ -1111,6 +1730,7 @@ class PlayerController(
         val st = _state.value
         if (index !in st.queue.indices) return
         hasUserInitiatedPlayback = true
+        clearPendingNetworkRecovery()
         autoSkippedTrackIndices.clear()
         pendingQualityOverride = null
         clearPreloadedNext(removeFromPlayer = true)
@@ -1130,6 +1750,7 @@ class PlayerController(
 
     fun playSingle(track: Track, queueSource: PlaybackQueueSource? = null) {
         hasUserInitiatedPlayback = true
+        clearPendingNetworkRecovery()
         autoSkippedTrackIndices.clear()
         pendingQualityOverride = null
         clearPreloadedNext(removeFromPlayer = true)
@@ -1226,6 +1847,8 @@ class PlayerController(
         when {
             queue.isEmpty() -> {
                 queueNavigator.reset()
+                clearPendingNetworkRecovery()
+                cancelBufferingWatchdog()
                 recoveryDelayJob?.cancel()
                 resolveJob?.cancel()
                 coverJob?.cancel()
@@ -1237,6 +1860,7 @@ class PlayerController(
                 isErrorRecoverySuppressed = false
                 requiresFreshReloadOnPlay = false
                 hasEnteredReadyForActiveMedia = false
+                preserveExclusionsForCurrentLoad = false
                 activeExpectedMediaId = null
                 activeStreamSourceId = null
                 activeResolvedTrackId = null
@@ -1269,7 +1893,7 @@ class PlayerController(
                     ).withNavCapabilities()
                 }
                 persistQueueAndCursorAsync()
-                PlaybackService.refreshNotificationIfNeeded()
+                clearFgsHandoffGuard(refreshNotification = true)
             }
             index < cur -> {
                 val newCur = cur - 1
@@ -1278,6 +1902,8 @@ class PlayerController(
                 persistQueueAndCursorAsync()
             }
             index == cur -> {
+                clearPendingNetworkRecovery()
+                cancelBufferingWatchdog()
                 val nextIdx = cur.coerceAtMost(queue.lastIndex)
                 val nextDur = queue[nextIdx].durationMs
                 pendingQualityOverride = null
@@ -1333,7 +1959,10 @@ class PlayerController(
     fun clearQueue() {
         hasUserInitiatedPlayback = true
         allowAutoSkipForCurrentLoad = true
+        preserveExclusionsForCurrentLoad = false
         autoSkippedTrackIndices.clear()
+        clearPendingNetworkRecovery()
+        cancelBufferingWatchdog()
         queueNavigator.reset()
         clearPreloadedNext(removeFromPlayer = false)
         recoveryDelayJob?.cancel()
@@ -1379,13 +2008,21 @@ class PlayerController(
             ).withNavCapabilities()
         }
         persistQueueAndCursorAsync()
-        PlaybackService.refreshNotificationIfNeeded()
+        clearFgsHandoffGuard(refreshNotification = true)
     }
 
     fun togglePlayPause() {
-        if (isAwaitingMediaLoad || isRecoveringError) {
-            onExternalPauseRequested()
+        clearPendingNetworkRecovery()
+        if (isAwaitingMediaLoad || isRecoveringError || isAwaitingPlaybackStart()) {
+            val wasAwaitingStart = isAwaitingPlaybackStart()
             mediaController?.takeIf { it.isConnected }?.pause()
+            if (wasAwaitingStart) {
+                if (!hasEnteredReadyForActiveMedia) {
+                    requiresFreshReloadOnPlay = true
+                }
+                _state.update { it.copy(isBuffering = false, isPlaying = false) }
+            }
+            onExternalPauseRequested()
             return
         }
         val ctrl = mediaController
@@ -1396,12 +2033,14 @@ class PlayerController(
         }
         if (ctrl.isPlaying || (ctrl.playWhenReady && ctrl.playbackState == Player.STATE_BUFFERING)) {
             isErrorRecoverySuppressed = true
+            cancelBufferingWatchdog()
             // If user pauses a track that was stuck buffering before ever reaching STATE_READY,
             // force a fresh re-resolution on the next Play tap instead of resuming the dead URL.
             if (!ctrl.isPlaying && !hasEnteredReadyForActiveMedia) {
                 requiresFreshReloadOnPlay = true
             }
             ctrl.pause()
+            clearFgsHandoffGuard(refreshNotification = true)
         } else {
             if (needsReloadForCurrentTrack(ctrl) && _state.value.currentIndex >= 0) {
                 loadAndPlayIndex(_state.value.currentIndex, resumePositionMs = pendingResumePositionMs)
@@ -1416,6 +2055,10 @@ class PlayerController(
         if (isAwaitingMediaLoad) return
         val clamped = positionMs.coerceAtLeast(0L)
         pendingResumePositionMs = clamped
+        val pending = pendingNetworkRecovery
+        if (pending != null && pending.trackId == _state.value.currentTrack?.id) {
+            pendingNetworkRecovery = pending.copy(resumePositionMs = clamped)
+        }
         val ctrl = mediaController
         val canSeekActiveItem = ctrl != null &&
             ctrl.isConnected &&
@@ -1450,6 +2093,8 @@ class PlayerController(
         val st = _state.value
         if (st.queue.isEmpty()) return
         hasUserInitiatedPlayback = true
+        clearPendingNetworkRecovery()
+        cancelBufferingWatchdog()
         if (!isAutoAdvance) {
             autoSkippedTrackIndices.clear()
         }
@@ -1488,6 +2133,7 @@ class PlayerController(
             failedTrackIdsForCurrentTrack.clear()
             runtimeRetryCount = 0
             allowAutoSkipForCurrentLoad = true
+            preserveExclusionsForCurrentLoad = false
             lastRecoveryStartPositionMs = 0L
             pendingResumePositionMs = 0L
             pendingQualityOverride = null
@@ -1560,6 +2206,8 @@ class PlayerController(
         val st = _state.value
         if (st.queue.isEmpty()) return
         hasUserInitiatedPlayback = true
+        clearPendingNetworkRecovery()
+        cancelBufferingWatchdog()
         autoSkippedTrackIndices.clear()
         val (curPos, _) = resolveLivePositionAndDuration(st)
         when (
@@ -1652,6 +2300,8 @@ class PlayerController(
     }
 
     private fun stopAtQueueEnd(message: String?) {
+        clearPendingNetworkRecovery()
+        cancelBufferingWatchdog()
         clearPreloadedNext(removeFromPlayer = true)
         recoveryDelayJob?.cancel()
         resolveJob?.cancel()
@@ -1681,7 +2331,7 @@ class PlayerController(
             ).withNavCapabilities()
         }
         persistCursorAsync(force = true, livePosOverride = 0L, liveDurOverride = curDur)
-        PlaybackService.refreshNotificationIfNeeded()
+        clearFgsHandoffGuard(refreshNotification = true)
         if (!message.isNullOrBlank()) emitMessage(message)
     }
 
@@ -1710,6 +2360,7 @@ class PlayerController(
         val idx = snapshot.currentIndex
         val track = snapshot.currentTrack ?: return
         if (idx < 0 || track.isLocal) return
+        clearPendingNetworkRecovery()
         if (snapshot.activeQualityBadge == "离线" && preferredSourceId == null) {
             emitMessage("已更新偏好音质为 ${quality.label}（当前播放离线文件）")
             return
@@ -1762,6 +2413,7 @@ class PlayerController(
         val idx = snapshot.currentIndex
         val track = snapshot.currentTrack ?: return
         if (idx < 0) return
+        clearPendingNetworkRecovery()
         if (track.isLocal) {
             emitMessage("当前播放本地音频，无需切换在线音源")
             return
@@ -1790,6 +2442,7 @@ class PlayerController(
         val idx = snapshot.currentIndex
         val track = snapshot.currentTrack ?: return
         if (idx < 0) return
+        clearPendingNetworkRecovery()
         if (track.isLocal) {
             emitMessage("当前播放本地音频，无需换源")
             return
@@ -1838,6 +2491,7 @@ class PlayerController(
                 delay(minOf(1_000L, remaining))
             }
             if (!isActive) return@launch
+            clearPendingNetworkRecovery()
             onExternalPauseRequested()
             mediaController?.takeIf { it.isConnected }?.pause()
             _progress.update { it.copy(sleepTimerRemainingMs = null) }
@@ -1918,19 +2572,35 @@ class PlayerController(
         preferredSourceId: String?,
         excludedSourceIds: Set<String>,
         excludedTrackIds: Set<String>
-    ): PreloadedNextItem? {
+    ): PreloadedNextItem? = resolveTrackToPreparedItemResult(
+        track = track,
+        qualityOverride = qualityOverride,
+        preferredSourceId = preferredSourceId,
+        excludedSourceIds = excludedSourceIds,
+        excludedTrackIds = excludedTrackIds
+    ).getOrNull()
+
+    private suspend fun resolveTrackToPreparedItemResult(
+        track: Track,
+        qualityOverride: AudioQuality?,
+        preferredSourceId: String?,
+        excludedSourceIds: Set<String>,
+        excludedTrackIds: Set<String>
+    ): Result<PreloadedNextItem> {
         if (!track.localUri.isNullOrBlank()) {
             val item = buildMediaItem(track, Uri.parse(track.localUri), cacheKey = null)
-            return PreloadedNextItem(
-                forTrackId = "",
-                nextIndex = -1,
-                track = track,
-                mediaItem = item,
-                qualityBadge = "LOCAL",
-                providerName = "本地音频",
-                sourceId = null,
-                resolvedTrackId = track.id,
-                cacheKey = null
+            return Result.success(
+                PreloadedNextItem(
+                    forTrackId = "",
+                    nextIndex = -1,
+                    track = track,
+                    mediaItem = item,
+                    qualityBadge = "LOCAL",
+                    providerName = "本地音频",
+                    sourceId = null,
+                    resolvedTrackId = track.id,
+                    cacheKey = null
+                )
             )
         }
         val cachedPath = downloadManager.getLocalCachedPath(track.id)
@@ -1939,16 +2609,18 @@ class PlayerController(
             }
         if (!cachedPath.isNullOrBlank()) {
             val item = buildMediaItem(track, Uri.fromFile(File(cachedPath)), cacheKey = null)
-            return PreloadedNextItem(
-                forTrackId = "",
-                nextIndex = -1,
-                track = track,
-                mediaItem = item,
-                qualityBadge = "离线",
-                providerName = "离线缓存",
-                sourceId = null,
-                resolvedTrackId = track.id,
-                cacheKey = null
+            return Result.success(
+                PreloadedNextItem(
+                    forTrackId = "",
+                    nextIndex = -1,
+                    track = track,
+                    mediaItem = item,
+                    qualityBadge = "离线",
+                    providerName = "离线缓存",
+                    sourceId = null,
+                    resolvedTrackId = track.id,
+                    cacheKey = null
+                )
             )
         }
         val settings: AppSettings = settingsDataStore.settings.first()
@@ -1957,14 +2629,17 @@ class PlayerController(
         } else {
             networkAdvisor.decideQuality(settings.preferredQuality, settings.wifiOnlyHighQuality)
         }
-        val resolved: ResolvedStream = userApiManager.resolveStream(
+        val streamResult = userApiManager.resolveStream(
             track = track,
             preferredQuality = qualityDecision.quality,
             allowCrossPlatformFallback = settings.autoFallbackSource,
             preferredSourceId = preferredSourceId,
             excludedSourceIds = excludedSourceIds,
             excludedTrackIds = excludedTrackIds
-        ).getOrNull() ?: return null
+        )
+        val resolved: ResolvedStream = streamResult.getOrElse { err ->
+            return Result.failure(err)
+        }
 
         val qualityBadge = if (qualityDecision.downgradedForCellular) {
             "${resolved.quality.badge} · 省流"
@@ -1979,17 +2654,19 @@ class PlayerController(
             sourceRevision = resolved.sourceRevision
         )
         val item = buildMediaItem(track, Uri.parse(resolved.url), cacheKey = cacheKey)
-        return PreloadedNextItem(
-            forTrackId = "",
-            nextIndex = -1,
-            track = track,
-            mediaItem = item,
-            qualityBadge = qualityBadge,
-            providerName = resolved.providerName,
-            sourceId = resolved.sourceId,
-            resolvedTrackId = resolved.resolvedTrack.id,
-            resolvedPlatformCode = resolved.resolvedTrack.source.code,
-            cacheKey = cacheKey
+        return Result.success(
+            PreloadedNextItem(
+                forTrackId = "",
+                nextIndex = -1,
+                track = track,
+                mediaItem = item,
+                qualityBadge = qualityBadge,
+                providerName = resolved.providerName,
+                sourceId = resolved.sourceId,
+                resolvedTrackId = resolved.resolvedTrack.id,
+                resolvedPlatformCode = resolved.resolvedTrack.source.code,
+                cacheKey = cacheKey
+            )
         )
     }
 
@@ -2005,6 +2682,8 @@ class PlayerController(
         allowAutoSkipOnFailure: Boolean = true
     ) {
         val track = _state.value.queue.getOrNull(index) ?: return
+        clearPendingNetworkRecovery()
+        cancelBufferingWatchdog()
         recoveryDelayJob?.cancel()
         resolveJob?.cancel()
         coverJob?.cancel()
@@ -2036,6 +2715,7 @@ class PlayerController(
         )
         if (!isRuntimeFallbackRetry) {
             isRecoveringError = false
+            preserveExclusionsForCurrentLoad = preserveExclusions
             if (!preserveExclusions) {
                 failedSourcePlatformsForCurrentTrack.clear()
                 failedSourceTracksForCurrentTrack.clear()
@@ -2189,6 +2869,7 @@ class PlayerController(
                     failedTrack = latestTrack,
                     preserveExclusions = preserveExclusions,
                     allowAutoSkip = allowAutoSkipForCurrentLoad && !disableAutoSkipForUnsupportedPlatform,
+                    allowNetworkAutoResume = !disableAutoSkipForUnsupportedPlatform,
                     resumePositionMs = resumePositionMs,
                     fallbackErrorMessage = err.message ?: "无法播放《${latestTrack.title}》",
                     preferFallbackErrorOnStop = isUnsupportedPlatformError
@@ -2202,16 +2883,19 @@ class PlayerController(
         failedTrack: Track,
         preserveExclusions: Boolean,
         allowAutoSkip: Boolean = allowAutoSkipForCurrentLoad,
+        allowNetworkAutoResume: Boolean = true,
         resumePositionMs: Long,
         fallbackErrorMessage: String?,
         preferFallbackErrorOnStop: Boolean = false
     ) {
         val liveState = _state.value
+        val hasReadySource = userApiManager.hasReadySource()
+        val isNetworkConnected = networkAdvisor.isNetworkConnected()
         val decision = PlaybackRecoveryPolicy.decideAutoSkipOnFailure(
             trackTitle = failedTrack.title,
             isLocalTrack = failedTrack.isLocal,
-            hasReadySource = userApiManager.hasReadySource(),
-            isNetworkConnected = networkAdvisor.isNetworkConnected(),
+            hasReadySource = hasReadySource,
+            isNetworkConnected = isNetworkConnected,
             preserveExclusions = preserveExclusions,
             allowAutoSkip = allowAutoSkip,
             queueSize = liveState.queue.size,
@@ -2224,6 +2908,8 @@ class PlayerController(
         )
         when (decision) {
             is AutoSkipDecision.SkipTo -> {
+                clearPendingNetworkRecovery()
+                cancelBufferingWatchdog()
                 autoSkippedTrackIndices.add(failedIndex)
                 if (liveState.repeatMode == RepeatMode.SHUFFLE) {
                     val navOut = queueNavigator.navigateNext(
@@ -2245,12 +2931,39 @@ class PlayerController(
                 loadAndPlayIndex(decision.targetIndex, isAutoAdvance = true)
             }
             is AutoSkipDecision.Stop -> {
+                val wasSuppressedBeforeStop = isErrorRecoverySuppressed
                 autoSkippedTrackIndices.clear()
+                cancelBufferingWatchdog()
                 isAwaitingMediaLoad = false
                 isRecoveringError = false
                 isErrorRecoverySuppressed = true
                 requiresFreshReloadOnPlay = true
                 hasEnteredReadyForActiveMedia = false
+                val shouldArmAutoResume = allowNetworkAutoResume &&
+                    PlaybackRecoveryPolicy.shouldArmNetworkAutoResume(
+                        isLocalTrack = failedTrack.isLocal,
+                        hasReadySource = hasReadySource,
+                        isNetworkConnected = isNetworkConnected,
+                        isUserPausedOrSuppressed = wasSuppressedBeforeStop,
+                        preserveExclusions = preserveExclusions || preserveExclusionsForCurrentLoad
+                    )
+                val finalNotice = if (shouldArmAutoResume) {
+                    armPendingNetworkRecovery(
+                        PendingNetworkRecovery(
+                            trackId = failedTrack.id,
+                            queueIndex = failedIndex,
+                            resumePositionMs = resumePositionMs,
+                            armedAtMs = SystemClock.elapsedRealtime()
+                        )
+                    )
+                    "网络波动导致播放中断，2 分钟内恢复网络将自动续播"
+                } else {
+                    clearPendingNetworkRecovery()
+                    decision.noticeMessage
+                }
+                mediaController?.takeIf { it.isConnected }?.let { ctrl ->
+                    runCatching { ctrl.stop() }
+                }
                 _progress.update { it.copy(positionMs = resumePositionMs) }
                 _state.update {
                     it.copy(
@@ -2259,10 +2972,10 @@ class PlayerController(
                         positionMs = resumePositionMs
                     )
                 }
-                PlaybackService.refreshNotificationIfNeeded()
+                clearFgsHandoffGuard(refreshNotification = true)
                 _events.tryEmit(
                     PlayerUiEvent(
-                        message = decision.noticeMessage,
+                        message = finalNotice,
                         actionLabel = if (decision.promptImportSource) "导入音源" else null,
                         openSourceManager = decision.promptImportSource
                     )
@@ -2339,7 +3052,7 @@ class PlayerController(
                 requiresFreshReloadOnPlay = true
                 hasEnteredReadyForActiveMedia = false
                 _state.update { it.copy(isBuffering = false, isPlaying = false) }
-                PlaybackService.refreshNotificationIfNeeded()
+                clearFgsHandoffGuard(refreshNotification = true)
             }
             return
         }
@@ -2378,7 +3091,9 @@ class PlayerController(
         controller.prepare()
         controller.play()
 
-        // Release transition FGS guard only AFTER play() is issued so setMediaItem() cannot drop FGS on API 31+
+        // Arm FGS handoff guard BEFORE clearing awaiting flags so async Binder IPC to PlaybackService
+        // can never drop FGS on API 31+ before ExoPlayer enters active playback.
+        armFgsHandoffGuard()
         isAwaitingMediaLoad = false
         isRecoveringError = false
         val matchesNewTrack = controller.currentMediaItem?.mediaId == track.id
@@ -2387,6 +3102,7 @@ class PlayerController(
                 controller.playerError != null -> {
                     requiresFreshReloadOnPlay = true
                     _state.update { it.copy(isPlaying = false, isBuffering = false) }
+                    clearFgsHandoffGuard(refreshNotification = true)
                 }
                 controller.playbackState == Player.STATE_READY -> {
                     val dur = controller.duration.takeIf { it > 0L } ?: _state.value.durationMs
@@ -2394,6 +3110,7 @@ class PlayerController(
                     if (livePlaying) {
                         hasEnteredReadyForActiveMedia = true
                     }
+                    clearFgsHandoffGuard(refreshNotification = false)
                     _state.update {
                         it.copy(
                             isPlaying = livePlaying,
@@ -2404,13 +3121,12 @@ class PlayerController(
                 }
                 controller.isPlaying -> {
                     hasEnteredReadyForActiveMedia = true
+                    clearFgsHandoffGuard(refreshNotification = false)
                     _state.update { it.copy(isPlaying = true, isBuffering = false) }
-                }
-                controller.playbackState == Player.STATE_IDLE || controller.playbackState == Player.STATE_ENDED || !controller.playWhenReady -> {
-                    _state.update { it.copy(isPlaying = false, isBuffering = false) }
                 }
             }
         }
+        syncBufferingWatchdog(controller)
         persistCursorAsync(force = true)
 
         withContext(Dispatchers.IO) {
@@ -2535,8 +3251,11 @@ class PlayerController(
                         persistCursorAsync(force = false, livePosOverride = pos, liveDurOverride = dur)
 
                         // Once playback progresses stably by 8s after a recovery, restore fresh retry budget
-                        if (runtimeRetryCount > 0 && pos >= lastRecoveryStartPositionMs + STABLE_PLAYBACK_RESET_DELTA_MS) {
+                        if ((runtimeRetryCount > 0 || preserveExclusionsForCurrentLoad) &&
+                            pos >= lastRecoveryStartPositionMs + STABLE_PLAYBACK_RESET_DELTA_MS
+                        ) {
                             runtimeRetryCount = 0
+                            preserveExclusionsForCurrentLoad = false
                             failedSourcePlatformsForCurrentTrack.clear()
                             failedSourceTracksForCurrentTrack.clear()
                             failedTrackIdsForCurrentTrack.clear()

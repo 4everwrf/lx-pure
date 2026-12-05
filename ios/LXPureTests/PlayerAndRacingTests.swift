@@ -2583,8 +2583,10 @@ final class PlayerAndRacingTests: XCTestCase {
             bytes[4] = 0x00; bytes[5] = 0x00; bytes[6] = 0x00; bytes[7] = 0x22
             bytes[18] = UInt8((sampleRateHz >> 12) & 0xFF)
             bytes[19] = UInt8((sampleRateHz >> 4) & 0xFF)
-            bytes[20] = UInt8(((sampleRateHz & 0x0F) << 4) | 0x02)
-            bytes[21] = UInt8(0xF0 | Int((totalSamples >> 32) & 0x0F))
+            let srLowNibble: Int = (sampleRateHz & 0x0F) << 4
+            bytes[20] = UInt8(srLowNibble | 0x02)
+            let totalSamplesTop4: Int = Int((totalSamples >> 32) & 0x0F)
+            bytes[21] = UInt8(0xF0 | totalSamplesTop4)
             bytes[22] = UInt8((totalSamples >> 24) & 0xFF)
             bytes[23] = UInt8((totalSamples >> 16) & 0xFF)
             bytes[24] = UInt8((totalSamples >> 8) & 0xFF)

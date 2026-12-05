@@ -2530,8 +2530,13 @@ final class CoreProtocolTests: XCTestCase {
             let bpsMinus1 = 15 // 16-bit
             bytes[18] = UInt8((sampleRateHz >> 12) & 0xFF)
             bytes[19] = UInt8((sampleRateHz >> 4) & 0xFF)
-            bytes[20] = UInt8(((sampleRateHz & 0x0F) << 4) | ((channelsMinus1 & 0x07) << 1) | ((bpsMinus1 >> 4) & 0x01))
-            bytes[21] = UInt8(((bpsMinus1 & 0x0F) << 4) | Int((totalSamples >> 32) & 0x0F))
+            let srLowNibble: Int = (sampleRateHz & 0x0F) << 4
+            let chBits: Int = (channelsMinus1 & 0x07) << 1
+            let bpsHighBit: Int = (bpsMinus1 >> 4) & 0x01
+            bytes[20] = UInt8(srLowNibble | chBits | bpsHighBit)
+            let bpsLowNibble: Int = (bpsMinus1 & 0x0F) << 4
+            let totalSamplesTop4: Int = Int((totalSamples >> 32) & 0x0F)
+            bytes[21] = UInt8(bpsLowNibble | totalSamplesTop4)
             bytes[22] = UInt8((totalSamples >> 24) & 0xFF)
             bytes[23] = UInt8((totalSamples >> 16) & 0xFF)
             bytes[24] = UInt8((totalSamples >> 8) & 0xFF)
@@ -2548,7 +2553,9 @@ final class CoreProtocolTests: XCTestCase {
                 let offset = idx * frameSize
                 bytes[offset] = 0xFF
                 bytes[offset + 1] = 0xFB // MPEG-1 Layer III, no CRC
-                bytes[offset + 2] = UInt8(((bitrateIdx & 0x0F) << 4) | ((sampleRateIdx & 0x03) << 2))
+                let brBits: Int = (bitrateIdx & 0x0F) << 4
+                let srBits: Int = (sampleRateIdx & 0x03) << 2
+                bytes[offset + 2] = UInt8(brBits | srBits)
                 bytes[offset + 3] = 0x00 // stereo
             }
             return Data(bytes)

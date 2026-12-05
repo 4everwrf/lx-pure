@@ -6,7 +6,7 @@ final class AudioCacheManager: @unchecked Sendable {
 
     private let cacheDir: URL
     private let session: URLSession
-    private let ioQueue = DispatchQueue(label: "com.lxpure.audiocache.io", qos: .utility)
+    private let ioQueue = DispatchQueue(label: "com.lxpure.audiocache.io", qos: .userInitiated)
     private let lock = NSLock()
     private var activeCacheTasks: [String: URLSessionDownloadTask] = [:]
     private var activeTaskTokens: [String: UUID] = [:]

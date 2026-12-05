@@ -163,7 +163,7 @@ final class DownloadManager: @unchecked Sendable {
     private let userApiManager: UserApiManager
     private let customDownloadDirectory: URL?
     private let lock = NSLock()
-    private let ioQueue = DispatchQueue(label: "com.lxpure.download.io", qos: .utility)
+    private let ioQueue = DispatchQueue(label: "com.lxpure.download.io", qos: .userInitiated)
     private var activeTasks: [String: Task<Void, Never>] = [:]
     private var activeTaskTokens: [String: UUID] = [:]
 

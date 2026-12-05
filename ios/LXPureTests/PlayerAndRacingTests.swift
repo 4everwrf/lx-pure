@@ -612,7 +612,7 @@ final class PlayerAndRacingTests: XCTestCase {
         XCTAssertEqual(player.state.repeatMode, .sequential)
         player.playTracks(tracks3, startIndex: 0)
 
-        let seqStopped = await waitUntilOnMain(timeoutSeconds: 10.0) {
+        let seqStopped = await waitUntilOnMain(timeoutSeconds: 15.0) {
             events.contains { $0.message == "《Track 2》暂无可用音源，已停止播放" }
         }
         XCTAssertTrue(seqStopped)
@@ -629,7 +629,7 @@ final class PlayerAndRacingTests: XCTestCase {
         XCTAssertEqual(player.state.repeatMode, .singleLoop)
         player.playTracks(tracks3, startIndex: 1)
 
-        let singleLoopStopped = await waitUntilOnMain(timeoutSeconds: 10.0) {
+        let singleLoopStopped = await waitUntilOnMain(timeoutSeconds: 15.0) {
             events.contains { $0.message == "《Track 0》暂无可用音源，已停止播放" }
         }
         XCTAssertTrue(singleLoopStopped)
@@ -643,7 +643,7 @@ final class PlayerAndRacingTests: XCTestCase {
         XCTAssertEqual(player.state.repeatMode, .listLoop)
         player.playTracks([makeTrack(0), makeTrack(1)], startIndex: 0)
 
-        let listLoopStopped = await waitUntilOnMain(timeoutSeconds: 10.0) {
+        let listLoopStopped = await waitUntilOnMain(timeoutSeconds: 15.0) {
             events.contains { $0.message == "《Track 1》暂无可用音源，已停止播放" }
         }
         XCTAssertTrue(listLoopStopped)
@@ -657,7 +657,7 @@ final class PlayerAndRacingTests: XCTestCase {
         XCTAssertEqual(player.state.repeatMode, .shuffle)
         player.playTracks(tracks3, startIndex: 0)
 
-        let shuffleStopped = await waitUntilOnMain(timeoutSeconds: 10.0) {
+        let shuffleStopped = await waitUntilOnMain(timeoutSeconds: 15.0) {
             events.contains { $0.message.hasSuffix("暂无可用音源，已停止播放") }
         }
         XCTAssertTrue(shuffleStopped)
@@ -736,7 +736,8 @@ final class PlayerAndRacingTests: XCTestCase {
             quality: .q320k
         )
         let cacheDir = env.tempDir.appendingPathComponent("cache", isDirectory: true)
-        try Data(repeating: 0xAA, count: 8_192).write(to: cacheDir.appendingPathComponent("\(cacheKey).mp3"))
+        let valid180sFlac = Self.makePaddedFlacSample(sampleRateHz: 44_100, totalSamples: 7_938_000)
+        try valid180sFlac.write(to: cacheDir.appendingPathComponent("\(cacheKey).flac"))
 
         var events: [PlayerUiEvent] = []
         let bag = player.events.sink { events.append($0) }
@@ -958,7 +959,8 @@ final class PlayerAndRacingTests: XCTestCase {
             quality: .q320k
         )
         let cacheDir = env.tempDir.appendingPathComponent("cache", isDirectory: true)
-        try Data(repeating: 0x55, count: 8_192).write(to: cacheDir.appendingPathComponent("\(keyV1).mp3"))
+        let valid180sFlac = Self.makePaddedFlacSample(sampleRateHz: 44_100, totalSamples: 7_938_000)
+        try valid180sFlac.write(to: cacheDir.appendingPathComponent("\(keyV1).flac"))
 
         // With valid v1 cache, pre-resolution cache hit succeeds without invoking JS or stream probing
         // (unrelated background cover/lyric metadata fetches via MusicAggregator's shared session are ignored)

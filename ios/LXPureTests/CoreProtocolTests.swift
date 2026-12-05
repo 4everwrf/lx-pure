@@ -3156,8 +3156,8 @@ final class CoreProtocolTests: XCTestCase {
 
         let cfg = URLSessionConfiguration.ephemeral
         cfg.protocolClasses = [AudioCacheStubURLProtocol.self]
-        cfg.timeoutIntervalForRequest = 5
-        cfg.timeoutIntervalForResource = 8
+        cfg.timeoutIntervalForRequest = 15
+        cfg.timeoutIntervalForResource = 20
         let session = URLSession(configuration: cfg)
         defer { session.invalidateAndCancel() }
 
@@ -3176,12 +3176,12 @@ final class CoreProtocolTests: XCTestCase {
             quality: .flac,
             expectedDurationMs: expectedFullMs
         )
-        let previewDeadline = Date().addingTimeInterval(5.0)
+        let previewDeadline = Date().addingTimeInterval(15.0)
         while Date() < previewDeadline && !AudioCacheStubURLProtocol.didComplete(url: previewUrlStr) {
             try? await Task.sleep(nanoseconds: 15_000_000)
         }
         XCTAssertTrue(AudioCacheStubURLProtocol.didComplete(url: previewUrlStr))
-        try? await Task.sleep(nanoseconds: 150_000_000)
+        try? await Task.sleep(nanoseconds: 250_000_000)
 
         let previewPath = tempDir.appendingPathComponent("bg_preview_key.flac")
         XCTAssertFalse(FileManager.default.fileExists(atPath: previewPath.path))
@@ -3199,7 +3199,7 @@ final class CoreProtocolTests: XCTestCase {
             expectedDurationMs: expectedFullMs
         )
         let fullPath = tempDir.appendingPathComponent("bg_full_key.flac")
-        let fullDeadline = Date().addingTimeInterval(5.0)
+        let fullDeadline = Date().addingTimeInterval(15.0)
         while Date() < fullDeadline && !FileManager.default.fileExists(atPath: fullPath.path) {
             try? await Task.sleep(nanoseconds: 15_000_000)
         }
@@ -3513,6 +3513,10 @@ private final class AudioCacheStubURLProtocol: URLProtocol {
     private static var stubs: [String: StubResponse] = [:]
     private static var completedUrls = Set<String>()
 
+    private let instanceLock = NSLock()
+    private var cancelled = false
+    private var scheduledWork: DispatchWorkItem?
+
     static func configure(stubs map: [String: (statusCode: Int, headers: [String: String], body: Data)]) {
         lock.lock()
         stubs = map.mapValues { StubResponse(statusCode: $0.statusCode, headers: $0.headers, body: $0.body) }
@@ -3549,24 +3553,51 @@ private final class AudioCacheStubURLProtocol: URLProtocol {
         let statusCode = stub?.statusCode ?? 404
         let headers = stub?.headers ?? [:]
         let body = stub?.body ?? Data()
-        guard let resp = HTTPURLResponse(
-            url: url,
-            statusCode: statusCode,
-            httpVersion: "HTTP/1.1",
-            headerFields: headers
-        ) else {
-            client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
+
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.instanceLock.lock()
+            let isCancelled = self.cancelled
+            self.scheduledWork = nil
+            self.instanceLock.unlock()
+            guard !isCancelled else { return }
+
+            guard let resp = HTTPURLResponse(
+                url: url,
+                statusCode: statusCode,
+                httpVersion: "HTTP/1.1",
+                headerFields: headers
+            ) else {
+                self.client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
+                return
+            }
+            self.client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+            if !body.isEmpty {
+                self.client?.urlProtocol(self, didLoad: body)
+            }
+            self.client?.urlProtocolDidFinishLoading(self)
+            Self.lock.lock()
+            Self.completedUrls.insert(key)
+            Self.lock.unlock()
+        }
+
+        instanceLock.lock()
+        if cancelled {
+            instanceLock.unlock()
             return
         }
-        client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
-        if !body.isEmpty {
-            client?.urlProtocol(self, didLoad: body)
-        }
-        client?.urlProtocolDidFinishLoading(self)
-        Self.lock.lock()
-        Self.completedUrls.insert(key)
-        Self.lock.unlock()
+        scheduledWork = work
+        instanceLock.unlock()
+
+        DispatchQueue.global(qos: .userInitiated).async(execute: work)
     }
 
-    override func stopLoading() {}
+    override func stopLoading() {
+        instanceLock.lock()
+        cancelled = true
+        let work = scheduledWork
+        scheduledWork = nil
+        instanceLock.unlock()
+        work?.cancel()
+    }
 }

@@ -2209,6 +2209,546 @@ final class CoreProtocolTests: XCTestCase {
         advisor.simulateConnectivityChangeForTesting(isConnected: false)
         XCTAssertEqual(logA.values, [false, true])
     }
+
+    func testPreviewAndTruncatedStreamDetectionPolicy() {
+        XCTAssertEqual(PlaybackRecoveryPolicy.minExpectedDurationForPreviewCheckMs, 90_000)
+        XCTAssertEqual(PlaybackRecoveryPolicy.maxPreviewActualDurationMs, 75_000)
+        XCTAssertEqual(PlaybackRecoveryPolicy.previewDurationRatioThreshold, 0.55, accuracy: 0.0001)
+        XCTAssertEqual(PlaybackRecoveryPolicy.minStreamBytesPerSecondFloor, 5_500)
+
+        // 1. parseTotalStreamBytes: 206 parses Content-Range total only (never falls back to Content-Length)
+        XCTAssertEqual(
+            PlaybackRecoveryPolicy.parseTotalStreamBytes(
+                statusCode: 206,
+                contentRangeHeader: "bytes 0-127/480640",
+                contentLengthHeader: "128"
+            ),
+            480_640
+        )
+        XCTAssertEqual(
+            PlaybackRecoveryPolicy.parseTotalStreamBytes(
+                statusCode: 206,
+                contentRangeHeader: "bytes 0-127/28500000",
+                contentLengthHeader: "128"
+            ),
+            28_500_000
+        )
+        XCTAssertEqual(
+            PlaybackRecoveryPolicy.parseTotalStreamBytes(
+                statusCode: 206,
+                contentRangeHeader: " bytes 0-127/ 480640 ",
+                contentLengthHeader: "128"
+            ),
+            480_640
+        )
+        XCTAssertNil(
+            PlaybackRecoveryPolicy.parseTotalStreamBytes(
+                statusCode: 206,
+                contentRangeHeader: "bytes 0-127/*",
+                contentLengthHeader: "128"
+            )
+        )
+        XCTAssertNil(
+            PlaybackRecoveryPolicy.parseTotalStreamBytes(
+                statusCode: 206,
+                contentRangeHeader: nil,
+                contentLengthHeader: "4096"
+            )
+        )
+        XCTAssertNil(
+            PlaybackRecoveryPolicy.parseTotalStreamBytes(
+                statusCode: 206,
+                contentRangeHeader: "bytes 0-127/0",
+                contentLengthHeader: "128"
+            )
+        )
+        XCTAssertNil(
+            PlaybackRecoveryPolicy.parseTotalStreamBytes(
+                statusCode: 206,
+                contentRangeHeader: "bytes 0-127/-100",
+                contentLengthHeader: "128"
+            )
+        )
+        XCTAssertNil(
+            PlaybackRecoveryPolicy.parseTotalStreamBytes(
+                statusCode: 206,
+                contentRangeHeader: "malformed",
+                contentLengthHeader: "480640"
+            )
+        )
+
+        // parseTotalStreamBytes: 200 parses trimmed positive Content-Length; non-200/206 returns nil
+        XCTAssertEqual(
+            PlaybackRecoveryPolicy.parseTotalStreamBytes(
+                statusCode: 200,
+                contentRangeHeader: nil,
+                contentLengthHeader: "480640"
+            ),
+            480_640
+        )
+        XCTAssertEqual(
+            PlaybackRecoveryPolicy.parseTotalStreamBytes(
+                statusCode: 200,
+                contentRangeHeader: "bytes 0-127/999999",
+                contentLengthHeader: "  28500000  "
+            ),
+            28_500_000
+        )
+        XCTAssertNil(
+            PlaybackRecoveryPolicy.parseTotalStreamBytes(
+                statusCode: 200,
+                contentRangeHeader: nil,
+                contentLengthHeader: "0"
+            )
+        )
+        XCTAssertNil(
+            PlaybackRecoveryPolicy.parseTotalStreamBytes(
+                statusCode: 200,
+                contentRangeHeader: nil,
+                contentLengthHeader: "-512"
+            )
+        )
+        XCTAssertNil(
+            PlaybackRecoveryPolicy.parseTotalStreamBytes(
+                statusCode: 200,
+                contentRangeHeader: nil,
+                contentLengthHeader: nil
+            )
+        )
+        XCTAssertNil(
+            PlaybackRecoveryPolicy.parseTotalStreamBytes(
+                statusCode: 404,
+                contentRangeHeader: "bytes 0-127/480640",
+                contentLengthHeader: "480640"
+            )
+        )
+        XCTAssertNil(
+            PlaybackRecoveryPolicy.parseTotalStreamBytes(
+                statusCode: 416,
+                contentRangeHeader: "bytes */480640",
+                contentLengthHeader: "480640"
+            )
+        )
+
+        // 2. Layer 1 byte-size detection: flags 30s VIP preview (~480KB) for full songs without false positives
+        XCTAssertTrue(
+            PlaybackRecoveryPolicy.isSuspectedPreviewByByteSize(
+                expectedDurationMs: 273_960,
+                totalBytes: 480_640
+            )
+        )
+        XCTAssertTrue(
+            PlaybackRecoveryPolicy.isSuspectedPreviewByByteSize(
+                expectedDurationMs: 261_000,
+                totalBytes: 480_640
+            )
+        )
+        XCTAssertFalse(
+            PlaybackRecoveryPolicy.isSuspectedPreviewByByteSize(
+                expectedDurationMs: 273_960,
+                totalBytes: 28_500_000
+            )
+        )
+        XCTAssertFalse(
+            PlaybackRecoveryPolicy.isSuspectedPreviewByByteSize(
+                expectedDurationMs: 273_960,
+                totalBytes: 4_383_360
+            )
+        )
+        XCTAssertFalse(
+            PlaybackRecoveryPolicy.isSuspectedPreviewByByteSize(
+                expectedDurationMs: 273_960,
+                totalBytes: 2_191_680
+            )
+        )
+        // Exact 90s boundary: (90_000 / 1_000) * 5_500 = 495_000
+        XCTAssertTrue(
+            PlaybackRecoveryPolicy.isSuspectedPreviewByByteSize(
+                expectedDurationMs: 90_000,
+                totalBytes: 494_999
+            )
+        )
+        XCTAssertFalse(
+            PlaybackRecoveryPolicy.isSuspectedPreviewByByteSize(
+                expectedDurationMs: 90_000,
+                totalBytes: 495_000
+            )
+        )
+        // Short songs (< 90s) and unknown/non-positive values never falsely rejected
+        XCTAssertFalse(
+            PlaybackRecoveryPolicy.isSuspectedPreviewByByteSize(
+                expectedDurationMs: 45_000,
+                totalBytes: 480_640
+            )
+        )
+        XCTAssertFalse(
+            PlaybackRecoveryPolicy.isSuspectedPreviewByByteSize(
+                expectedDurationMs: 89_999,
+                totalBytes: 100_000
+            )
+        )
+        XCTAssertFalse(
+            PlaybackRecoveryPolicy.isSuspectedPreviewByByteSize(
+                expectedDurationMs: 0,
+                totalBytes: 480_640
+            )
+        )
+        XCTAssertFalse(
+            PlaybackRecoveryPolicy.isSuspectedPreviewByByteSize(
+                expectedDurationMs: 273_960,
+                totalBytes: nil
+            )
+        )
+        XCTAssertFalse(
+            PlaybackRecoveryPolicy.isSuspectedPreviewByByteSize(
+                expectedDurationMs: 273_960,
+                totalBytes: 0
+            )
+        )
+        XCTAssertFalse(
+            PlaybackRecoveryPolicy.isSuspectedPreviewByByteSize(
+                expectedDurationMs: 273_960,
+                totalBytes: -100
+            )
+        )
+
+        // 3. Layer 2 runtime decoded-duration detection: flags 30s-75s truncated clips on remote full songs
+        XCTAssertTrue(
+            PlaybackRecoveryPolicy.isSuspectedPreviewOrTruncatedDuration(
+                expectedDurationMs: 273_960,
+                actualDurationMs: 30_040,
+                isLocalOrOfflineTrack: false
+            )
+        )
+        XCTAssertTrue(
+            PlaybackRecoveryPolicy.isSuspectedPreviewOrTruncatedDuration(
+                expectedDurationMs: 261_000,
+                actualDurationMs: 30_040,
+                isLocalOrOfflineTrack: false
+            )
+        )
+        XCTAssertTrue(
+            PlaybackRecoveryPolicy.isSuspectedPreviewOrTruncatedDuration(
+                expectedDurationMs: 200_000,
+                actualDurationMs: 60_000,
+                isLocalOrOfflineTrack: false
+            )
+        )
+        // Upper actual-duration cap boundary (75_000ms)
+        XCTAssertTrue(
+            PlaybackRecoveryPolicy.isSuspectedPreviewOrTruncatedDuration(
+                expectedDurationMs: 200_000,
+                actualDurationMs: 75_000,
+                isLocalOrOfflineTrack: false
+            )
+        )
+        XCTAssertFalse(
+            PlaybackRecoveryPolicy.isSuspectedPreviewOrTruncatedDuration(
+                expectedDurationMs: 200_000,
+                actualDurationMs: 75_001,
+                isLocalOrOfflineTrack: false
+            )
+        )
+        // Exact 0.55 ratio boundary at 90s (Int64(90_000 * 0.55) == 49_500)
+        XCTAssertTrue(
+            PlaybackRecoveryPolicy.isSuspectedPreviewOrTruncatedDuration(
+                expectedDurationMs: 90_000,
+                actualDurationMs: 49_499,
+                isLocalOrOfflineTrack: false
+            )
+        )
+        XCTAssertFalse(
+            PlaybackRecoveryPolicy.isSuspectedPreviewOrTruncatedDuration(
+                expectedDurationMs: 90_000,
+                actualDurationMs: 49_500,
+                isLocalOrOfflineTrack: false
+            )
+        )
+        // False-positive guards: full tracks, local/offline files, short tracks (< 90s), unknown durations
+        XCTAssertFalse(
+            PlaybackRecoveryPolicy.isSuspectedPreviewOrTruncatedDuration(
+                expectedDurationMs: 273_960,
+                actualDurationMs: 273_960,
+                isLocalOrOfflineTrack: false
+            )
+        )
+        XCTAssertFalse(
+            PlaybackRecoveryPolicy.isSuspectedPreviewOrTruncatedDuration(
+                expectedDurationMs: 273_960,
+                actualDurationMs: 30_040,
+                isLocalOrOfflineTrack: true
+            )
+        )
+        XCTAssertFalse(
+            PlaybackRecoveryPolicy.isSuspectedPreviewOrTruncatedDuration(
+                expectedDurationMs: 89_999,
+                actualDurationMs: 30_040,
+                isLocalOrOfflineTrack: false
+            )
+        )
+        XCTAssertFalse(
+            PlaybackRecoveryPolicy.isSuspectedPreviewOrTruncatedDuration(
+                expectedDurationMs: 45_000,
+                actualDurationMs: 30_040,
+                isLocalOrOfflineTrack: false
+            )
+        )
+        XCTAssertFalse(
+            PlaybackRecoveryPolicy.isSuspectedPreviewOrTruncatedDuration(
+                expectedDurationMs: 0,
+                actualDurationMs: 30_040,
+                isLocalOrOfflineTrack: false
+            )
+        )
+        XCTAssertFalse(
+            PlaybackRecoveryPolicy.isSuspectedPreviewOrTruncatedDuration(
+                expectedDurationMs: 273_960,
+                actualDurationMs: 0,
+                isLocalOrOfflineTrack: false
+            )
+        )
+        XCTAssertFalse(
+            PlaybackRecoveryPolicy.isSuspectedPreviewOrTruncatedDuration(
+                expectedDurationMs: 273_960,
+                actualDurationMs: -1,
+                isLocalOrOfflineTrack: false
+            )
+        )
+    }
+
+    func testFlacAndMp3BinaryHeaderInspectionPolicy() {
+        XCTAssertEqual(PlaybackRecoveryPolicy.streamProbeRangeBytes, 4_096)
+
+        func makeFlacHeader(sampleRateHz: Int, totalSamples: Int64) -> Data {
+            var bytes = [UInt8](repeating: 0, count: 42)
+            bytes[0] = 0x66; bytes[1] = 0x4C; bytes[2] = 0x61; bytes[3] = 0x43 // "fLaC"
+            bytes[4] = 0x00 // blockType = 0 (STREAMINFO)
+            bytes[5] = 0x00; bytes[6] = 0x00; bytes[7] = 0x22 // length = 34
+            bytes[8] = 0x10; bytes[9] = 0x00 // min block size 4096
+            bytes[10] = 0x10; bytes[11] = 0x00 // max block size 4096
+            let channelsMinus1 = 1 // stereo
+            let bpsMinus1 = 15 // 16-bit
+            bytes[18] = UInt8((sampleRateHz >> 12) & 0xFF)
+            bytes[19] = UInt8((sampleRateHz >> 4) & 0xFF)
+            bytes[20] = UInt8(((sampleRateHz & 0x0F) << 4) | ((channelsMinus1 & 0x07) << 1) | ((bpsMinus1 >> 4) & 0x01))
+            bytes[21] = UInt8(((bpsMinus1 & 0x0F) << 4) | Int((totalSamples >> 32) & 0x0F))
+            bytes[22] = UInt8((totalSamples >> 24) & 0xFF)
+            bytes[23] = UInt8((totalSamples >> 16) & 0xFF)
+            bytes[24] = UInt8((totalSamples >> 8) & 0xFF)
+            bytes[25] = UInt8(totalSamples & 0xFF)
+            return Data(bytes)
+        }
+
+        func makeMp3CbrFrames(bitrateIdx: Int, sampleRateIdx: Int = 0, frameCount: Int = 2) -> Data {
+            let bitrates = [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0]
+            let sampleRates = [44_100, 48_000, 32_000]
+            let frameSize = (144 * bitrates[bitrateIdx] * 1_000) / sampleRates[sampleRateIdx]
+            var bytes = [UInt8](repeating: 0, count: frameSize * frameCount)
+            for idx in 0..<frameCount {
+                let offset = idx * frameSize
+                bytes[offset] = 0xFF
+                bytes[offset + 1] = 0xFB // MPEG-1 Layer III, no CRC
+                bytes[offset + 2] = UInt8(((bitrateIdx & 0x0F) << 4) | ((sampleRateIdx & 0x03) << 2))
+                bytes[offset + 3] = 0x00 // stereo
+            }
+            return Data(bytes)
+        }
+
+        func makeMp3XingFrame(
+            tag: String = "Info",
+            totalFrames: UInt32,
+            bitrateIdx: Int = 9,
+            sampleRateIdx: Int = 0
+        ) -> Data {
+            var bytes = [UInt8](makeMp3CbrFrames(bitrateIdx: bitrateIdx, sampleRateIdx: sampleRateIdx, frameCount: 1))
+            let xingOffset = 4 + 32 // MPEG-1 stereo side info = 32 bytes
+            let tagBytes = Array(tag.utf8)
+            for idx in 0..<4 {
+                bytes[xingOffset + idx] = tagBytes[idx]
+            }
+            // flags = 0x00000001 (totalFrames field present)
+            bytes[xingOffset + 4] = 0x00
+            bytes[xingOffset + 5] = 0x00
+            bytes[xingOffset + 6] = 0x00
+            bytes[xingOffset + 7] = 0x01
+            bytes[xingOffset + 8] = UInt8((totalFrames >> 24) & 0xFF)
+            bytes[xingOffset + 9] = UInt8((totalFrames >> 16) & 0xFF)
+            bytes[xingOffset + 10] = UInt8((totalFrames >> 8) & 0xFF)
+            bytes[xingOffset + 11] = UInt8(totalFrames & 0xFF)
+            return Data(bytes)
+        }
+
+        func prependId3v2Tag(bodySize: Int, payload: Data = Data()) -> Data {
+            var header: [UInt8] = [
+                0x49, 0x44, 0x33, // "ID3"
+                0x03, 0x00,       // v2.3.0
+                0x00,             // flags
+                UInt8((bodySize >> 21) & 0x7F),
+                UInt8((bodySize >> 14) & 0x7F),
+                UInt8((bodySize >> 7) & 0x7F),
+                UInt8(bodySize & 0x7F)
+            ]
+            if payload.isEmpty {
+                let prefixBodyCount = min(bodySize, PlaybackRecoveryPolicy.streamProbeRangeBytes - 10)
+                header.append(contentsOf: [UInt8](repeating: 0x00, count: prefixBodyCount))
+                return Data(header)
+            }
+            var data = Data(header)
+            data.append(Data(repeating: 0x00, count: bodySize))
+            data.append(payload)
+            return data
+        }
+
+        // 1. 30s FLAC VIP preview (3.5 MB totalBytes passes naive byte floor but FLAC STREAMINFO catches exact 30,000ms)
+        let flac30s = makeFlacHeader(sampleRateHz: 44_100, totalSamples: 1_323_000)
+        let flac30sInspection = PlaybackRecoveryPolicy.inspectAudioHeader(flac30s, totalBytes: 3_500_000)
+        XCTAssertEqual(flac30sInspection.container, .flac)
+        XCTAssertEqual(flac30sInspection.durationMs, 30_000)
+        XCTAssertEqual(flac30sInspection.sampleRateHz, 44_100)
+        XCTAssertEqual(flac30sInspection.bitrateKbps, 933)
+        XCTAssertEqual(flac30sInspection.audioDataOffsetBytes, 0)
+        XCTAssertFalse(
+            PlaybackRecoveryPolicy.isSuspectedPreviewByByteSize(expectedDurationMs: 273_960, totalBytes: 3_500_000)
+        )
+        XCTAssertTrue(
+            PlaybackRecoveryPolicy.isSuspectedPreviewProbeResult(
+                expectedDurationMs: 273_960,
+                totalBytes: 3_500_000,
+                headerInspection: flac30sInspection
+            )
+        )
+
+        // 2. Full 273.96s FLAC -> exact 273,960ms -> accepted
+        let flacFull = makeFlacHeader(sampleRateHz: 44_100, totalSamples: 12_081_636)
+        let flacFullInspection = PlaybackRecoveryPolicy.inspectAudioHeader(flacFull, totalBytes: 28_500_000)
+        XCTAssertEqual(flacFullInspection.container, .flac)
+        XCTAssertEqual(flacFullInspection.durationMs, 273_960)
+        XCTAssertEqual(flacFullInspection.sampleRateHz, 44_100)
+        XCTAssertFalse(
+            PlaybackRecoveryPolicy.isSuspectedPreviewProbeResult(
+                expectedDurationMs: 273_960,
+                totalBytes: 28_500_000,
+                headerInspection: flacFullInspection
+            )
+        )
+
+        // 3. 30.04s MP3 Xing/Info preview even when totalBytes is nil (wildcard Content-Range: bytes 0-4095/*)
+        let mp3Info30s = makeMp3XingFrame(tag: "Info", totalFrames: 1_150)
+        let mp3InfoInspection = PlaybackRecoveryPolicy.inspectAudioHeader(mp3Info30s, totalBytes: nil)
+        XCTAssertEqual(mp3InfoInspection.container, .mp3)
+        XCTAssertEqual(mp3InfoInspection.durationMs, 30_040)
+        XCTAssertEqual(mp3InfoInspection.bitrateKbps, 128)
+        XCTAssertEqual(mp3InfoInspection.sampleRateHz, 44_100)
+        XCTAssertEqual(mp3InfoInspection.audioDataOffsetBytes, 0)
+        XCTAssertTrue(
+            PlaybackRecoveryPolicy.isSuspectedPreviewProbeResult(
+                expectedDurationMs: 273_960,
+                totalBytes: nil,
+                headerInspection: mp3InfoInspection
+            )
+        )
+
+        let mp3Xing30s = makeMp3XingFrame(tag: "Xing", totalFrames: 1_150)
+        let mp3XingInspection = PlaybackRecoveryPolicy.inspectAudioHeader(mp3Xing30s, totalBytes: nil)
+        XCTAssertEqual(mp3XingInspection.container, .mp3)
+        XCTAssertEqual(mp3XingInspection.durationMs, 30_040)
+        XCTAssertTrue(
+            PlaybackRecoveryPolicy.isSuspectedPreviewProbeResult(
+                expectedDurationMs: 273_960,
+                totalBytes: nil,
+                headerInspection: mp3XingInspection
+            )
+        )
+
+        // 4. 30s 320kbps MP3 CBR preview (1.2 MB for 180s song passes 990KB byte floor, caught by CBR duration)
+        let mp3Cbr320k = makeMp3CbrFrames(bitrateIdx: 14, sampleRateIdx: 0, frameCount: 2)
+        let mp3CbrInspection = PlaybackRecoveryPolicy.inspectAudioHeader(mp3Cbr320k, totalBytes: 1_200_000)
+        XCTAssertEqual(mp3CbrInspection.container, .mp3)
+        XCTAssertEqual(mp3CbrInspection.durationMs, 30_000)
+        XCTAssertEqual(mp3CbrInspection.bitrateKbps, 320)
+        XCTAssertEqual(mp3CbrInspection.sampleRateHz, 44_100)
+        XCTAssertFalse(
+            PlaybackRecoveryPolicy.isSuspectedPreviewByByteSize(expectedDurationMs: 180_000, totalBytes: 1_200_000)
+        )
+        XCTAssertTrue(
+            PlaybackRecoveryPolicy.isSuspectedPreviewProbeResult(
+                expectedDurationMs: 180_000,
+                totalBytes: 1_200_000,
+                headerInspection: mp3CbrInspection
+            )
+        )
+
+        // 5. 30s MP3 preview behind 1.2 MB ID3v2 cover JPEG (totalBytes = 1.68 MB): ID3v2 offset subtracted -> rejected
+        let id3LargeCover = prependId3v2Tag(bodySize: 1_200_000)
+        let totalWithCover: Int64 = 1_200_010 + 480_640
+        let id3Inspection = PlaybackRecoveryPolicy.inspectAudioHeader(id3LargeCover, totalBytes: totalWithCover)
+        XCTAssertEqual(id3Inspection.container, .mp3)
+        XCTAssertNil(id3Inspection.durationMs)
+        XCTAssertEqual(id3Inspection.audioDataOffsetBytes, 1_200_010)
+        XCTAssertFalse(
+            PlaybackRecoveryPolicy.isSuspectedPreviewByByteSize(expectedDurationMs: 273_960, totalBytes: totalWithCover)
+        )
+        XCTAssertTrue(
+            PlaybackRecoveryPolicy.isSuspectedPreviewProbeResult(
+                expectedDurationMs: 273_960,
+                totalBytes: totalWithCover,
+                headerInspection: id3Inspection
+            )
+        )
+        // Truncated before ID3v2 tag even finishes -> rejected
+        XCTAssertTrue(
+            PlaybackRecoveryPolicy.isSuspectedPreviewProbeResult(
+                expectedDurationMs: 273_960,
+                totalBytes: 1_000_000,
+                headerInspection: id3Inspection
+            )
+        )
+
+        // 6. Full 249s MP3, genuine 45s short FLAC/MP3, and stray false-sync guard -> accepted without false positives
+        let mp3Full249s = makeMp3XingFrame(tag: "Info", totalFrames: 9_533)
+        let mp3FullInspection = PlaybackRecoveryPolicy.inspectAudioHeader(mp3Full249s, totalBytes: 3_984_000)
+        XCTAssertEqual(mp3FullInspection.container, .mp3)
+        XCTAssertEqual(mp3FullInspection.durationMs, 249_025)
+        XCTAssertFalse(
+            PlaybackRecoveryPolicy.isSuspectedPreviewProbeResult(
+                expectedDurationMs: 249_000,
+                totalBytes: 3_984_000,
+                headerInspection: mp3FullInspection
+            )
+        )
+
+        let shortFlac45s = makeFlacHeader(sampleRateHz: 44_100, totalSamples: 1_984_500)
+        let shortFlacInspection = PlaybackRecoveryPolicy.inspectAudioHeader(shortFlac45s, totalBytes: 4_500_000)
+        XCTAssertEqual(shortFlacInspection.durationMs, 45_000)
+        XCTAssertFalse(
+            PlaybackRecoveryPolicy.isSuspectedPreviewProbeResult(
+                expectedDurationMs: 45_000,
+                totalBytes: 4_500_000,
+                headerInspection: shortFlacInspection
+            )
+        )
+
+        let shortMp345s = makeMp3XingFrame(tag: "Info", totalFrames: 1_723)
+        let shortMp3Inspection = PlaybackRecoveryPolicy.inspectAudioHeader(shortMp345s, totalBytes: 720_000)
+        XCTAssertEqual(shortMp3Inspection.durationMs, 45_008)
+        XCTAssertFalse(
+            PlaybackRecoveryPolicy.isSuspectedPreviewProbeResult(
+                expectedDurationMs: 45_000,
+                totalBytes: 720_000,
+                headerInspection: shortMp3Inspection
+            )
+        )
+
+        // Stray 0xFF 0xFB bytes inside non-MP3 data with no valid second frame must not trigger false MP3 sync
+        var fakeSyncBytes = [UInt8](repeating: 0x00, count: 1_024)
+        fakeSyncBytes[128] = 0xFF
+        fakeSyncBytes[129] = 0xFB
+        fakeSyncBytes[130] = 0x90
+        fakeSyncBytes[131] = 0x00
+        let fakeSyncInspection = PlaybackRecoveryPolicy.inspectAudioHeader(Data(fakeSyncBytes), totalBytes: 2_000_000)
+        XCTAssertEqual(fakeSyncInspection.container, .unknown)
+        XCTAssertNil(fakeSyncInspection.durationMs)
+    }
 }
 
 private final class SendableBoolLog: @unchecked Sendable {

@@ -1592,6 +1592,12 @@ final class PlayerController: ObservableObject {
         if effectiveSeekMs == 0 {
             player.play()
             if player.timeControlStatus == .playing {
+                if item.duration.seconds.isFinite && item.duration.seconds > 0 {
+                    let resolvedDur = Int64(item.duration.seconds * 1000.0)
+                    if maybeRecoverFromSuspectedPreviewDuration(item: item, actualDurationMs: resolvedDur) {
+                        return
+                    }
+                }
                 hasEnteredReadyForActiveMedia = true
                 state.isBuffering = false
                 startPendingBackgroundCacheIfNeeded()
@@ -1878,14 +1884,139 @@ final class PlayerController: ObservableObject {
         }
     }
 
+    private func isOfflineOrLocalItem(_ item: AVPlayerItem, track: Track) -> Bool {
+        if track.isLocal ||
+            state.activeQualityBadge == "离线" ||
+            state.activeProviderName == "离线缓存" ||
+            state.activeProviderName == "已离线保存" {
+            return true
+        }
+        // AudioCacheManager disk cache files play via file:// with a non-nil activeCacheKey;
+        // keep them eligible for Layer 2 so previously cached 30s previews are evicted and replaced.
+        if activeCacheKey == nil,
+           let urlAsset = item.asset as? AVURLAsset,
+           urlAsset.url.isFileURL {
+            return true
+        }
+        return false
+    }
+
+    private func maybeRecoverFromSuspectedPreviewDuration(item: AVPlayerItem, actualDurationMs: Int64) -> Bool {
+        guard actualDurationMs > 0,
+              resolveTask == nil,
+              !isRecoveringError,
+              wantsPlayback,
+              player.currentItem == item,
+              let track = state.currentTrack else {
+            return false
+        }
+        let isLocalOrOffline = isOfflineOrLocalItem(item, track: track)
+        guard PlaybackRecoveryPolicy.isSuspectedPreviewOrTruncatedDuration(
+            expectedDurationMs: track.durationMs,
+            actualDurationMs: actualDurationMs,
+            isLocalOrOfflineTrack: isLocalOrOffline
+        ) else {
+            return false
+        }
+
+        pendingBackgroundCache = nil
+        pendingInitialSeekMs = nil
+        isSeeking = false
+        activeSeekToken = UUID()
+        clearPreloadedNext()
+        let keyToEvict = activeCacheKey
+        let failedSourceId = activeStreamSourceId
+        let failedPlatformCode = activeResolvedPlatformCode ?? track.source.code
+        let failedResolvedTrackId = activeResolvedTrackId
+        detachCurrentPlayerItem()
+        if let keyToEvict, !keyToEvict.isEmpty {
+            audioCacheManager.evict(cacheKey: keyToEvict)
+        }
+
+        pendingResumePositionMs = 0
+        lastRecoveryStartPositionMs = 0
+        state.durationMs = track.durationMs
+        progress.durationMs = track.durationMs
+        state.positionMs = 0
+        progress.positionMs = 0
+
+        let canRetryAnotherSource = runtimeRetryCount < PlaybackRecoveryPolicy.maxRuntimeRetries &&
+            (!(failedSourceId ?? "").isEmpty || runtimeRetryCount == 0)
+
+        if canRetryAnotherSource {
+            runtimeRetryCount += 1
+            isRecoveringError = true
+            if let sid = failedSourceId, !sid.isEmpty {
+                failedSourcePlatformsForCurrentTrack.insert(
+                    UserApiManager.sourcePlatformKey(sourceId: sid, platformCode: failedPlatformCode)
+                )
+                failedSourceTracksForCurrentTrack.insert(
+                    UserApiManager.sourceTrackKey(sourceId: sid, trackId: failedResolvedTrackId ?? track.id)
+                )
+            }
+            if let rtid = failedResolvedTrackId, !rtid.isEmpty, rtid != track.id {
+                failedTrackIdsForCurrentTrack.insert(rtid)
+            }
+            state.isPlaying = false
+            state.isBuffering = true
+            updateNowPlayingInfo()
+
+            let previewSec = max(actualDurationMs / 1_000, 1)
+            events.send(PlayerUiEvent(message: "检测到试听片段（\(previewSec)s），正在自动切换完整音源…"))
+
+            let failedTrackId = track.id
+            recoveryTask?.cancel()
+            recoveryTask = Task { [weak self] in
+                try? await Task.sleep(nanoseconds: 150_000_000)
+                guard !Task.isCancelled, let self else { return }
+                self.recoveryTask = nil
+                guard self.state.currentTrack?.id == failedTrackId else {
+                    self.isRecoveringError = false
+                    self.state.isBuffering = false
+                    return
+                }
+                self.loadAndPlayCurrent(resetRecoveryState: false, seekToMs: 0, preferredSourceId: nil)
+            }
+            return true
+        } else {
+            handleResolutionFailure(
+                track: track,
+                message: "《\(track.title)》仅获取到试听片段，暂无完整音源",
+                openSourceManager: !userApiManager.hasReadySource(),
+                allowAutoSkip: allowAutoSkipForCurrentLoad,
+                preferFallbackErrorOnStop: true,
+                allowNetworkAutoResume: false
+            )
+            return true
+        }
+    }
+
     // MARK: - Gapless Preloading
 
     private func maybePreloadNextTrack() {
         let curDur = max(progress.durationMs, state.durationMs)
         let curPos = progress.positionMs
         let remainingMs = curDur - curPos
-        guard let currentTrack = state.currentTrack,
-              state.repeatMode != .singleLoop,
+        guard let currentTrack = state.currentTrack else { return }
+        let isLocalOrOffline = player.currentItem.map { isOfflineOrLocalItem($0, track: currentTrack) }
+            ?? (currentTrack.isLocal ||
+                state.activeQualityBadge == "离线" ||
+                state.activeProviderName == "离线缓存" ||
+                state.activeProviderName == "已离线保存")
+        let actualItemDurMs: Int64
+        if let durSec = player.currentItem?.duration.seconds, durSec.isFinite && durSec > 0 {
+            actualItemDurMs = Int64(durSec * 1000.0)
+        } else {
+            actualItemDurMs = curDur
+        }
+        guard !PlaybackRecoveryPolicy.isSuspectedPreviewOrTruncatedDuration(
+            expectedDurationMs: currentTrack.durationMs,
+            actualDurationMs: actualItemDurMs,
+            isLocalOrOfflineTrack: isLocalOrOffline
+        ) else {
+            return
+        }
+        guard state.repeatMode != .singleLoop,
               curDur >= Self.minTrackDurationForPreloadMs,
               remainingMs >= 1_000 && remainingMs <= Self.preloadWindowMs,
               preloadAttemptedForTrackId != currentTrack.id,
@@ -2185,6 +2316,13 @@ final class PlayerController: ObservableObject {
                 guard let self else { return }
                 switch self.player.timeControlStatus {
                 case .playing:
+                    if let curItem = self.player.currentItem,
+                       curItem.duration.seconds.isFinite && curItem.duration.seconds > 0 {
+                        let resolvedDur = Int64(curItem.duration.seconds * 1000.0)
+                        if self.maybeRecoverFromSuspectedPreviewDuration(item: curItem, actualDurationMs: resolvedDur) {
+                            return
+                        }
+                    }
                     self.pendingNetworkRecovery = nil
                     self.hasEnteredReadyForActiveMedia = true
                     self.bufferingWatchdogTask?.cancel()
@@ -2230,7 +2368,13 @@ final class PlayerController: ObservableObject {
         let interval = CMTime(seconds: 0.4, preferredTimescale: 600)
         timeObserver = player.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] time in
             MainActor.assumeIsolated {
-                guard let self, self.player.currentItem != nil, self.resolveTask == nil, !self.isRecoveringError else { return }
+                guard let self, let curItem = self.player.currentItem, self.resolveTask == nil, !self.isRecoveringError else { return }
+                let rawDurSec = curItem.duration.seconds
+                let resolvedDur: Int64? = (rawDurSec.isFinite && rawDurSec > 0) ? Int64(rawDurSec * 1000.0) : nil
+                if let resolvedDur,
+                   self.maybeRecoverFromSuspectedPreviewDuration(item: curItem, actualDurationMs: resolvedDur) {
+                    return
+                }
                 if self.player.timeControlStatus == .playing && (!self.state.isPlaying || self.state.isBuffering) {
                     self.pendingNetworkRecovery = nil
                     self.state.isPlaying = true
@@ -2255,8 +2399,8 @@ final class PlayerController: ObservableObject {
                         self.failedTrackIdsForCurrentTrack.removeAll()
                     }
                 }
-                if let dur = self.player.currentItem?.duration.seconds, dur.isFinite && dur > 0 {
-                    nextDur = Int64(dur * 1000.0)
+                if let resolvedDur {
+                    nextDur = resolvedDur
                 }
 
                 // Publish only on isolated `progress` model so RootView doesn't re-render 2.5 times/sec
@@ -2293,12 +2437,15 @@ final class PlayerController: ObservableObject {
                       observedItem.status == observedStatus else { return }
                 switch observedStatus {
                 case .readyToPlay:
-                    self.hasEnteredReadyForActiveMedia = true
                     if observedItem.duration.seconds.isFinite && observedItem.duration.seconds > 0 {
                         let resolvedDur = Int64(observedItem.duration.seconds * 1000.0)
+                        if self.maybeRecoverFromSuspectedPreviewDuration(item: observedItem, actualDurationMs: resolvedDur) {
+                            return
+                        }
                         self.state.durationMs = resolvedDur
                         self.progress.durationMs = resolvedDur
                     }
+                    self.hasEnteredReadyForActiveMedia = true
                     if let targetMs = self.pendingInitialSeekMs {
                         self.pendingInitialSeekMs = nil
                         let curDur = max(self.progress.durationMs, self.state.durationMs)

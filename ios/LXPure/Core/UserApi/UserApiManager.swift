@@ -900,7 +900,8 @@ final class UserApiManager: ObservableObject, @unchecked Sendable {
             if Task.isCancelled { return .failure(CancellationError()) }
             let elapsed = max(Int64(Date().timeIntervalSince(start) * 1000.0), 1)
 
-            if case .success(let url) = probeRes, await verifyPlayableAudioUrl(url) {
+            if case .success(let url) = probeRes,
+               await verifyPlayableAudioUrl(url, expectedDurationMs: probeTrack.durationMs) {
                 if currentGeneration(for: id) == runtimeGen {
                     clearCooldowns(forSourceId: id)
                     await updateSourceState(id: id, expectedGeneration: runtimeGen) {
@@ -1382,7 +1383,7 @@ final class UserApiManager: ObservableObject, @unchecked Sendable {
 
                     switch res {
                     case .success(let url):
-                        let playable = await self.verifyPlayableAudioUrl(url)
+                        let playable = await self.verifyPlayableAudioUrl(url, expectedDurationMs: candidate.track.durationMs)
                         if Task.isCancelled { return nil }
                         if playable {
                             let elapsed = max(Int64(Date().timeIntervalSince(start) * 1000.0), 1)
@@ -1445,29 +1446,31 @@ final class UserApiManager: ObservableObject, @unchecked Sendable {
 
     /// Header-only live stream probe using `URLSession.bytes(for:)` so CDNs ignoring `Range`
     /// never download 30-80MB audio files into RAM, with automatic HEAD fallback on 416/501.
-    private func verifyPlayableAudioUrl(_ urlString: String) async -> Bool {
+    /// Rejects suspected VIP trial previews whose full byte size falls below the bitrate floor.
+    private func verifyPlayableAudioUrl(_ urlString: String, expectedDurationMs: Int64 = 0) async -> Bool {
         guard !Task.isCancelled, let url = LxJsRuntime.parseLenientURL(urlString) else { return false }
-        let rangeOutcome = await executeProbeRequest(url: url, useRange: true)
+        let rangeOutcome = await executeProbeRequest(url: url, useRange: true, expectedDurationMs: expectedDurationMs)
         if rangeOutcome == .playable { return true }
         if rangeOutcome == .retryWithoutRange {
-            return await executeProbeRequest(url: url, useRange: false) == .playable
+            return await executeProbeRequest(url: url, useRange: false, expectedDurationMs: expectedDurationMs) == .playable
         }
         return false
     }
 
-    private func executeProbeRequest(url: URL, useRange: Bool) async -> ProbeOutcome {
+    private func executeProbeRequest(url: URL, useRange: Bool, expectedDurationMs: Int64 = 0) async -> ProbeOutcome {
         var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: Self.streamProbeTimeoutSec)
         req.httpMethod = useRange ? "GET" : "HEAD"
         req.setValue(Self.chromeUserAgent, forHTTPHeaderField: "User-Agent")
         if useRange {
-            req.setValue("bytes=0-127", forHTTPHeaderField: "Range")
+            req.setValue("bytes=0-\(PlaybackRecoveryPolicy.streamProbeRangeBytes - 1)", forHTTPHeaderField: "Range")
         }
 
         do {
             let response: URLResponse
+            var asyncBytes: URLSession.AsyncBytes?
             if useRange {
                 let (bytes, resp) = try await probeSession.bytes(for: req)
-                _ = bytes
+                asyncBytes = bytes
                 response = resp
             } else {
                 let (_, resp) = try await probeSession.data(for: req)
@@ -1494,6 +1497,40 @@ final class UserApiManager: ObservableObject, @unchecked Sendable {
                let len = Int64(lenStr) {
                 if len == 0 { return .rejected }
                 if httpResp.statusCode == 200 && len < 1024 { return .rejected }
+            }
+            let totalBytes = PlaybackRecoveryPolicy.parseTotalStreamBytes(
+                statusCode: httpResp.statusCode,
+                contentRangeHeader: httpResp.value(forHTTPHeaderField: "Content-Range"),
+                contentLengthHeader: httpResp.value(forHTTPHeaderField: "Content-Length")
+            )
+            var headerBytes = Data()
+            if useRange,
+               let stream = asyncBytes,
+               expectedDurationMs >= PlaybackRecoveryPolicy.minExpectedDurationForPreviewCheckMs {
+                let maxHeaderBytes = PlaybackRecoveryPolicy.streamProbeRangeBytes
+                headerBytes.reserveCapacity(maxHeaderBytes)
+                do {
+                    for try await byte in stream {
+                        if Task.isCancelled { return .rejected }
+                        headerBytes.append(byte)
+                        if headerBytes.count >= maxHeaderBytes {
+                            break
+                        }
+                    }
+                } catch {
+                    if Task.isCancelled { return .rejected }
+                }
+            }
+            let headerInspection = PlaybackRecoveryPolicy.inspectAudioHeader(
+                headerBytes,
+                totalBytes: totalBytes
+            )
+            if PlaybackRecoveryPolicy.isSuspectedPreviewProbeResult(
+                expectedDurationMs: expectedDurationMs,
+                totalBytes: totalBytes,
+                headerInspection: headerInspection
+            ) {
+                return .rejected
             }
             return .playable
         } catch {

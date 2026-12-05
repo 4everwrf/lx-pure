@@ -2470,4 +2470,319 @@ final class PlayerAndRacingTests: XCTestCase {
         XCTAssertEqual(env.player.state.positionMs, targetSeekMs)
         XCTAssertEqual(env.player.progress.positionMs, targetSeekMs)
     }
+
+    // MARK: - VIP Trial Preview / Truncated Stream Defense
+
+    @MainActor
+    func testProbeRejectsThirtySecondVipPreviewAndBackupSourceWinsRace() async throws {
+        MockURLProtocol.configure { req in
+            let url = req.url?.absoluteString ?? ""
+            if url.contains("/preview-api") {
+                return MockHttpStub(
+                    statusCode: 200,
+                    body: Data(#"{"url":"https://mock.preview.test/vip-30s.mp3"}"#.utf8),
+                    delaySeconds: 0.01
+                )
+            }
+            if url.contains("/backup-api") {
+                return MockHttpStub(
+                    statusCode: 200,
+                    body: Data(#"{"url":"https://mock.preview.test/full.flac"}"#.utf8),
+                    delaySeconds: 0.08
+                )
+            }
+            if url.contains("/vip-30s.mp3") {
+                return MockHttpStub(
+                    statusCode: 206,
+                    headers: [
+                        "Content-Type": "audio/mpeg",
+                        "Content-Length": "128",
+                        "Content-Range": "bytes 0-127/480640"
+                    ],
+                    body: Data(repeating: 0x11, count: 128)
+                )
+            }
+            if url.contains("/full.flac") {
+                return MockHttpStub(
+                    statusCode: 206,
+                    headers: [
+                        "Content-Type": "audio/flac",
+                        "Content-Length": "128",
+                        "Content-Range": "bytes 0-127/28500000"
+                    ],
+                    body: Data(repeating: 0x22, count: 128)
+                )
+            }
+            return MockHttpStub(statusCode: 404, body: Data())
+        }
+
+        let env = try await makeTestEnvironment()
+        defer { env.player.clearQueue() }
+
+        let previewSource = try await importAndWaitReady(
+            makeHttpScript(name: "VipPreviewPriority0", requestUrlExpr: "'https://mock.preview.test/preview-api'"),
+            into: env.userApi
+        )
+        let backupSource = try await importAndWaitReady(
+            makeHttpScript(name: "FullBackupPriority1", requestUrlExpr: "'https://mock.preview.test/backup-api'"),
+            into: env.userApi
+        )
+        XCTAssertLessThan(previewSource.priority, backupSource.priority)
+
+        // 1. Full-length 273.96s track (情非得已): fast 480KB preview from Priority #0 MUST be rejected
+        // so Priority #1's 28.5MB full FLAC wins the race.
+        let fullLengthTrack = Track(
+            id: "wy_273960",
+            title: "情非得已",
+            artist: "庾澄庆",
+            source: .wy,
+            songmid: "273960",
+            durationMs: 273_960,
+            qualities: [QualityInfo(type: "128k"), QualityInfo(type: "320k"), QualityInfo(type: "flac")]
+        )
+        let fullRes = await env.userApi.resolveStream(
+            track: fullLengthTrack,
+            preferredQuality: .flac,
+            allowCrossPlatformFallback: false
+        )
+        let resolvedFull = try fullRes.get()
+        XCTAssertEqual(resolvedFull.sourceId, backupSource.id)
+        XCTAssertEqual(resolvedFull.url, "https://mock.preview.test/full.flac")
+        XCTAssertEqual(resolvedFull.quality, .flac)
+        XCTAssertTrue(
+            MockURLProtocol.requestedURLs.contains { $0.contains("/vip-30s.mp3") },
+            "Expected Priority #0 preview URL to be probed and rejected rather than skipped"
+        )
+
+        // 2. Genuine 45s short track: 480KB stream MUST be accepted without false positive.
+        let shortTrack = Track(
+            id: "wy_45000",
+            title: "间奏短曲",
+            artist: "测试歌手",
+            source: .wy,
+            songmid: "45000",
+            durationMs: 45_000,
+            qualities: [QualityInfo(type: "128k"), QualityInfo(type: "320k"), QualityInfo(type: "flac")]
+        )
+        let shortRes = await env.userApi.resolveStream(
+            track: shortTrack,
+            preferredQuality: .flac,
+            allowCrossPlatformFallback: false,
+            preferredSourceId: previewSource.id
+        )
+        let resolvedShort = try shortRes.get()
+        XCTAssertEqual(resolvedShort.sourceId, previewSource.id)
+        XCTAssertEqual(resolvedShort.url, "https://mock.preview.test/vip-30s.mp3")
+    }
+
+    @MainActor
+    func testProbeBinaryHeaderRejectsFlacAndWildcardXingPreviewAndBackupWins() async throws {
+        func makeFlacHeader(sampleRateHz: Int, totalSamples: Int64) -> Data {
+            var bytes = [UInt8](repeating: 0, count: 42)
+            bytes[0] = 0x66; bytes[1] = 0x4C; bytes[2] = 0x61; bytes[3] = 0x43
+            bytes[4] = 0x00; bytes[5] = 0x00; bytes[6] = 0x00; bytes[7] = 0x22
+            bytes[18] = UInt8((sampleRateHz >> 12) & 0xFF)
+            bytes[19] = UInt8((sampleRateHz >> 4) & 0xFF)
+            bytes[20] = UInt8(((sampleRateHz & 0x0F) << 4) | 0x02)
+            bytes[21] = UInt8(0xF0 | Int((totalSamples >> 32) & 0x0F))
+            bytes[22] = UInt8((totalSamples >> 24) & 0xFF)
+            bytes[23] = UInt8((totalSamples >> 16) & 0xFF)
+            bytes[24] = UInt8((totalSamples >> 8) & 0xFF)
+            bytes[25] = UInt8(totalSamples & 0xFF)
+            return Data(bytes)
+        }
+
+        func makeMp3InfoFrame(totalFrames: UInt32) -> Data {
+            var bytes = [UInt8](repeating: 0, count: 417)
+            bytes[0] = 0xFF; bytes[1] = 0xFB; bytes[2] = 0x90; bytes[3] = 0x00 // MPEG-1 L3 128k 44.1k stereo
+            let xingOffset = 36
+            bytes[xingOffset] = 0x49; bytes[xingOffset + 1] = 0x6E
+            bytes[xingOffset + 2] = 0x66; bytes[xingOffset + 3] = 0x6F // "Info"
+            bytes[xingOffset + 7] = 0x01 // flags: frames present
+            bytes[xingOffset + 8] = UInt8((totalFrames >> 24) & 0xFF)
+            bytes[xingOffset + 9] = UInt8((totalFrames >> 16) & 0xFF)
+            bytes[xingOffset + 10] = UInt8((totalFrames >> 8) & 0xFF)
+            bytes[xingOffset + 11] = UInt8(totalFrames & 0xFF)
+            return Data(bytes)
+        }
+
+        let flac30sBody = makeFlacHeader(sampleRateHz: 44_100, totalSamples: 1_323_000)
+        let flacFullBody = makeFlacHeader(sampleRateHz: 44_100, totalSamples: 12_081_636)
+        let mp3Xing30sBody = makeMp3InfoFrame(totalFrames: 1_150)
+        let opaqueM4aBody = Data([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x4D, 0x34, 0x41, 0x20, 0x00, 0x00, 0x00, 0x00])
+
+        let recordedRanges = SendableStringLog()
+        MockURLProtocol.configure { req in
+            let url = req.url?.absoluteString ?? ""
+            if url.contains("/flac-preview-api") {
+                return MockHttpStub(
+                    statusCode: 200,
+                    body: Data(#"{"url":"https://mock.binprobe.test/preview-30s.flac"}"#.utf8),
+                    delaySeconds: 0.01
+                )
+            }
+            if url.contains("/flac-backup-api") {
+                return MockHttpStub(
+                    statusCode: 200,
+                    body: Data(#"{"url":"https://mock.binprobe.test/full-274s.flac"}"#.utf8),
+                    delaySeconds: 0.08
+                )
+            }
+            if url.contains("/preview-30s.flac") {
+                if let range = req.value(forHTTPHeaderField: "Range") {
+                    recordedRanges.append(range)
+                }
+                return MockHttpStub(
+                    statusCode: 206,
+                    headers: [
+                        "Content-Type": "audio/flac",
+                        "Content-Length": "\(flac30sBody.count)",
+                        "Content-Range": "bytes 0-4095/3500000"
+                    ],
+                    body: flac30sBody
+                )
+            }
+            if url.contains("/full-274s.flac") {
+                if let range = req.value(forHTTPHeaderField: "Range") {
+                    recordedRanges.append(range)
+                }
+                return MockHttpStub(
+                    statusCode: 206,
+                    headers: [
+                        "Content-Type": "audio/flac",
+                        "Content-Length": "\(flacFullBody.count)",
+                        "Content-Range": "bytes 0-4095/28500000"
+                    ],
+                    body: flacFullBody
+                )
+            }
+            return MockHttpStub(statusCode: 404, body: Data())
+        }
+
+        let env = try await makeTestEnvironment()
+        defer { env.player.clearQueue() }
+
+        let previewSource = try await importAndWaitReady(
+            makeHttpScript(name: "FlacPreviewPriority0", requestUrlExpr: "'https://mock.binprobe.test/flac-preview-api'"),
+            into: env.userApi
+        )
+        let backupSource = try await importAndWaitReady(
+            makeHttpScript(name: "FullFlacBackupPriority1", requestUrlExpr: "'https://mock.binprobe.test/flac-backup-api'"),
+            into: env.userApi
+        )
+        XCTAssertLessThan(previewSource.priority, backupSource.priority)
+
+        let fullTrack = Track(
+            id: "wy_273960_bin",
+            title: "情非得已",
+            artist: "庾澄庆",
+            source: .wy,
+            songmid: "273960",
+            durationMs: 273_960,
+            qualities: [QualityInfo(type: "128k"), QualityInfo(type: "320k"), QualityInfo(type: "flac")]
+        )
+
+        // 1. Priority #0 returns a 3.5 MB 30s FLAC preview (above 1.5 MB byte floor) -> binary STREAMINFO rejects it, Priority #1 wins
+        let flacRaceRes = await env.userApi.resolveStream(
+            track: fullTrack,
+            preferredQuality: .flac,
+            allowCrossPlatformFallback: false
+        )
+        let flacWinner = try flacRaceRes.get()
+        XCTAssertEqual(flacWinner.sourceId, backupSource.id)
+        XCTAssertEqual(flacWinner.url, "https://mock.binprobe.test/full-274s.flac")
+        XCTAssertTrue(
+            MockURLProtocol.requestedURLs.contains { $0.contains("/preview-30s.flac") },
+            "Expected Priority #0 FLAC preview URL to be probed and rejected"
+        )
+        XCTAssertTrue(recordedRanges.values.contains("bytes=0-4095"))
+
+        // 2. Priority #0 returns wildcard Content-Range `bytes 0-4095/*` with 30.04s Xing/Info MP3 -> rejected, Priority #1 wins
+        MockURLProtocol.configure { req in
+            let url = req.url?.absoluteString ?? ""
+            if url.contains("/flac-preview-api") {
+                return MockHttpStub(
+                    statusCode: 200,
+                    body: Data(#"{"url":"https://mock.binprobe.test/wildcard-xing-30s.mp3"}"#.utf8),
+                    delaySeconds: 0.01
+                )
+            }
+            if url.contains("/flac-backup-api") {
+                return MockHttpStub(
+                    statusCode: 200,
+                    body: Data(#"{"url":"https://mock.binprobe.test/full-274s.flac"}"#.utf8),
+                    delaySeconds: 0.08
+                )
+            }
+            if url.contains("/wildcard-xing-30s.mp3") {
+                return MockHttpStub(
+                    statusCode: 206,
+                    headers: [
+                        "Content-Type": "audio/mpeg",
+                        "Content-Length": "\(mp3Xing30sBody.count)",
+                        "Content-Range": "bytes 0-4095/*"
+                    ],
+                    body: mp3Xing30sBody
+                )
+            }
+            if url.contains("/full-274s.flac") {
+                return MockHttpStub(
+                    statusCode: 206,
+                    headers: [
+                        "Content-Type": "audio/flac",
+                        "Content-Length": "\(flacFullBody.count)",
+                        "Content-Range": "bytes 0-4095/28500000"
+                    ],
+                    body: flacFullBody
+                )
+            }
+            return MockHttpStub(statusCode: 404, body: Data())
+        }
+
+        let xingRaceRes = await env.userApi.resolveStream(
+            track: fullTrack,
+            preferredQuality: .flac,
+            allowCrossPlatformFallback: false
+        )
+        let xingWinner = try xingRaceRes.get()
+        XCTAssertEqual(xingWinner.sourceId, backupSource.id)
+        XCTAssertEqual(xingWinner.url, "https://mock.binprobe.test/full-274s.flac")
+        XCTAssertTrue(
+            MockURLProtocol.requestedURLs.contains { $0.contains("/wildcard-xing-30s.mp3") },
+            "Expected wildcard Xing preview URL to be probed and rejected"
+        )
+
+        // 3. Wildcard `bytes 0-4095/*` with unknown/opaque container (M4A) is accepted without false positive
+        MockURLProtocol.configure { req in
+            let url = req.url?.absoluteString ?? ""
+            if url.contains("/flac-preview-api") {
+                return MockHttpStub(
+                    statusCode: 200,
+                    body: Data(#"{"url":"https://mock.binprobe.test/wildcard-unknown.m4a"}"#.utf8)
+                )
+            }
+            if url.contains("/wildcard-unknown.m4a") {
+                return MockHttpStub(
+                    statusCode: 206,
+                    headers: [
+                        "Content-Type": "audio/mp4",
+                        "Content-Length": "\(opaqueM4aBody.count)",
+                        "Content-Range": "bytes 0-4095/*"
+                    ],
+                    body: opaqueM4aBody
+                )
+            }
+            return MockHttpStub(statusCode: 404, body: Data())
+        }
+
+        let opaqueRes = await env.userApi.resolveStream(
+            track: fullTrack,
+            preferredQuality: .flac,
+            allowCrossPlatformFallback: false,
+            preferredSourceId: previewSource.id
+        )
+        let opaqueWinner = try opaqueRes.get()
+        XCTAssertEqual(opaqueWinner.sourceId, previewSource.id)
+        XCTAssertEqual(opaqueWinner.url, "https://mock.binprobe.test/wildcard-unknown.m4a")
+    }
 }

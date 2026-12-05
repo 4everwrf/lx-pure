@@ -4,6 +4,7 @@ import android.content.Context
 import android.util.Log
 import com.lxpure.music.core.musicsdk.MusicAggregator
 import com.lxpure.music.core.network.NetworkQualityAdvisor
+import com.lxpure.music.core.player.PlaybackRecoveryPolicy
 import com.lxpure.music.data.local.UserApiDao
 import com.lxpure.music.data.local.UserApiEntity
 import com.lxpure.music.domain.model.AudioQuality
@@ -38,6 +39,7 @@ import okhttp3.Request
 import okhttp3.Response
 import java.io.ByteArrayOutputStream
 import java.io.IOException
+import java.io.InputStream
 import java.nio.charset.StandardCharsets
 import java.util.Collections
 import java.util.Locale
@@ -119,7 +121,7 @@ class UserApiManager private constructor(
     streamHttpClient: OkHttpClient = httpClient,
     private val initialSourcesOverride: List<UserApiSource>? = null,
     private val fetchStreamUrlOverride: (suspend (ResolveCandidate, Long) -> Result<String>)? = null,
-    private val verifyStreamUrlOverride: (suspend (String) -> Boolean)? = null,
+    private val verifyStreamUrlOverride: (suspend (String, Long) -> Boolean)? = null,
     private val loggerDebug: (String) -> Unit = { msg -> Log.d(TAG, msg) },
     private val loggerWarn: (String) -> Unit = { msg -> Log.w(TAG, msg) }
 ) {
@@ -174,7 +176,8 @@ class UserApiManager private constructor(
             aggregator: MusicAggregator,
             sources: List<UserApiSource>,
             fetchStreamUrl: suspend (ResolveCandidate, Long) -> Result<String>,
-            verifyStreamUrl: suspend (String) -> Boolean = { true }
+            verifyStreamUrl: (suspend (String) -> Boolean)? = { true },
+            verifyStreamUrlWithDuration: (suspend (String, Long) -> Boolean)? = null
         ): UserApiManager = UserApiManager(
             context = null,
             dao = null,
@@ -184,7 +187,8 @@ class UserApiManager private constructor(
             streamHttpClient = httpClient,
             initialSourcesOverride = sources,
             fetchStreamUrlOverride = fetchStreamUrl,
-            verifyStreamUrlOverride = verifyStreamUrl,
+            verifyStreamUrlOverride = verifyStreamUrlWithDuration
+                ?: verifyStreamUrl?.let { fn -> { url, _ -> fn(url) } },
             loggerDebug = {},
             loggerWarn = {}
         )
@@ -323,21 +327,48 @@ class UserApiManager private constructor(
 
         private enum class ProbeOutcome { PLAYABLE, RETRY_WITHOUT_RANGE, REJECTED }
 
-        internal suspend fun verifyPlayableAudioUrlWithClient(client: OkHttpClient, url: String): Boolean {
+        internal suspend fun verifyPlayableAudioUrlWithClient(
+            client: OkHttpClient,
+            url: String,
+            expectedDurationMs: Long = 0L
+        ): Boolean {
             val safeUrl = LxQuickJsRuntime.sanitizeRequestUrl(url)
             if (safeUrl.isEmpty()) return false
-            val rangeStatus = executeProbeRequestWithClient(client, safeUrl, useRange = true)
+            val rangeStatus = executeProbeRequestWithClient(
+                client = client,
+                safeUrl = safeUrl,
+                useRange = true,
+                expectedDurationMs = expectedDurationMs
+            )
             if (rangeStatus == ProbeOutcome.PLAYABLE) return true
             if (rangeStatus == ProbeOutcome.RETRY_WITHOUT_RANGE) {
-                return executeProbeRequestWithClient(client, safeUrl, useRange = false) == ProbeOutcome.PLAYABLE
+                return executeProbeRequestWithClient(
+                    client = client,
+                    safeUrl = safeUrl,
+                    useRange = false,
+                    expectedDurationMs = expectedDurationMs
+                ) == ProbeOutcome.PLAYABLE
             }
             return false
+        }
+
+        private fun readUpTo(input: InputStream, maxBytes: Int): ByteArray {
+            if (maxBytes <= 0) return ByteArray(0)
+            val buf = ByteArray(maxBytes)
+            var offset = 0
+            while (offset < maxBytes) {
+                val read = input.read(buf, offset, maxBytes - offset)
+                if (read <= 0) break
+                offset += read
+            }
+            return if (offset == maxBytes) buf else buf.copyOf(offset)
         }
 
         private suspend fun executeProbeRequestWithClient(
             client: OkHttpClient,
             safeUrl: String,
-            useRange: Boolean
+            useRange: Boolean,
+            expectedDurationMs: Long = 0L
         ): ProbeOutcome = suspendCancellableCoroutine { cont ->
             val req = runCatching {
                 Request.Builder()
@@ -345,7 +376,7 @@ class UserApiManager private constructor(
                     .header("User-Agent", LxQuickJsRuntime.CHROME_USER_AGENT)
                     .apply {
                         if (useRange) {
-                            header("Range", "bytes=0-127")
+                            header("Range", "bytes=0-${PlaybackRecoveryPolicy.STREAM_PROBE_RANGE_BYTES - 1}")
                             get()
                         } else {
                             head()
@@ -388,6 +419,31 @@ class UserApiManager private constructor(
                             if (contentLength == 0L) return@use ProbeOutcome.REJECTED
                             // A tiny 200 OK payload (not a 206 byte range) is almost always an error stub
                             if (resp.code == 200 && contentLength < 1024L) return@use ProbeOutcome.REJECTED
+                        }
+                        val totalBytes = PlaybackRecoveryPolicy.parseTotalStreamBytes(
+                            statusCode = resp.code,
+                            contentRangeHeader = resp.header("Content-Range"),
+                            contentLengthHeader = resp.header("Content-Length")
+                        )
+                        if (expectedDurationMs >= PlaybackRecoveryPolicy.MIN_EXPECTED_DURATION_FOR_PREVIEW_CHECK_MS) {
+                            val headerBytes = if (useRange) {
+                                runCatching {
+                                    resp.body?.byteStream()?.use { stream ->
+                                        readUpTo(stream, PlaybackRecoveryPolicy.STREAM_PROBE_RANGE_BYTES)
+                                    }
+                                }.getOrNull() ?: ByteArray(0)
+                            } else {
+                                ByteArray(0)
+                            }
+                            val inspection = PlaybackRecoveryPolicy.inspectAudioHeader(headerBytes, totalBytes)
+                            if (PlaybackRecoveryPolicy.isSuspectedPreviewProbeResult(
+                                    expectedDurationMs = expectedDurationMs,
+                                    totalBytes = totalBytes,
+                                    headerInspection = inspection
+                                )
+                            ) {
+                                return@use ProbeOutcome.REJECTED
+                            }
                         }
                         ProbeOutcome.PLAYABLE
                     }
@@ -449,7 +505,10 @@ class UserApiManager private constructor(
                 }
             }
         },
-        verifyStreamUrl = { url -> verifyStreamUrlOverride?.invoke(url) ?: verifyPlayableAudioUrl(url) },
+        verifyStreamUrl = { url, expectedDurationMs ->
+            verifyStreamUrlOverride?.invoke(url, expectedDurationMs)
+                ?: verifyPlayableAudioUrl(url, expectedDurationMs)
+        },
         logDebug = loggerDebug,
         logWarn = loggerWarn
     )
@@ -1117,7 +1176,7 @@ class UserApiManager private constructor(
             val start = System.currentTimeMillis()
             val probeRes = activeRuntime.requestMusicUrl(probeTrack, AudioQuality.Q128K, timeoutMs = 6_000L)
             val url = probeRes.getOrNull()
-            val playable = url != null && verifyPlayableAudioUrl(url)
+            val playable = url != null && verifyPlayableAudioUrl(url, probeTrack.durationMs)
             val elapsed = (System.currentTimeMillis() - start).coerceAtLeast(1L)
 
             if (playable) {
@@ -1359,8 +1418,8 @@ class UserApiManager private constructor(
         deadlineMs = deadlineMs
     )
 
-    private suspend fun verifyPlayableAudioUrl(url: String): Boolean =
-        verifyPlayableAudioUrlWithClient(probeClient, url)
+    private suspend fun verifyPlayableAudioUrl(url: String, expectedDurationMs: Long = 0L): Boolean =
+        verifyPlayableAudioUrlWithClient(probeClient, url, expectedDurationMs)
 
     private fun cooldownKey(sourceId: String, platformCode: String): String =
         sourcePlatformKey(sourceId, platformCode)
@@ -1468,13 +1527,42 @@ internal class SourceRaceCoordinator(
     private val runtimeLookup: (String) -> LxQuickJsRuntime? = { null },
     private val onSourceLatencyMeasured: (sourceId: String, elapsedMs: Long) -> Unit = { _, _ -> },
     private val fetchStreamUrl: suspend (UserApiManager.ResolveCandidate, Long) -> Result<String>,
-    private val verifyStreamUrl: suspend (String) -> Boolean,
+    private val verifyStreamUrl: suspend (String, Long) -> Boolean,
     private val logDebug: (String) -> Unit = {},
     private val logWarn: (String) -> Unit = {},
     private val scriptUrlTimeoutMs: Long = UserApiManager.SCRIPT_URL_TIMEOUT_MS,
     private val streamProbeTimeoutMs: Long = UserApiManager.STREAM_PROBE_TIMEOUT_MS,
     private val nowMs: () -> Long = System::currentTimeMillis
 ) {
+    constructor(
+        isMeteredNetwork: () -> Boolean,
+        isInCooldown: (String) -> Boolean,
+        markCooldown: (sourceId: String, platformCode: String) -> Unit,
+        clearCooldown: (String) -> Unit,
+        runtimeLookup: (String) -> LxQuickJsRuntime? = { null },
+        onSourceLatencyMeasured: (sourceId: String, elapsedMs: Long) -> Unit = { _, _ -> },
+        fetchStreamUrl: suspend (UserApiManager.ResolveCandidate, Long) -> Result<String>,
+        verifyStreamUrl: suspend (String) -> Boolean,
+        logDebug: (String) -> Unit = {},
+        logWarn: (String) -> Unit = {},
+        scriptUrlTimeoutMs: Long = UserApiManager.SCRIPT_URL_TIMEOUT_MS,
+        streamProbeTimeoutMs: Long = UserApiManager.STREAM_PROBE_TIMEOUT_MS,
+        nowMs: () -> Long = System::currentTimeMillis
+    ) : this(
+        isMeteredNetwork = isMeteredNetwork,
+        isInCooldown = isInCooldown,
+        markCooldown = markCooldown,
+        clearCooldown = clearCooldown,
+        runtimeLookup = runtimeLookup,
+        onSourceLatencyMeasured = onSourceLatencyMeasured,
+        fetchStreamUrl = fetchStreamUrl,
+        verifyStreamUrl = { url, _ -> verifyStreamUrl(url) },
+        logDebug = logDebug,
+        logWarn = logWarn,
+        scriptUrlTimeoutMs = scriptUrlTimeoutMs,
+        streamProbeTimeoutMs = streamProbeTimeoutMs,
+        nowMs = nowMs
+    )
     suspend fun tryResolveTracks(
         tracks: List<Track>,
         preferredQuality: AudioQuality,
@@ -1690,7 +1778,7 @@ internal class SourceRaceCoordinator(
                     val res = fetchStreamUrl(candidate, reqBudget)
                     if (res.isSuccess) {
                         val url = res.getOrThrow()
-                        if (verifyStreamUrl(url)) {
+                        if (verifyStreamUrl(url, candidate.track.durationMs)) {
                             val elapsed = (nowMs() - startMs).coerceAtLeast(1L)
                             clearCooldown(platKey)
                             onSourceLatencyMeasured(candidate.source.id, elapsed)

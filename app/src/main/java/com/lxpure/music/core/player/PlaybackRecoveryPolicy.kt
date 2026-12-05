@@ -40,12 +40,31 @@ data class PendingNetworkRecovery(
     val armedAtMs: Long
 )
 
+enum class ProbeAudioContainer {
+    FLAC,
+    MP3,
+    UNKNOWN
+}
+
+data class AudioHeaderInspection(
+    val container: ProbeAudioContainer = ProbeAudioContainer.UNKNOWN,
+    val durationMs: Long? = null,
+    val bitrateKbps: Int? = null,
+    val sampleRateHz: Int? = null,
+    val audioDataOffsetBytes: Long = 0L
+)
+
 object PlaybackRecoveryPolicy {
     const val MAX_RUNTIME_RETRIES = 4
     const val MAX_AUTO_SKIP_CHAIN = 10
     const val BUFFERING_STALL_WATCHDOG_MS = 15_000L
     const val NETWORK_AUTO_RESUME_WINDOW_MS = 120_000L
     const val FGS_HANDOFF_TIMEOUT_MS = 6_000L
+    const val MIN_EXPECTED_DURATION_FOR_PREVIEW_CHECK_MS = 90_000L
+    const val MAX_PREVIEW_ACTUAL_DURATION_MS = 75_000L
+    const val PREVIEW_DURATION_RATIO_THRESHOLD = 0.55
+    const val MIN_STREAM_BYTES_PER_SECOND_FLOOR = 5_500L
+    const val STREAM_PROBE_RANGE_BYTES = 4_096
 
     private const val AUDIO_DEVICE_TYPE_WIRED_HEADSET = 3
     private const val AUDIO_DEVICE_TYPE_WIRED_HEADPHONES = 4
@@ -454,5 +473,399 @@ object PlaybackRecoveryPolicy {
             targetIndex = targetIndex,
             noticeMessage = "《$trackTitle》暂无可用音源，已自动跳至下一首"
         )
+    }
+
+    /**
+     * Extracts total stream byte length from an HTTP probe response without ever mistaking
+     * a 206 Partial Content slice `Content-Length` (e.g. 128 bytes) for the full file size.
+     */
+    fun parseTotalStreamBytes(
+        statusCode: Int,
+        contentRangeHeader: String?,
+        contentLengthHeader: String?
+    ): Long? = when (statusCode) {
+        206 -> {
+            val raw = contentRangeHeader?.trim().orEmpty()
+            val slashIdx = raw.lastIndexOf('/')
+            if (slashIdx < 0 || slashIdx == raw.lastIndex) {
+                null
+            } else {
+                val totalPart = raw.substring(slashIdx + 1).trim()
+                if (totalPart == "*") {
+                    null
+                } else {
+                    totalPart.toLongOrNull()?.takeIf { it > 0L }
+                }
+            }
+        }
+        200 -> contentLengthHeader?.trim()?.toLongOrNull()?.takeIf { it > 0L }
+        else -> null
+    }
+
+    /**
+     * Layer 1 (probe-time) VIP preview filter: flags a stream whose total byte size is
+     * impossibly small for [expectedDurationMs] even at a conservative 44 kbps floor.
+     */
+    fun isSuspectedPreviewByByteSize(
+        expectedDurationMs: Long,
+        totalBytes: Long?
+    ): Boolean {
+        if (expectedDurationMs < MIN_EXPECTED_DURATION_FOR_PREVIEW_CHECK_MS ||
+            totalBytes == null ||
+            totalBytes <= 0L
+        ) {
+            return false
+        }
+        val minExpectedBytes = (expectedDurationMs / 1_000L) * MIN_STREAM_BYTES_PER_SECOND_FLOOR
+        return totalBytes < minExpectedBytes
+    }
+
+    /**
+     * Layer 2 (runtime) safety net: flags a decoded remote stream whose duration looks like a
+     * VIP trial clip (<= 75s) and is far shorter than [expectedDurationMs] (< 55%).
+     */
+    fun isSuspectedPreviewOrTruncatedDuration(
+        expectedDurationMs: Long,
+        actualDurationMs: Long,
+        isLocalOrOfflineTrack: Boolean
+    ): Boolean {
+        if (isLocalOrOfflineTrack ||
+            expectedDurationMs < MIN_EXPECTED_DURATION_FOR_PREVIEW_CHECK_MS ||
+            actualDurationMs <= 0L ||
+            actualDurationMs > MAX_PREVIEW_ACTUAL_DURATION_MS
+        ) {
+            return false
+        }
+        return actualDurationMs < (expectedDurationMs.toDouble() * PREVIEW_DURATION_RATIO_THRESHOLD).toLong()
+    }
+
+    private data class MpegFrameHeader(
+        val versionId: Int,
+        val layerBits: Int,
+        val bitrateKbps: Int,
+        val sampleRateHz: Int,
+        val samplesPerFrame: Int,
+        val frameSize: Int,
+        val channelMode: Int
+    )
+
+    private val mpeg1Layer1Bitrates = intArrayOf(
+        0, 32, 64, 96, 128, 160, 192, 224, 256, 288, 320, 352, 384, 416, 448, 0
+    )
+    private val mpeg1Layer2Bitrates = intArrayOf(
+        0, 32, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 0
+    )
+    private val mpeg1Layer3Bitrates = intArrayOf(
+        0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0
+    )
+    private val mpeg2Layer1Bitrates = intArrayOf(
+        0, 32, 48, 56, 64, 80, 96, 112, 128, 144, 160, 176, 192, 224, 256, 0
+    )
+    private val mpeg2Layer23Bitrates = intArrayOf(
+        0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0
+    )
+
+    private val mpeg1SampleRates = intArrayOf(44_100, 48_000, 32_000)
+    private val mpeg2SampleRates = intArrayOf(22_050, 24_000, 16_000)
+    private val mpeg25SampleRates = intArrayOf(11_025, 12_000, 8_000)
+
+    private fun matchesAscii4(bytes: ByteArray, offset: Int, c0: Char, c1: Char, c2: Char, c3: Char): Boolean =
+        offset >= 0 &&
+            offset + 4 <= bytes.size &&
+            bytes[offset].toInt() == c0.code &&
+            bytes[offset + 1].toInt() == c1.code &&
+            bytes[offset + 2].toInt() == c2.code &&
+            bytes[offset + 3].toInt() == c3.code
+
+    private fun readUInt32BE(bytes: ByteArray, offset: Int): Long =
+        ((bytes[offset].toInt() and 0xFF).toLong() shl 24) or
+            ((bytes[offset + 1].toInt() and 0xFF).toLong() shl 16) or
+            ((bytes[offset + 2].toInt() and 0xFF).toLong() shl 8) or
+            (bytes[offset + 3].toInt() and 0xFF).toLong()
+
+    private fun parseMpegFrameHeader(bytes: ByteArray, offset: Int): MpegFrameHeader? {
+        if (offset < 0 || offset + 4 > bytes.size) return null
+        val b0 = bytes[offset].toInt() and 0xFF
+        val b1 = bytes[offset + 1].toInt() and 0xFF
+        if (b0 != 0xFF || (b1 and 0xE0) != 0xE0) return null
+
+        val versionId = (b1 ushr 3) and 0x03
+        val layerBits = (b1 ushr 1) and 0x03
+        if (versionId == 1 || layerBits == 0) return null
+
+        val b2 = bytes[offset + 2].toInt() and 0xFF
+        val bitrateIdx = (b2 ushr 4) and 0x0F
+        val sampleRateIdx = (b2 ushr 2) and 0x03
+        val padding = (b2 ushr 1) and 0x01
+        if (bitrateIdx !in 1..14 || sampleRateIdx !in 0..2) return null
+
+        val bitrateKbps = when (versionId) {
+            3 -> when (layerBits) {
+                3 -> mpeg1Layer1Bitrates[bitrateIdx]
+                2 -> mpeg1Layer2Bitrates[bitrateIdx]
+                1 -> mpeg1Layer3Bitrates[bitrateIdx]
+                else -> 0
+            }
+            2, 0 -> when (layerBits) {
+                3 -> mpeg2Layer1Bitrates[bitrateIdx]
+                2, 1 -> mpeg2Layer23Bitrates[bitrateIdx]
+                else -> 0
+            }
+            else -> 0
+        }
+        if (bitrateKbps <= 0) return null
+
+        val sampleRateHz = when (versionId) {
+            3 -> mpeg1SampleRates[sampleRateIdx]
+            2 -> mpeg2SampleRates[sampleRateIdx]
+            0 -> mpeg25SampleRates[sampleRateIdx]
+            else -> 0
+        }
+        if (sampleRateHz <= 0) return null
+
+        val samplesPerFrame = when (layerBits) {
+            3 -> 384
+            2 -> 1152
+            1 -> if (versionId == 3) 1152 else 576
+            else -> return null
+        }
+
+        val frameSize = if (layerBits == 3) {
+            ((12 * bitrateKbps * 1_000) / sampleRateHz + padding) * 4
+        } else {
+            ((samplesPerFrame / 8) * bitrateKbps * 1_000) / sampleRateHz + padding
+        }
+        if (frameSize < 24) return null
+
+        val b3 = bytes[offset + 3].toInt() and 0xFF
+        val channelMode = (b3 ushr 6) and 0x03
+        return MpegFrameHeader(
+            versionId = versionId,
+            layerBits = layerBits,
+            bitrateKbps = bitrateKbps,
+            sampleRateHz = sampleRateHz,
+            samplesPerFrame = samplesPerFrame,
+            frameSize = frameSize,
+            channelMode = channelMode
+        )
+    }
+
+    /**
+     * Pure binary probe inspector for the first <= 4 KB of an audio stream.
+     * Extracts exact durations from FLAC `STREAMINFO` and MP3 `Xing`/`Info`/`VBRI`/CBR frames
+     * while accurately accounting for ID3v2 tags (including large embedded cover art).
+     */
+    fun inspectAudioHeader(
+        headerBytes: ByteArray,
+        totalBytes: Long? = null
+    ): AudioHeaderInspection {
+        if (headerBytes.size < 4) return AudioHeaderInspection()
+
+        var hasId3v2 = false
+        var audioOffset = 0L
+        if (headerBytes.size >= 10 &&
+            headerBytes[0].toInt() == 'I'.code &&
+            headerBytes[1].toInt() == 'D'.code &&
+            headerBytes[2].toInt() == '3'.code
+        ) {
+            val version = headerBytes[3].toInt() and 0xFF
+            val revision = headerBytes[4].toInt() and 0xFF
+            val s0 = headerBytes[6].toInt() and 0xFF
+            val s1 = headerBytes[7].toInt() and 0xFF
+            val s2 = headerBytes[8].toInt() and 0xFF
+            val s3 = headerBytes[9].toInt() and 0xFF
+            if (version <= 4 &&
+                revision != 0xFF &&
+                (s0 and 0x80) == 0 &&
+                (s1 and 0x80) == 0 &&
+                (s2 and 0x80) == 0 &&
+                (s3 and 0x80) == 0
+            ) {
+                val id3BodySize = (s0.toLong() shl 21) or
+                    (s1.toLong() shl 14) or
+                    (s2.toLong() shl 7) or
+                    s3.toLong()
+                val flags = headerBytes[5].toInt() and 0xFF
+                val footerSize = if ((flags and 0x10) != 0) 10L else 0L
+                hasId3v2 = true
+                audioOffset = 10L + id3BodySize + footerSize
+            }
+        }
+
+        // 1. FLAC (fLaC + STREAMINFO metadata block)
+        if (audioOffset + 42L <= headerBytes.size.toLong()) {
+            val pos = audioOffset.toInt()
+            if (matchesAscii4(headerBytes, pos, 'f', 'L', 'a', 'C')) {
+                val blockType = headerBytes[pos + 4].toInt() and 0x7F
+                val blockLen = ((headerBytes[pos + 5].toInt() and 0xFF) shl 16) or
+                    ((headerBytes[pos + 6].toInt() and 0xFF) shl 8) or
+                    (headerBytes[pos + 7].toInt() and 0xFF)
+                if (blockType == 0 && blockLen == 34) {
+                    val b18 = headerBytes[pos + 18].toInt() and 0xFF
+                    val b19 = headerBytes[pos + 19].toInt() and 0xFF
+                    val b20 = headerBytes[pos + 20].toInt() and 0xFF
+                    val sampleRate = (b18 shl 12) or (b19 shl 4) or (b20 ushr 4)
+                    val totalSamples = ((headerBytes[pos + 21].toInt() and 0x0F).toLong() shl 32) or
+                        ((headerBytes[pos + 22].toInt() and 0xFF).toLong() shl 24) or
+                        ((headerBytes[pos + 23].toInt() and 0xFF).toLong() shl 16) or
+                        ((headerBytes[pos + 24].toInt() and 0xFF).toLong() shl 8) or
+                        (headerBytes[pos + 25].toInt() and 0xFF).toLong()
+                    if (sampleRate > 0 && totalSamples > 0L) {
+                        val durationMs = (totalSamples * 1_000L) / sampleRate.toLong()
+                        val bitrateKbps = if (totalBytes != null && totalBytes > audioOffset && durationMs > 0L) {
+                            (((totalBytes - audioOffset) * 8L) / durationMs).toInt().takeIf { it > 0 }
+                        } else {
+                            null
+                        }
+                        return AudioHeaderInspection(
+                            container = ProbeAudioContainer.FLAC,
+                            durationMs = durationMs,
+                            bitrateKbps = bitrateKbps,
+                            sampleRateHz = sampleRate,
+                            audioDataOffsetBytes = audioOffset
+                        )
+                    } else if (sampleRate > 0) {
+                        return AudioHeaderInspection(
+                            container = ProbeAudioContainer.FLAC,
+                            durationMs = null,
+                            bitrateKbps = null,
+                            sampleRateHz = sampleRate,
+                            audioDataOffsetBytes = audioOffset
+                        )
+                    }
+                }
+            }
+        }
+
+        // 2. MP3 with large ID3v2 header extending beyond probe buffer (e.g. embedded cover art)
+        if (hasId3v2 && audioOffset >= headerBytes.size.toLong()) {
+            return AudioHeaderInspection(
+                container = ProbeAudioContainer.MP3,
+                durationMs = null,
+                bitrateKbps = null,
+                sampleRateHz = null,
+                audioDataOffsetBytes = audioOffset
+            )
+        }
+
+        // 3. MP3 frame scan (MPEG-1 / 2 / 2.5, Layer I / II / III, Xing / Info / VBRI / CBR)
+        val startPos = audioOffset.toInt()
+        val scanLimit = minOf(headerBytes.size - 4, startPos + 2_048)
+        for (i in startPos..scanLimit) {
+            val header = parseMpegFrameHeader(headerBytes, i) ?: continue
+            var hasVbrHeader = false
+            var vbrDurationMs: Long? = null
+
+            if (header.layerBits == 1) {
+                val sideInfoSize = if (header.versionId == 3) {
+                    if (header.channelMode == 3) 17 else 32
+                } else {
+                    if (header.channelMode == 3) 9 else 17
+                }
+                val xingOffset = i + 4 + sideInfoSize
+                if (matchesAscii4(headerBytes, xingOffset, 'X', 'i', 'n', 'g') ||
+                    matchesAscii4(headerBytes, xingOffset, 'I', 'n', 'f', 'o')
+                ) {
+                    hasVbrHeader = true
+                    if (xingOffset + 12 <= headerBytes.size) {
+                        val xingFlags = readUInt32BE(headerBytes, xingOffset + 4)
+                        if ((xingFlags and 0x01L) != 0L) {
+                            val totalFrames = readUInt32BE(headerBytes, xingOffset + 8)
+                            if (totalFrames in 1L..10_000_000L) {
+                                vbrDurationMs = (totalFrames * header.samplesPerFrame.toLong() * 1_000L) /
+                                    header.sampleRateHz.toLong()
+                            }
+                        }
+                    }
+                }
+
+                if (!hasVbrHeader) {
+                    val vbriOffset = i + 4 + 32
+                    if (vbriOffset + 18 <= headerBytes.size &&
+                        matchesAscii4(headerBytes, vbriOffset, 'V', 'B', 'R', 'I')
+                    ) {
+                        hasVbrHeader = true
+                        val totalFrames = readUInt32BE(headerBytes, vbriOffset + 14)
+                        if (totalFrames in 1L..10_000_000L) {
+                            vbrDurationMs = (totalFrames * header.samplesPerFrame.toLong() * 1_000L) /
+                                header.sampleRateHz.toLong()
+                        }
+                    }
+                }
+            }
+
+            if (!hasVbrHeader) {
+                val nextOffset = i + header.frameSize
+                if (nextOffset + 4 <= headerBytes.size) {
+                    val nextHeader = parseMpegFrameHeader(headerBytes, nextOffset)
+                    if (nextHeader == null ||
+                        nextHeader.versionId != header.versionId ||
+                        nextHeader.layerBits != header.layerBits
+                    ) {
+                        continue
+                    }
+                } else if (i != startPos) {
+                    continue
+                }
+            }
+
+            val durationMs = vbrDurationMs ?: if (
+                totalBytes != null && totalBytes > i.toLong() && header.bitrateKbps > 0
+            ) {
+                ((totalBytes - i.toLong()) * 8L) / header.bitrateKbps.toLong()
+            } else {
+                null
+            }
+
+            return AudioHeaderInspection(
+                container = ProbeAudioContainer.MP3,
+                durationMs = durationMs,
+                bitrateKbps = header.bitrateKbps,
+                sampleRateHz = header.sampleRateHz,
+                audioDataOffsetBytes = i.toLong()
+            )
+        }
+
+        if (hasId3v2) {
+            return AudioHeaderInspection(
+                container = ProbeAudioContainer.MP3,
+                durationMs = null,
+                bitrateKbps = null,
+                sampleRateHz = null,
+                audioDataOffsetBytes = audioOffset
+            )
+        }
+
+        return AudioHeaderInspection()
+    }
+
+    /**
+     * Unified Layer 1 probe decision combining binary header precision inspection with
+     * ID3v2-adjusted total byte-size fallback.
+     */
+    fun isSuspectedPreviewProbeResult(
+        expectedDurationMs: Long,
+        totalBytes: Long?,
+        headerInspection: AudioHeaderInspection
+    ): Boolean {
+        if (expectedDurationMs < MIN_EXPECTED_DURATION_FOR_PREVIEW_CHECK_MS) {
+            return false
+        }
+        val inspectedDurationMs = headerInspection.durationMs
+        if (inspectedDurationMs != null && inspectedDurationMs > 0L) {
+            return isSuspectedPreviewOrTruncatedDuration(
+                expectedDurationMs = expectedDurationMs,
+                actualDurationMs = inspectedDurationMs,
+                isLocalOrOfflineTrack = false
+            )
+        }
+        if (totalBytes != null && totalBytes > 0L) {
+            val effectiveAudioBytes = (totalBytes - headerInspection.audioDataOffsetBytes).coerceAtLeast(0L)
+            if (headerInspection.audioDataOffsetBytes > 0L && effectiveAudioBytes == 0L) {
+                return true
+            }
+            return isSuspectedPreviewByByteSize(expectedDurationMs, effectiveAudioBytes)
+        }
+        return false
     }
 }

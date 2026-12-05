@@ -1081,6 +1081,13 @@ class PlayerController(
                     controller.currentMediaItem?.mediaId == activeExpectedMediaId &&
                     (controller.isPlaying || controller.playbackState == Player.STATE_READY)
                 ) {
+                    val rawDur = controller.duration
+                    if (controller.playbackState == Player.STATE_READY &&
+                        maybeRecoverFromSuspectedPreviewDuration(controller, rawDur)
+                    ) {
+                        PlaybackService.refreshAvailableCommands()
+                        return@withLock controller
+                    }
                     val livePlaying = controller.isPlaying
                     if (livePlaying) {
                         hasEnteredReadyForActiveMedia = true
@@ -1090,7 +1097,7 @@ class PlayerController(
                         cancelBufferingWatchdog()
                     }
                     clearFgsHandoffGuard(refreshNotification = false)
-                    val dur = controller.duration.takeIf { it > 0L }
+                    val dur = rawDur.takeIf { it > 0L }
                         ?: _progress.value.durationMs.takeIf { it > 0L }
                         ?: _state.value.durationMs
                     _progress.update { it.copy(durationMs = dur) }
@@ -1122,6 +1129,9 @@ class PlayerController(
             override fun onIsPlayingChanged(isPlaying: Boolean) {
                 if (isAwaitingMediaLoad || (isRecoveringError && !isPlaying)) {
                     if (!isPlaying) cancelBufferingWatchdog()
+                    return
+                }
+                if (isPlaying && (!controller.isPlaying || controller.playbackState == Player.STATE_IDLE)) {
                     return
                 }
                 val currentMediaId = controller.currentMediaItem?.mediaId
@@ -1284,12 +1294,11 @@ class PlayerController(
                             runCatching { controller.removeMediaItems(0, controller.currentMediaItemIndex) }
                         }
                         activeExpectedMediaId = matchedTrack.id
-                        hasEnteredReadyForActiveMedia = true
+                        isRecoveringError = false
                         isErrorRecoverySuppressed = false
                         requiresFreshReloadOnPlay = false
                         clearPendingNetworkRecovery()
                         cancelBufferingWatchdog()
-                        clearFgsHandoffGuard(refreshNotification = false)
                         activeStreamSourceId = null
                         activeResolvedTrackId = null
                         activeResolvedPlatformCode = null
@@ -1305,24 +1314,43 @@ class PlayerController(
                         failedSourceTracksForCurrentTrack.clear()
                         failedTrackIdsForCurrentTrack.clear()
                         queueNavigator.onPromotedPreloadedNext(st.queue.size, matchedIdx, st.repeatMode)
-                        val dur = controller.duration.takeIf { it > 0L } ?: matchedTrack.durationMs
                         val curPos = controller.currentPosition.coerceAtLeast(0L)
                         val livePlaying = controller.isPlaying
                         val liveBuffering = controller.playbackState == Player.STATE_BUFFERING && controller.playWhenReady && !livePlaying
-                        _progress.update { it.copy(positionMs = curPos, durationMs = dur) }
+                        _progress.update { it.copy(positionMs = curPos, durationMs = matchedTrack.durationMs) }
                         _state.update {
                             it.copy(
                                 currentIndex = matchedIdx,
                                 isPlaying = livePlaying,
                                 isBuffering = liveBuffering,
                                 positionMs = curPos,
-                                durationMs = dur,
+                                durationMs = matchedTrack.durationMs,
                                 activeQualityBadge = matchedTrack.bestQualityBadge,
                                 activeProviderName = null,
                                 activeStreamSourceId = null,
                                 lyrics = ParsedLyrics(),
                                 isLoadingLyrics = true
                             ).withNavCapabilities()
+                        }
+                        val rawDur = controller.duration
+                        if (rawDur > 0L && maybeRecoverFromSuspectedPreviewDuration(controller, rawDur)) {
+                            if (_state.value.currentTrack?.id == matchedTrack.id) {
+                                loadLyricsAsync(matchedTrack)
+                                if (!matchedTrack.coverUrl.isNullOrBlank()) {
+                                    extractAmbientPaletteAsync(matchedTrack.coverUrl)
+                                } else {
+                                    resolveCoverAsync(matchedIdx, matchedTrack)
+                                }
+                                persistCursorAsync(force = true, livePosOverride = 0L, liveDurOverride = matchedTrack.durationMs)
+                            }
+                            return
+                        }
+                        hasEnteredReadyForActiveMedia = true
+                        clearFgsHandoffGuard(refreshNotification = false)
+                        val dur = rawDur.takeIf { it > 0L } ?: matchedTrack.durationMs
+                        if (dur != matchedTrack.durationMs) {
+                            _progress.update { it.copy(durationMs = dur) }
+                            _state.update { it.copy(durationMs = dur) }
                         }
                         loadLyricsAsync(matchedTrack)
                         if (!matchedTrack.coverUrl.isNullOrBlank()) {
@@ -1365,6 +1393,10 @@ class PlayerController(
                     Player.STATE_READY -> {
                         cancelBufferingWatchdog()
                         if (matchesActiveTrack) {
+                            val rawDur = controller.duration
+                            if (maybeRecoverFromSuspectedPreviewDuration(controller, rawDur)) {
+                                return
+                            }
                             clearFgsHandoffGuard(refreshNotification = false)
                             hasEnteredReadyForActiveMedia = true
                             isRecoveringError = false
@@ -1374,7 +1406,7 @@ class PlayerController(
                                 autoSkippedTrackIndices.clear()
                                 clearPendingNetworkRecovery()
                             }
-                            val dur = controller.duration.takeIf { it > 0L }
+                            val dur = rawDur.takeIf { it > 0L }
                                 ?: _progress.value.durationMs.takeIf { it > 0L }
                                 ?: _state.value.durationMs
                             _progress.update { it.copy(durationMs = dur) }
@@ -1617,6 +1649,157 @@ class PlayerController(
         }
     }
 
+    /**
+     * Layer 2 runtime safety net: catches VIP trial clips (e.g. 30s NetEase previews) or
+     * truncated audio streams that slipped past HTTP probe headers, evicts the corrupted cache
+     * entry, excludes the offending source, and automatically retries a full backup source.
+     */
+    private fun maybeRecoverFromSuspectedPreviewDuration(
+        controller: MediaController,
+        rawPlayerDurationMs: Long
+    ): Boolean {
+        if (rawPlayerDurationMs <= 0L || isAwaitingMediaLoad || isRecoveringError || isErrorRecoverySuppressed) {
+            return false
+        }
+        if (controller.currentMediaItem?.mediaId != activeExpectedMediaId) {
+            return false
+        }
+        val curTrack = _state.value.currentTrack ?: return false
+        if (curTrack.id != activeExpectedMediaId) {
+            return false
+        }
+        val isLocalOrOffline = curTrack.isLocal || isActiveMediaOfflineCached(controller)
+        if (!PlaybackRecoveryPolicy.isSuspectedPreviewOrTruncatedDuration(
+                expectedDurationMs = curTrack.durationMs,
+                actualDurationMs = rawPlayerDurationMs,
+                isLocalOrOfflineTrack = isLocalOrOffline
+            )
+        ) {
+            return false
+        }
+
+        Log.w(
+            TAG,
+            "Suspected preview/truncated stream for ${curTrack.title}: " +
+                "actual=${rawPlayerDurationMs}ms vs expected=${curTrack.durationMs}ms " +
+                "(source=${activeStreamSourceId ?: "unknown"}, retries=$runtimeRetryCount)"
+        )
+
+        cancelBufferingWatchdog()
+        clearPreloadedNext(removeFromPlayer = true, resetAttemptFlag = false)
+        hasEnteredReadyForActiveMedia = false
+        val keyToEvict = activeCacheKey
+        val canRetryAnotherSource = runtimeRetryCount < PlaybackRecoveryPolicy.MAX_RUNTIME_RETRIES &&
+            (!activeStreamSourceId.isNullOrBlank() || runtimeRetryCount == 0)
+
+        if (canRetryAnotherSource) {
+            runtimeRetryCount++
+            // Mark awaiting/recovering BEFORE controller.stop() so PlaybackService keeps FGS alive
+            // continuously and queued stale listener callbacks from the preview cannot flip state.
+            isAwaitingMediaLoad = true
+            isRecoveringError = true
+            isErrorRecoverySuppressed = false
+            runCatching { controller.stop() }
+
+            activeStreamSourceId?.let { sid ->
+                val plat = activeResolvedPlatformCode ?: curTrack.source.code
+                failedSourcePlatformsForCurrentTrack.add(UserApiManager.sourcePlatformKey(sid, plat))
+                val rtid = activeResolvedTrackId ?: curTrack.id
+                failedSourceTracksForCurrentTrack.add(UserApiManager.sourceTrackKey(sid, rtid))
+            }
+            if (!activeResolvedTrackId.isNullOrBlank() && activeResolvedTrackId != curTrack.id) {
+                failedTrackIdsForCurrentTrack.add(activeResolvedTrackId!!)
+            }
+
+            pendingResumePositionMs = 0L
+            lastRecoveryStartPositionMs = 0L
+            _progress.update { it.copy(positionMs = 0L, durationMs = curTrack.durationMs) }
+            _state.update {
+                it.copy(
+                    isPlaying = false,
+                    isBuffering = true,
+                    positionMs = 0L,
+                    durationMs = curTrack.durationMs
+                )
+            }
+            emitMessage("检测到试听片段（${(rawPlayerDurationMs / 1_000L).coerceAtLeast(1L)}s），正在自动切换完整音源…")
+
+            recoveryDelayJob?.cancel()
+            resolveJob?.cancel()
+            recoveryDelayJob = scope.launch {
+                if (!keyToEvict.isNullOrBlank()) {
+                    withContext(Dispatchers.IO) {
+                        mediaCacheManager.removeCacheKey(keyToEvict)
+                    }
+                }
+                delay(150L)
+                if (!isActive) return@launch
+                val liveIdx = _state.value.queue.indexOfFirst { it.id == curTrack.id }
+                if (liveIdx < 0 || _state.value.currentTrack?.id != curTrack.id) {
+                    isAwaitingMediaLoad = false
+                    isRecoveringError = false
+                    _state.update { it.copy(isBuffering = false, isPlaying = false) }
+                    clearFgsHandoffGuard(refreshNotification = true)
+                    return@launch
+                }
+                loadAndPlayIndex(
+                    index = liveIdx,
+                    preferredSourceId = null,
+                    isRuntimeFallbackRetry = true,
+                    resumePositionMs = 0L
+                )
+            }
+            return true
+        } else {
+            // Keep FGS intact while controller.stop() dispatches in case handleAllSourcesFailed auto-skips;
+            // terminal Stop or missing track clears FGS immediately below.
+            isRecoveringError = true
+            runCatching { controller.stop() }
+            if (!keyToEvict.isNullOrBlank()) {
+                scope.launch(Dispatchers.IO) {
+                    mediaCacheManager.removeCacheKey(keyToEvict)
+                }
+            }
+            pendingResumePositionMs = 0L
+            lastRecoveryStartPositionMs = 0L
+            _progress.update { it.copy(positionMs = 0L, durationMs = curTrack.durationMs) }
+            _state.update { it.copy(positionMs = 0L, durationMs = curTrack.durationMs) }
+
+            val liveIdx = _state.value.queue.indexOfFirst { it.id == curTrack.id }
+            val exhaustedMsg = "《${curTrack.title}》仅获取到试听片段，暂无完整音源"
+            if (liveIdx >= 0) {
+                handleAllSourcesFailed(
+                    failedIndex = liveIdx,
+                    failedTrack = curTrack,
+                    preserveExclusions = preserveExclusionsForCurrentLoad,
+                    allowAutoSkip = allowAutoSkipForCurrentLoad,
+                    allowNetworkAutoResume = false,
+                    resumePositionMs = 0L,
+                    fallbackErrorMessage = exhaustedMsg,
+                    preferFallbackErrorOnStop = true
+                )
+            } else {
+                autoSkippedTrackIndices.clear()
+                isRecoveringError = false
+                isAwaitingMediaLoad = false
+                isErrorRecoverySuppressed = true
+                requiresFreshReloadOnPlay = true
+                _progress.update { it.copy(positionMs = 0L, durationMs = curTrack.durationMs) }
+                _state.update {
+                    it.copy(
+                        isBuffering = false,
+                        isPlaying = false,
+                        positionMs = 0L,
+                        durationMs = curTrack.durationMs
+                    )
+                }
+                clearFgsHandoffGuard(refreshNotification = true)
+                emitMessage(exhaustedMsg)
+            }
+            return true
+        }
+    }
+
     private fun promotePreloadedNextTrack(controller: MediaController, next: PreloadedNextItem) {
         val currentQueue = _state.value.queue
         val validIdx = if (next.nextIndex in currentQueue.indices && currentQueue[next.nextIndex].id == next.track.id) {
@@ -1629,12 +1812,11 @@ class PlayerController(
         if (validIdx < 0) return
 
         activeExpectedMediaId = next.track.id
-        hasEnteredReadyForActiveMedia = true
+        isRecoveringError = false
         isErrorRecoverySuppressed = false
         requiresFreshReloadOnPlay = false
         clearPendingNetworkRecovery()
         cancelBufferingWatchdog()
-        clearFgsHandoffGuard(refreshNotification = false)
         // Trim the finished track from ExoPlayer so memory stays strictly bounded to 1-2 items
         if (controller.mediaItemCount > 1 && controller.currentMediaItemIndex > 0) {
             runCatching { controller.removeMediaItems(0, controller.currentMediaItemIndex) }
@@ -1655,24 +1837,45 @@ class PlayerController(
         failedTrackIdsForCurrentTrack.clear()
 
         queueNavigator.onPromotedPreloadedNext(currentQueue.size, validIdx, _state.value.repeatMode)
-        val dur = controller.duration.takeIf { it > 0L } ?: next.track.durationMs
         val curPos = controller.currentPosition.coerceAtLeast(0L)
         val livePlaying = controller.isPlaying
         val liveBuffering = controller.playbackState == Player.STATE_BUFFERING && controller.playWhenReady && !livePlaying
-        _progress.update { it.copy(positionMs = curPos, durationMs = dur) }
+        _progress.update { it.copy(positionMs = curPos, durationMs = next.track.durationMs) }
         _state.update {
             it.copy(
                 currentIndex = validIdx,
                 isPlaying = livePlaying,
                 isBuffering = liveBuffering,
                 positionMs = curPos,
-                durationMs = dur,
+                durationMs = next.track.durationMs,
                 activeQualityBadge = next.qualityBadge,
                 activeProviderName = next.providerName,
                 activeStreamSourceId = next.sourceId,
                 lyrics = ParsedLyrics(),
                 isLoadingLyrics = true
             ).withNavCapabilities()
+        }
+
+        val rawDur = controller.duration
+        if (rawDur > 0L && maybeRecoverFromSuspectedPreviewDuration(controller, rawDur)) {
+            if (_state.value.currentTrack?.id == next.track.id) {
+                loadLyricsAsync(next.track)
+                if (!next.track.coverUrl.isNullOrBlank()) {
+                    extractAmbientPaletteAsync(next.track.coverUrl)
+                } else {
+                    resolveCoverAsync(validIdx, next.track)
+                }
+                persistCursorAsync(force = true, livePosOverride = 0L, liveDurOverride = next.track.durationMs)
+            }
+            return
+        }
+
+        hasEnteredReadyForActiveMedia = true
+        clearFgsHandoffGuard(refreshNotification = false)
+        val dur = rawDur.takeIf { it > 0L } ?: next.track.durationMs
+        if (dur != next.track.durationMs) {
+            _progress.update { it.copy(durationMs = dur) }
+            _state.update { it.copy(durationMs = dur) }
         }
 
         loadLyricsAsync(next.track)
@@ -3105,12 +3308,17 @@ class PlayerController(
                     clearFgsHandoffGuard(refreshNotification = true)
                 }
                 controller.playbackState == Player.STATE_READY -> {
-                    val dur = controller.duration.takeIf { it > 0L } ?: _state.value.durationMs
+                    val rawDur = controller.duration
+                    if (maybeRecoverFromSuspectedPreviewDuration(controller, rawDur)) {
+                        return
+                    }
+                    val dur = rawDur.takeIf { it > 0L } ?: _state.value.durationMs
                     val livePlaying = controller.isPlaying
                     if (livePlaying) {
                         hasEnteredReadyForActiveMedia = true
                     }
                     clearFgsHandoffGuard(refreshNotification = false)
+                    _progress.update { it.copy(durationMs = dur) }
                     _state.update {
                         it.copy(
                             isPlaying = livePlaying,
@@ -3239,8 +3447,13 @@ class PlayerController(
                         ctrl.mediaItemCount > 0 &&
                         ctrl.currentMediaItem?.mediaId == activeExpectedMediaId
                     ) {
+                        val rawDur = ctrl.duration
+                        if (rawDur > 0L && maybeRecoverFromSuspectedPreviewDuration(ctrl, rawDur)) {
+                            delay(300L)
+                            continue
+                        }
                         val pos = ctrl.currentPosition.coerceAtLeast(0L)
-                        val dur = ctrl.duration.takeIf { it > 0L }
+                        val dur = rawDur.takeIf { it > 0L }
                             ?: _progress.value.durationMs.takeIf { it > 0L }
                             ?: _state.value.durationMs
                         pendingResumePositionMs = pos

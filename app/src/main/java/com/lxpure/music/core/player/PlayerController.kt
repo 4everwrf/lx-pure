@@ -54,6 +54,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
@@ -1421,15 +1422,23 @@ class PlayerController(
                     }
                     Player.STATE_ENDED -> {
                         cancelBufferingWatchdog()
-                        _state.update { it.copy(isBuffering = false, isPlaying = false) }
                         // Only auto-advance if this exact track truly played after reaching STATE_READY
                         if (matchesActiveTrack && hasEnteredReadyForActiveMedia) {
+                            val livePos = controller.currentPosition.coerceAtLeast(0L)
+                            val endedPos = if (livePos > 0L) livePos else _progress.value.positionMs.coerceAtLeast(0L)
+                            if (maybeRecoverFromPrematureTruncatedEof(controller, endedPos)) {
+                                return
+                            }
+                            _state.update { it.copy(isBuffering = false, isPlaying = false) }
                             hasEnteredReadyForActiveMedia = false
                             handleTrackEnded()
-                        } else if (matchesActiveTrack && controller.playWhenReady) {
-                            requiresFreshReloadOnPlay = true
-                            controller.pause()
-                            clearFgsHandoffGuard(refreshNotification = true)
+                        } else {
+                            _state.update { it.copy(isBuffering = false, isPlaying = false) }
+                            if (matchesActiveTrack && controller.playWhenReady) {
+                                requiresFreshReloadOnPlay = true
+                                controller.pause()
+                                clearFgsHandoffGuard(refreshNotification = true)
+                            }
                         }
                     }
                     Player.STATE_IDLE -> {
@@ -1460,6 +1469,16 @@ class PlayerController(
                         }
                     }
                     Player.DISCONTINUITY_REASON_AUTO_TRANSITION -> {
+                        if (_state.value.repeatMode == RepeatMode.SINGLE_LOOP &&
+                            oldPosition.mediaItem?.mediaId == activeExpectedMediaId &&
+                            newPosition.mediaItem?.mediaId == activeExpectedMediaId
+                        ) {
+                            val rawOldPos = oldPosition.positionMs.coerceAtLeast(0L)
+                            val endedPos = if (rawOldPos > 0L) rawOldPos else _progress.value.positionMs.coerceAtLeast(0L)
+                            if (maybeRecoverFromPrematureTruncatedEof(controller, endedPos)) {
+                                return
+                            }
+                        }
                         lastRecoveryStartPositionMs = 0L
                         pendingResumePositionMs = 0L
                     }
@@ -1492,7 +1511,8 @@ class PlayerController(
         controller: MediaController,
         errorKind: PlaybackErrorKind,
         errorSummary: String,
-        allowPreloadedNextFastRescue: Boolean = false
+        allowPreloadedNextFastRescue: Boolean = false,
+        overrideResumePositionMs: Long? = null
     ) {
         cancelBufferingWatchdog()
         val wasReady = hasEnteredReadyForActiveMedia
@@ -1500,7 +1520,8 @@ class PlayerController(
         hasEnteredReadyForActiveMedia = false
         val curTrack = _state.value.currentTrack
         val livePos = controller.currentPosition.coerceAtLeast(0L)
-        val resumePos = maxOf(livePos, _progress.value.positionMs, pendingResumePositionMs)
+        val resumePos = overrideResumePositionMs?.coerceAtLeast(0L)
+            ?: maxOf(livePos, _progress.value.positionMs, pendingResumePositionMs)
         pendingResumePositionMs = resumePos
 
         Log.w(
@@ -1558,7 +1579,10 @@ class PlayerController(
             clearPreloadedNext(removeFromPlayer = true, resetAttemptFlag = false)
 
             val keyToEvict = if (plan.evictStreamCache) activeCacheKey else null
-            if (!keyToEvict.isNullOrBlank()) {
+            if (plan.evictStreamCache) {
+                // Mark awaiting BEFORE controller.stop() so FGS stays alive and stale callbacks
+                // (e.g. SINGLE_LOOP wrap or queued playing events) cannot reset recovery state.
+                isAwaitingMediaLoad = true
                 // Release ExoPlayer's SimpleCache span lock before evicting the corrupted cache entry
                 runCatching { controller.stop() }
             } else if (!allowPreloadedNextFastRescue) {
@@ -1589,7 +1613,13 @@ class PlayerController(
                 PlaybackErrorKind.EXPIRED_OR_DENIED_URL ->
                     emitMessage(if (plan.excludeCurrentSource) "当前音源不可用，正在自动换源播放…" else "音频链接已刷新，正在无缝续播…")
                 PlaybackErrorKind.STREAM_OR_SOURCE_BROKEN ->
-                    emitMessage("音频流异常，正在自动切换备用音源续播…")
+                    emitMessage(
+                        if (errorSummary == "音频流提前中断") {
+                            "音频流提前中断，正在自动切换备用音源续播…"
+                        } else {
+                            "音频流异常，正在自动切换备用音源续播…"
+                        }
+                    )
             }
 
             recoveryDelayJob?.cancel()
@@ -1609,7 +1639,15 @@ class PlayerController(
                     }
                 }
                 val liveIdx = _state.value.queue.indexOfFirst { it.id == curTrack.id }
-                if (!isActive || liveIdx < 0 || _state.value.currentTrack?.id != curTrack.id) return@launch
+                if (!isActive || liveIdx < 0 || _state.value.currentTrack?.id != curTrack.id) {
+                    if (isActive) {
+                        isAwaitingMediaLoad = false
+                        isRecoveringError = false
+                        _state.update { it.copy(isBuffering = false, isPlaying = false) }
+                        clearFgsHandoffGuard(refreshNotification = true)
+                    }
+                    return@launch
+                }
                 val effectiveResumePos = if (plan.preservePosition) pendingResumePositionMs else 0L
                 loadAndPlayIndex(
                     index = liveIdx,
@@ -1650,9 +1688,54 @@ class PlayerController(
     }
 
     /**
+     * Mid-song truncated EOF defense: catches remote streams that silently hit EOF far before
+     * track completion (without raising an ExoPlayer IO error), evicts any partial cache entry,
+     * excludes the broken source, and seamlessly resumes from [endedPositionMs] on a backup source.
+     */
+    private fun maybeRecoverFromPrematureTruncatedEof(
+        controller: MediaController,
+        endedPositionMs: Long
+    ): Boolean {
+        if (isAwaitingMediaLoad ||
+            isRecoveringError ||
+            isErrorRecoverySuppressed ||
+            !controller.playWhenReady
+        ) {
+            return false
+        }
+        val curTrack = _state.value.currentTrack ?: return false
+        if (curTrack.id != activeExpectedMediaId) {
+            return false
+        }
+        val isLocalOrOffline = curTrack.isLocal || isActiveMediaOfflineCached(controller)
+        val playerDur = controller.duration.coerceAtLeast(0L)
+        if (!PlaybackRecoveryPolicy.isPrematureTruncatedEof(
+                expectedDurationMs = curTrack.durationMs,
+                playerDurationMs = playerDur,
+                endedPositionMs = endedPositionMs,
+                isLocalOrOfflineTrack = isLocalOrOffline
+            )
+        ) {
+            return false
+        }
+        val clampedEndedPos = endedPositionMs.coerceAtLeast(0L)
+        pendingResumePositionMs = clampedEndedPos
+        _progress.update { it.copy(positionMs = clampedEndedPos) }
+        triggerRuntimeRecovery(
+            controller = controller,
+            errorKind = PlaybackErrorKind.STREAM_OR_SOURCE_BROKEN,
+            errorSummary = "音频流提前中断",
+            allowPreloadedNextFastRescue = false,
+            overrideResumePositionMs = clampedEndedPos
+        )
+        return true
+    }
+
+    /**
      * Layer 2 runtime safety net: catches VIP trial clips (e.g. 30s NetEase previews) or
      * truncated audio streams that slipped past HTTP probe headers, evicts the corrupted cache
-     * entry, excludes the offending source, and automatically retries a full backup source.
+     * entry (or self-heals opaque app-downloaded offline preview files when online), excludes
+     * the offending source, and automatically retries a full backup source.
      */
     private fun maybeRecoverFromSuspectedPreviewDuration(
         controller: MediaController,
@@ -1668,14 +1751,82 @@ class PlayerController(
         if (curTrack.id != activeExpectedMediaId) {
             return false
         }
-        val isLocalOrOffline = curTrack.isLocal || isActiveMediaOfflineCached(controller)
+        if (curTrack.isLocal) {
+            return false
+        }
+        val isAppOfflineFile = isActiveMediaOfflineCached(controller)
         if (!PlaybackRecoveryPolicy.isSuspectedPreviewOrTruncatedDuration(
                 expectedDurationMs = curTrack.durationMs,
                 actualDurationMs = rawPlayerDurationMs,
-                isLocalOrOfflineTrack = isLocalOrOffline
+                isLocalOrOfflineTrack = false
             )
         ) {
             return false
+        }
+
+        if (isAppOfflineFile) {
+            if (!networkAdvisor.isNetworkConnected() || !userApiManager.hasReadySource()) {
+                return false
+            }
+            val previewSec = (rawPlayerDurationMs / 1_000L).coerceAtLeast(1L)
+            val offlineFilePath = controller.currentMediaItem?.localConfiguration?.uri
+                ?.takeIf { it.scheme.equals("file", ignoreCase = true) }
+                ?.path
+                ?: curTrack.cachedFilePath
+            Log.w(
+                TAG,
+                "Suspected preview offline file for ${curTrack.title}: " +
+                    "actual=${rawPlayerDurationMs}ms vs expected=${curTrack.durationMs}ms; self-healing"
+            )
+            cancelBufferingWatchdog()
+            clearPreloadedNext(removeFromPlayer = true, resetAttemptFlag = false)
+            hasEnteredReadyForActiveMedia = false
+            isAwaitingMediaLoad = true
+            isRecoveringError = true
+            isErrorRecoverySuppressed = false
+            runCatching { controller.stop() }
+
+            pendingResumePositionMs = 0L
+            lastRecoveryStartPositionMs = 0L
+            _progress.update { it.copy(positionMs = 0L, durationMs = curTrack.durationMs) }
+            _state.update {
+                it.copy(
+                    isPlaying = false,
+                    isBuffering = true,
+                    positionMs = 0L,
+                    durationMs = curTrack.durationMs
+                )
+            }
+            emitMessage("检测到离线文件为试听片段（${previewSec}s），正在清理并切换在线完整音源…")
+
+            recoveryDelayJob?.cancel()
+            resolveJob?.cancel()
+            recoveryDelayJob = scope.launch {
+                withContext(Dispatchers.IO + NonCancellable) {
+                    downloadManager.deleteDownload(curTrack.id)
+                    if (!offlineFilePath.isNullOrBlank()) {
+                        runCatching { File(offlineFilePath).delete() }
+                    }
+                }
+                delay(150L)
+                if (!isActive) return@launch
+                val liveIdx = _state.value.queue.indexOfFirst { it.id == curTrack.id }
+                if (liveIdx < 0 || _state.value.currentTrack?.id != curTrack.id) {
+                    isAwaitingMediaLoad = false
+                    isRecoveringError = false
+                    _state.update { it.copy(isBuffering = false, isPlaying = false) }
+                    clearFgsHandoffGuard(refreshNotification = true)
+                    return@launch
+                }
+                loadAndPlayIndex(
+                    index = liveIdx,
+                    preferredSourceId = null,
+                    isRuntimeFallbackRetry = false,
+                    resumePositionMs = 0L,
+                    bypassOfflineCache = true
+                )
+            }
+            return true
         }
 
         Log.w(
@@ -2783,6 +2934,26 @@ class PlayerController(
         excludedTrackIds = excludedTrackIds
     ).getOrNull()
 
+    private suspend fun resolveValidatedCachedFilePath(track: Track): String? {
+        if (track.isLocal) return null
+        val path = track.cachedFilePath?.takeIf { it.isNotBlank() } ?: return null
+        return withContext(Dispatchers.IO) {
+            val file = File(path)
+            if (!file.isFile || file.length() <= 1024L) {
+                return@withContext null
+            }
+            if (PlaybackRecoveryPolicy.isSuspectedPreviewLocalFile(file, track.durationMs)) {
+                Log.w(
+                    TAG,
+                    "Deleting suspected preview cachedFilePath for ${track.title}: ${file.name} (${file.length()} bytes)"
+                )
+                runCatching { file.delete() }
+                return@withContext null
+            }
+            file.absolutePath
+        }
+    }
+
     private suspend fun resolveTrackToPreparedItemResult(
         track: Track,
         qualityOverride: AudioQuality?,
@@ -2806,10 +2977,8 @@ class PlayerController(
                 )
             )
         }
-        val cachedPath = downloadManager.getLocalCachedPath(track.id)
-            ?: track.cachedFilePath?.let { path ->
-                withContext(Dispatchers.IO) { path.takeIf { File(it).exists() } }
-            }
+        val cachedPath = downloadManager.getLocalCachedPath(track.id, track.durationMs)
+            ?: resolveValidatedCachedFilePath(track)
         if (!cachedPath.isNullOrBlank()) {
             val item = buildMediaItem(track, Uri.fromFile(File(cachedPath)), cacheKey = null)
             return Result.success(
@@ -2856,6 +3025,9 @@ class PlayerController(
             quality = resolved.quality,
             sourceRevision = resolved.sourceRevision
         )
+        withContext(Dispatchers.IO) {
+            mediaCacheManager.evictIfSuspectedPreview(cacheKey, track.durationMs)
+        }
         val item = buildMediaItem(track, Uri.parse(resolved.url), cacheKey = cacheKey)
         return Result.success(
             PreloadedNextItem(
@@ -2983,10 +3155,8 @@ class PlayerController(
 
             // 2. Offline-first check: downloaded file (bypassed on explicit online source switch or runtime error fallback)
             if (!isRuntimeFallbackRetry && !bypassOfflineCache) {
-                val cachedPath = downloadManager.getLocalCachedPath(activeTrack.id)
-                    ?: activeTrack.cachedFilePath?.let { path ->
-                        withContext(Dispatchers.IO) { path.takeIf { File(it).exists() } }
-                    }
+                val cachedPath = downloadManager.getLocalCachedPath(activeTrack.id, activeTrack.durationMs)
+                    ?: resolveValidatedCachedFilePath(activeTrack)
                 if (!cachedPath.isNullOrBlank()) {
                     startPlaybackOnMedia3(
                         requestId = requestId,
@@ -3261,6 +3431,15 @@ class PlayerController(
         }
         if (requestId != playbackRequestId || activeExpectedMediaId != track.id) {
             return
+        }
+
+        if (!cacheKey.isNullOrBlank()) {
+            withContext(Dispatchers.IO) {
+                mediaCacheManager.evictIfSuspectedPreview(cacheKey, track.durationMs)
+            }
+            if (requestId != playbackRequestId || activeExpectedMediaId != track.id) {
+                return
+            }
         }
 
         val mediaItem = buildMediaItem(track, mediaUri, cacheKey)

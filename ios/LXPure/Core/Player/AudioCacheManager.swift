@@ -51,26 +51,37 @@ final class AudioCacheManager: @unchecked Sendable {
             .replacingOccurrences(of: ":", with: "_")
     }
 
-    func cachedFileURL(for cacheKey: String) -> URL? {
+    func cachedFileURL(for cacheKey: String, expectedDurationMs: Int64 = 0) -> URL? {
         ioQueue.sync {
-            findCachedFileOnIOQueue(for: cacheKey)
+            findCachedFileOnIOQueue(for: cacheKey, expectedDurationMs: expectedDurationMs)
         }
     }
 
-    func cachedFileURLAsync(for cacheKey: String) async -> URL? {
+    func cachedFileURLAsync(for cacheKey: String, expectedDurationMs: Int64 = 0) async -> URL? {
         await withCheckedContinuation { continuation in
             ioQueue.async {
-                continuation.resume(returning: self.findCachedFileOnIOQueue(for: cacheKey))
+                continuation.resume(
+                    returning: self.findCachedFileOnIOQueue(
+                        for: cacheKey,
+                        expectedDurationMs: expectedDurationMs
+                    )
+                )
             }
         }
     }
 
-    func firstCachedFileAsync(for keys: [String]) async -> (index: Int, url: URL)? {
+    func firstCachedFileAsync(
+        for keys: [String],
+        expectedDurationMs: Int64 = 0
+    ) async -> (index: Int, url: URL)? {
         guard !keys.isEmpty else { return nil }
         return await withCheckedContinuation { continuation in
             ioQueue.async {
                 for (index, key) in keys.enumerated() {
-                    if let url = self.findCachedFileOnIOQueue(for: key) {
+                    if let url = self.findCachedFileOnIOQueue(
+                        for: key,
+                        expectedDurationMs: expectedDurationMs
+                    ) {
                         continuation.resume(returning: (index, url))
                         return
                     }
@@ -80,13 +91,23 @@ final class AudioCacheManager: @unchecked Sendable {
         }
     }
 
-    private func findCachedFileOnIOQueue(for cacheKey: String) -> URL? {
+    private func findCachedFileOnIOQueue(
+        for cacheKey: String,
+        expectedDurationMs: Int64 = 0
+    ) -> URL? {
         for ext in Self.supportedExtensions {
             let url = cacheDir.appendingPathComponent("\(cacheKey).\(ext)")
             if FileManager.default.fileExists(atPath: url.path),
                let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
                let size = attrs[.size] as? Int64,
                size > 4096 {
+                if PlaybackRecoveryPolicy.isSuspectedPreviewLocalFile(
+                    at: url,
+                    expectedDurationMs: expectedDurationMs
+                ) {
+                    try? FileManager.default.removeItem(at: url)
+                    continue
+                }
                 // Touch modification date for LRU freshness
                 try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: url.path)
                 return url
@@ -95,7 +116,12 @@ final class AudioCacheManager: @unchecked Sendable {
         return nil
     }
 
-    func cacheInBackground(remoteUrlString: String, cacheKey: String, quality: AudioQuality) {
+    func cacheInBackground(
+        remoteUrlString: String,
+        cacheKey: String,
+        quality: AudioQuality,
+        expectedDurationMs: Int64 = 0
+    ) {
         guard let remoteUrl = LxJsRuntime.parseLenientURL(remoteUrlString) else { return }
 
         lock.lock()
@@ -105,7 +131,12 @@ final class AudioCacheManager: @unchecked Sendable {
 
         ioQueue.async { [weak self] in
             guard let self else { return }
-            if self.findCachedFileOnIOQueue(for: cacheKey) != nil { return }
+            if self.findCachedFileOnIOQueue(
+                for: cacheKey,
+                expectedDurationMs: expectedDurationMs
+            ) != nil {
+                return
+            }
 
             var req = URLRequest(url: remoteUrl)
             req.setValue(
@@ -169,6 +200,12 @@ final class AudioCacheManager: @unchecked Sendable {
                     return
                 }
                 if httpResp.expectedContentLength > 0 && fileSize < httpResp.expectedContentLength {
+                    return
+                }
+                if PlaybackRecoveryPolicy.isSuspectedPreviewLocalFile(
+                    at: tempUrl,
+                    expectedDurationMs: expectedDurationMs
+                ) {
                     return
                 }
 

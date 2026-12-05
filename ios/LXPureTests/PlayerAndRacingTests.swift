@@ -2787,4 +2787,657 @@ final class PlayerAndRacingTests: XCTestCase {
         XCTAssertEqual(opaqueWinner.sourceId, previewSource.id)
         XCTAssertEqual(opaqueWinner.url, "https://mock.binprobe.test/wildcard-unknown.m4a")
     }
+
+    // MARK: - Truncated Mid-Song EOF & Offline Download Preview Protection
+
+    private static func writeUInt16LE(_ value: UInt16, into bytes: inout [UInt8], at offset: Int) {
+        let b0: UInt16 = value & 0xFF
+        let s1: UInt16 = value >> 8
+        let b1: UInt16 = s1 & 0xFF
+        bytes[offset] = UInt8(b0)
+        bytes[offset + 1] = UInt8(b1)
+    }
+
+    private static func writeUInt32LE(_ value: UInt32, into bytes: inout [UInt8], at offset: Int) {
+        let b0: UInt32 = value & 0xFF
+        let s1: UInt32 = value >> 8
+        let b1: UInt32 = s1 & 0xFF
+        let s2: UInt32 = value >> 16
+        let b2: UInt32 = s2 & 0xFF
+        let s3: UInt32 = value >> 24
+        let b3: UInt32 = s3 & 0xFF
+        bytes[offset] = UInt8(b0)
+        bytes[offset + 1] = UInt8(b1)
+        bytes[offset + 2] = UInt8(b2)
+        bytes[offset + 3] = UInt8(b3)
+    }
+
+    private static func makeSilentPcm16MonoWav(sampleRateHz: UInt32, durationSeconds: Int) -> Data {
+        let bytesPerSample: UInt32 = 2
+        let byteRate: UInt32 = sampleRateHz * bytesPerSample
+        let dataSize: UInt32 = byteRate * UInt32(durationSeconds)
+        let riffSize: UInt32 = 36 + dataSize
+        let totalSize: Int = 44 + Int(dataSize)
+        var bytes = [UInt8](repeating: 0, count: totalSize)
+        // "RIFF"
+        bytes[0] = 0x52; bytes[1] = 0x49; bytes[2] = 0x46; bytes[3] = 0x46
+        writeUInt32LE(riffSize, into: &bytes, at: 4)
+        // "WAVE"
+        bytes[8] = 0x57; bytes[9] = 0x41; bytes[10] = 0x56; bytes[11] = 0x45
+        // "fmt "
+        bytes[12] = 0x66; bytes[13] = 0x6D; bytes[14] = 0x74; bytes[15] = 0x20
+        writeUInt32LE(16, into: &bytes, at: 16)
+        writeUInt16LE(1, into: &bytes, at: 20)
+        writeUInt16LE(1, into: &bytes, at: 22)
+        writeUInt32LE(sampleRateHz, into: &bytes, at: 24)
+        writeUInt32LE(byteRate, into: &bytes, at: 28)
+        writeUInt16LE(2, into: &bytes, at: 32)
+        writeUInt16LE(16, into: &bytes, at: 34)
+        // "data"
+        bytes[36] = 0x64; bytes[37] = 0x61; bytes[38] = 0x74; bytes[39] = 0x61
+        writeUInt32LE(dataSize, into: &bytes, at: 40)
+        return Data(bytes)
+    }
+
+    private static func makePaddedFlacSample(
+        sampleRateHz: Int,
+        totalSamples: Int64,
+        totalLength: Int = 8_192
+    ) -> Data {
+        let size = max(42, totalLength)
+        var bytes = [UInt8](repeating: 0, count: size)
+        bytes[0] = 0x66; bytes[1] = 0x4C; bytes[2] = 0x61; bytes[3] = 0x43
+        bytes[4] = 0x00; bytes[5] = 0x00; bytes[6] = 0x00; bytes[7] = 0x22
+        bytes[8] = 0x10; bytes[9] = 0x00; bytes[10] = 0x10; bytes[11] = 0x00
+
+        let srShift12: Int = sampleRateHz >> 12
+        let srByte18: Int = srShift12 & 0xFF
+        bytes[18] = UInt8(srByte18)
+
+        let srShift4: Int = sampleRateHz >> 4
+        let srByte19: Int = srShift4 & 0xFF
+        bytes[19] = UInt8(srByte19)
+
+        let srLow4: Int = sampleRateHz & 0x0F
+        let srHighNibble: Int = srLow4 << 4
+        let byte20Val: Int = srHighNibble | 0x02
+        bytes[20] = UInt8(byte20Val)
+
+        let tsShift32: Int64 = totalSamples >> 32
+        let tsTop4Int64: Int64 = tsShift32 & 0x0F
+        let tsTop4: Int = Int(tsTop4Int64)
+        let byte21Val: Int = 0xF0 | tsTop4
+        bytes[21] = UInt8(byte21Val)
+
+        let tsShift24: Int64 = totalSamples >> 24
+        let tsByte22: Int64 = tsShift24 & 0xFF
+        bytes[22] = UInt8(tsByte22)
+
+        let tsShift16: Int64 = totalSamples >> 16
+        let tsByte23: Int64 = tsShift16 & 0xFF
+        bytes[23] = UInt8(tsByte23)
+
+        let tsShift8: Int64 = totalSamples >> 8
+        let tsByte24: Int64 = tsShift8 & 0xFF
+        bytes[24] = UInt8(tsByte24)
+
+        let tsByte25: Int64 = totalSamples & 0xFF
+        bytes[25] = UInt8(tsByte25)
+
+        return Data(bytes)
+    }
+
+    @MainActor
+    func testPrematureTruncatedEofRecoversToBackupSourceWithoutAutoSkipping() async throws {
+        let fullFlac = Self.makePaddedFlacSample(sampleRateHz: 44_100, totalSamples: 4_410_000)
+        MockURLProtocol.configure { req in
+            let url = req.url?.absoluteString ?? ""
+            if url.contains("/eof-primary-api") {
+                return MockHttpStub(
+                    statusCode: 200,
+                    body: Data(#"{"url":"https://mock.eof.test/primary.flac"}"#.utf8),
+                    delaySeconds: 0.01
+                )
+            }
+            if url.contains("/eof-backup-api") {
+                return MockHttpStub(
+                    statusCode: 200,
+                    body: Data(#"{"url":"https://mock.eof.test/backup.flac"}"#.utf8),
+                    delaySeconds: 0.04
+                )
+            }
+            if url.contains("/primary.flac") || url.contains("/backup.flac") {
+                return MockHttpStub(
+                    statusCode: 206,
+                    headers: [
+                        "Content-Type": "audio/flac",
+                        "Content-Length": "\(fullFlac.count)",
+                        "Content-Range": "bytes 0-4095/12000000"
+                    ],
+                    body: fullFlac
+                )
+            }
+            return MockHttpStub(statusCode: 404, body: Data())
+        }
+
+        let env = try await makeTestEnvironment(autoSkipDelayNs: 5_000_000_000)
+        let player = env.player
+        defer { player.clearQueue() }
+
+        let primarySource = try await importAndWaitReady(
+            makeHttpScript(name: "EofPrimaryPriority0", requestUrlExpr: "'https://mock.eof.test/eof-primary-api'"),
+            into: env.userApi
+        )
+        let backupSource = try await importAndWaitReady(
+            makeHttpScript(name: "EofBackupPriority1", requestUrlExpr: "'https://mock.eof.test/eof-backup-api'"),
+            into: env.userApi
+        )
+
+        let track0 = Track(
+            id: "wy_eof_0",
+            title: "EOF Track 0",
+            artist: "Artist 0",
+            source: .wy,
+            songmid: "5001",
+            durationMs: 100_000,
+            qualities: [QualityInfo(type: "128k"), QualityInfo(type: "320k")]
+        )
+        let track1 = Track(
+            id: "wy_eof_1",
+            title: "EOF Track 1",
+            artist: "Artist 1",
+            source: .wy,
+            songmid: "5002",
+            durationMs: 100_000,
+            qualities: [QualityInfo(type: "128k"), QualityInfo(type: "320k")]
+        )
+
+        // Pre-seed valid 80s WAV cache for Primary #0 so AVPlayer stays stably loaded on local file://
+        let wav80s = Self.makeSilentPcm16MonoWav(sampleRateHz: 8_000, durationSeconds: 80)
+        let cacheDir = env.tempDir.appendingPathComponent("cache", isDirectory: true)
+        let primaryRev = UserApiManager.computeSourceRevision(for: primarySource)
+        let primaryKey = AudioCacheManager.cacheKey(
+            trackId: track0.id,
+            resolvedTrackId: track0.id,
+            sourceId: primarySource.id,
+            sourceRevision: primaryRev,
+            quality: .q320k
+        )
+        let primaryCacheUrl = cacheDir.appendingPathComponent("\(primaryKey).wav")
+        try wav80s.write(to: primaryCacheUrl)
+
+        var uiEvents: [PlayerUiEvent] = []
+        let bag = player.events.sink { uiEvents.append($0) }
+        defer { bag.cancel() }
+
+        player.playTracks([track0, track1], startIndex: 0)
+        let loadedPrimary = await waitUntilOnMain(timeoutSeconds: 6.0) {
+            player.state.activeStreamSourceId == primarySource.id &&
+                player.state.activeQualityBadge == "HQ · 缓存"
+        }
+        XCTAssertTrue(loadedPrimary)
+
+        // 1. Premature EOF at 30s / 80s MUST NOT auto-skip to track 1; MUST recover to Backup #1 at 30s
+        player.simulateItemDidPlayToEndForTesting(endedPositionMs: 30_000, playerDurationMs: 80_000)
+
+        let switchedToBackup = await waitUntilOnMain(timeoutSeconds: 8.0) {
+            player.state.activeStreamSourceId == backupSource.id &&
+                uiEvents.contains { $0.message == "音频流提前中断，正在自动切换备用音源续播…" }
+        }
+        XCTAssertTrue(switchedToBackup)
+        XCTAssertEqual(player.state.currentIndex, 0)
+        XCTAssertEqual(player.state.currentTrack?.id, track0.id)
+        XCTAssertEqual(player.state.positionMs, 30_000)
+        XCTAssertEqual(player.progress.positionMs, 30_000)
+
+        let primaryEvicted = await waitUntil(timeoutSeconds: 3.0) {
+            !FileManager.default.fileExists(atPath: primaryCacheUrl.path)
+        }
+        XCTAssertTrue(primaryEvicted)
+
+        // 2. Normal completion near end (79s / 80s) MUST auto-advance to track 1
+        player.clearQueue()
+        let backupRev = UserApiManager.computeSourceRevision(for: backupSource)
+        let backupKey = AudioCacheManager.cacheKey(
+            trackId: track0.id,
+            resolvedTrackId: track0.id,
+            sourceId: backupSource.id,
+            sourceRevision: backupRev,
+            quality: .q320k
+        )
+        try wav80s.write(to: cacheDir.appendingPathComponent("\(backupKey).wav"))
+        player.playTracks([track0, track1], startIndex: 0)
+        let loadedBackupCache = await waitUntilOnMain(timeoutSeconds: 6.0) {
+            player.state.activeStreamSourceId == backupSource.id &&
+                player.state.activeQualityBadge == "HQ · 缓存"
+        }
+        XCTAssertTrue(loadedBackupCache)
+
+        player.simulateItemDidPlayToEndForTesting(endedPositionMs: 79_000, playerDurationMs: 80_000)
+        let advancedToTrack1 = await waitUntilOnMain(timeoutSeconds: 5.0) {
+            player.state.currentIndex == 1 && player.state.currentTrack?.id == track1.id
+        }
+        XCTAssertTrue(advancedToTrack1)
+    }
+
+    @MainActor
+    func testSingleLoopExhaustedTruncatedEofStopsCleanlyWithoutInfiniteReplay() async throws {
+        MockURLProtocol.configure { _ in
+            MockHttpStub(statusCode: 404, body: Data())
+        }
+
+        let env = try await makeTestEnvironment(autoSkipDelayNs: 20_000_000)
+        let player = env.player
+        defer { player.clearQueue() }
+
+        let src = try await importAndWaitReady(
+            makeHttpScript(name: "SingleLoopEofSource", requestUrlExpr: "'https://mock.eofloop.test/api'"),
+            into: env.userApi
+        )
+
+        let track0 = Track(
+            id: "wy_singleloop_eof_0",
+            title: "SingleLoop Track 0",
+            artist: "Artist 0",
+            source: .wy,
+            songmid: "8001",
+            durationMs: 100_000,
+            qualities: [QualityInfo(type: "128k"), QualityInfo(type: "320k")]
+        )
+        let track1 = Track(
+            id: "wy_singleloop_eof_1",
+            title: "SingleLoop Track 1",
+            artist: "Artist 1",
+            source: .wy,
+            songmid: "8002",
+            durationMs: 100_000,
+            qualities: [QualityInfo(type: "128k"), QualityInfo(type: "320k")]
+        )
+
+        let wav80s = Self.makeSilentPcm16MonoWav(sampleRateHz: 8_000, durationSeconds: 80)
+        let cacheDir = env.tempDir.appendingPathComponent("cache", isDirectory: true)
+        let rev = UserApiManager.computeSourceRevision(for: src)
+        let key0 = AudioCacheManager.cacheKey(
+            trackId: track0.id,
+            resolvedTrackId: track0.id,
+            sourceId: src.id,
+            sourceRevision: rev,
+            quality: .q320k
+        )
+        let key1 = AudioCacheManager.cacheKey(
+            trackId: track1.id,
+            resolvedTrackId: track1.id,
+            sourceId: src.id,
+            sourceRevision: rev,
+            quality: .q320k
+        )
+        try wav80s.write(to: cacheDir.appendingPathComponent("\(key0).wav"))
+        try wav80s.write(to: cacheDir.appendingPathComponent("\(key1).wav"))
+
+        var uiEvents: [PlayerUiEvent] = []
+        let bag = player.events.sink { uiEvents.append($0) }
+        defer { bag.cancel() }
+
+        // Put player into .singleLoop mode (.listLoop -> .sequential -> .shuffle -> .singleLoop)
+        player.cycleRepeatMode()
+        player.cycleRepeatMode()
+        player.cycleRepeatMode()
+        XCTAssertEqual(player.state.repeatMode, .singleLoop)
+
+        // 1. Single-track queue in .singleLoop: exhausted truncated EOF must stop cleanly without infinite replay
+        player.playTracks([track0], startIndex: 0)
+        let loadedSingle = await waitUntilOnMain(timeoutSeconds: 6.0) {
+            player.state.activeStreamSourceId == src.id &&
+                player.state.activeQualityBadge == "HQ · 缓存"
+        }
+        XCTAssertTrue(loadedSingle)
+
+        let requestsBeforeSingle = MockURLProtocol.requestedURLs.count
+        player.setRuntimeRetryCountForTesting(PlaybackRecoveryPolicy.maxRuntimeRetries)
+        player.simulateItemDidPlayToEndForTesting(endedPositionMs: 30_000, playerDurationMs: 80_000)
+
+        let stoppedCleanly = await waitUntilOnMain(timeoutSeconds: 5.0) {
+            !player.state.isPlaying &&
+                !player.state.isBuffering &&
+                uiEvents.contains { $0.message == "《SingleLoop Track 0》暂无可用音源，已停止播放" }
+        }
+        XCTAssertTrue(stoppedCleanly)
+        try? await Task.sleep(nanoseconds: 150_000_000)
+        XCTAssertFalse(player.state.isPlaying)
+        XCTAssertFalse(player.state.isBuffering)
+        XCTAssertEqual(MockURLProtocol.requestedURLs.count, requestsBeforeSingle)
+
+        // 2. Two-track queue in .singleLoop: exhausted truncated EOF must auto-skip to track 1 instead of looping track 0
+        uiEvents.removeAll()
+        player.clearQueue()
+        player.playTracks([track0, track1], startIndex: 0)
+        let loadedMulti = await waitUntilOnMain(timeoutSeconds: 6.0) {
+            player.state.currentIndex == 0 &&
+                player.state.activeStreamSourceId == src.id &&
+                player.state.activeQualityBadge == "HQ · 缓存"
+        }
+        XCTAssertTrue(loadedMulti)
+
+        player.setRuntimeRetryCountForTesting(PlaybackRecoveryPolicy.maxRuntimeRetries)
+        player.simulateItemDidPlayToEndForTesting(endedPositionMs: 30_000, playerDurationMs: 80_000)
+
+        let skippedToTrack1 = await waitUntilOnMain(timeoutSeconds: 6.0) {
+            player.state.currentIndex == 1 &&
+                player.state.currentTrack?.id == track1.id &&
+                uiEvents.contains { $0.message == "《SingleLoop Track 0》暂无可用音源，已自动跳至下一首" }
+        }
+        XCTAssertTrue(skippedToTrack1)
+    }
+
+    @MainActor
+    func testDownloadManagerRejectsPreviewRetriesBackupAndSelfHealsLegacyOfflineFile() async throws {
+        let preview30sFlac = Self.makePaddedFlacSample(sampleRateHz: 44_100, totalSamples: 1_323_000, totalLength: 12_288)
+        let full274sFlac = Self.makePaddedFlacSample(sampleRateHz: 44_100, totalSamples: 12_081_636, totalLength: 16_384)
+        let opaqueProbeM4a = Data([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x4D, 0x34, 0x41, 0x20, 0x00, 0x00, 0x00, 0x00])
+
+        MockURLProtocol.configure { req in
+            let url = req.url?.absoluteString ?? ""
+            if url.contains("/dl-preview-api") {
+                return MockHttpStub(
+                    statusCode: 200,
+                    body: Data(#"{"url":"https://mock.dlguard.test/sneaky-preview.flac"}"#.utf8),
+                    delaySeconds: 0.01
+                )
+            }
+            if url.contains("/dl-backup-api") {
+                return MockHttpStub(
+                    statusCode: 200,
+                    body: Data(#"{"url":"https://mock.dlguard.test/healthy-full.flac"}"#.utf8),
+                    delaySeconds: 0.05
+                )
+            }
+            if url.contains("/sneaky-preview.flac") {
+                // Range probe returns wildcard opaque bytes to bypass Layer 1, while full GET delivers a 30s FLAC preview
+                if req.value(forHTTPHeaderField: "Range") != nil {
+                    return MockHttpStub(
+                        statusCode: 206,
+                        headers: [
+                            "Content-Type": "audio/mp4",
+                            "Content-Length": "\(opaqueProbeM4a.count)",
+                            "Content-Range": "bytes 0-4095/*"
+                        ],
+                        body: opaqueProbeM4a
+                    )
+                }
+                return MockHttpStub(
+                    statusCode: 200,
+                    headers: [
+                        "Content-Type": "audio/flac",
+                        "Content-Length": "\(preview30sFlac.count)"
+                    ],
+                    body: preview30sFlac
+                )
+            }
+            if url.contains("/healthy-full.flac") {
+                if req.value(forHTTPHeaderField: "Range") != nil {
+                    return MockHttpStub(
+                        statusCode: 206,
+                        headers: [
+                            "Content-Type": "audio/flac",
+                            "Content-Length": "\(full274sFlac.count)",
+                            "Content-Range": "bytes 0-4095/28500000"
+                        ],
+                        body: full274sFlac
+                    )
+                }
+                return MockHttpStub(
+                    statusCode: 200,
+                    headers: [
+                        "Content-Type": "audio/flac",
+                        "Content-Length": "\(full274sFlac.count)"
+                    ],
+                    body: full274sFlac
+                )
+            }
+            return MockHttpStub(statusCode: 404, body: Data())
+        }
+
+        let env = try await makeTestEnvironment()
+        defer { env.player.clearQueue() }
+
+        let dlDir = env.tempDir.appendingPathComponent("downloads_guard", isDirectory: true)
+        try FileManager.default.createDirectory(at: dlDir, withIntermediateDirectories: true)
+        let dm = DownloadManager(
+            libraryStore: env.libraryStore,
+            session: env.session,
+            userApiManager: env.userApi,
+            downloadDirectory: dlDir
+        )
+
+        let trackA = Track(
+            id: "wy_dl_273960_a",
+            title: "Download Guard A",
+            artist: "Tester",
+            source: .wy,
+            songmid: "6001",
+            durationMs: 273_960,
+            qualities: [QualityInfo(type: "flac")]
+        )
+
+        // 1. Read-time self-healing deletes legacy polluted 30s FLAC and removes stale record
+        let legacyPreviewName = "legacy_preview.flac"
+        let legacyPreviewUrl = dlDir.appendingPathComponent(legacyPreviewName)
+        try preview30sFlac.write(to: legacyPreviewUrl)
+        env.libraryStore.upsertDownload(DownloadRecord(
+            trackId: trackA.id,
+            track: trackA,
+            quality: .flac,
+            status: .completed,
+            progress: 1.0,
+            filePath: legacyPreviewName,
+            totalBytes: Int64(preview30sFlac.count),
+            errorMessage: nil,
+            updatedAt: 1_000
+        ))
+
+        let healedUrl = await dm.localCachedFileURL(for: trackA.id, expectedDurationMs: trackA.durationMs)
+        XCTAssertNil(healedUrl)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: legacyPreviewUrl.path))
+        XCTAssertNil(env.libraryStore.downloadRecord(for: trackA.id))
+
+        // Healthy full 274s offline FLAC remains intact
+        let legacyFullName = "legacy_full.flac"
+        let legacyFullUrl = dlDir.appendingPathComponent(legacyFullName)
+        try full274sFlac.write(to: legacyFullUrl)
+        env.libraryStore.upsertDownload(DownloadRecord(
+            trackId: trackA.id,
+            track: trackA,
+            quality: .flac,
+            status: .completed,
+            progress: 1.0,
+            filePath: legacyFullName,
+            totalBytes: Int64(full274sFlac.count),
+            errorMessage: nil,
+            updatedAt: 2_000
+        ))
+        let validOfflineUrl = await dm.localCachedFileURL(for: trackA.id, expectedDurationMs: trackA.durationMs)
+        XCTAssertEqual(validOfflineUrl?.lastPathComponent, legacyFullName)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: legacyFullUrl.path))
+        await dm.deleteDownload(trackId: trackA.id)
+
+        // 2. Write-time guard catches sneaky 30s preview, excludes Priority #0, retries Backup #1, and saves full FLAC
+        _ = try await importAndWaitReady(
+            makeHttpScript(name: "DlPreviewPriority0", requestUrlExpr: "'https://mock.dlguard.test/dl-preview-api'"),
+            into: env.userApi
+        )
+        let backupSrc = try await importAndWaitReady(
+            makeHttpScript(name: "DlBackupPriority1", requestUrlExpr: "'https://mock.dlguard.test/dl-backup-api'"),
+            into: env.userApi
+        )
+
+        let feedbackLog = SendableStringLog()
+        dm.enqueueDownload(track: trackA, preferredQuality: .flac) { msg in
+            feedbackLog.append(msg)
+        }
+
+        let completedWithBackup = await waitUntilOnMain(timeoutSeconds: 8.0) {
+            env.libraryStore.downloadRecord(for: trackA.id)?.status == .completed
+        }
+        XCTAssertTrue(completedWithBackup)
+        XCTAssertTrue(MockURLProtocol.requestedURLs.contains { $0.contains("/sneaky-preview.flac") })
+        XCTAssertTrue(MockURLProtocol.requestedURLs.contains { $0.contains("/healthy-full.flac") })
+        let savedUrl = await dm.localCachedFileURL(for: trackA.id, expectedDurationMs: trackA.durationMs)
+        XCTAssertNotNil(savedUrl)
+
+        // 3. When no healthy backup exists, write-time guard aborts and never saves the preview file
+        await env.userApi.toggleEnabled(id: backupSrc.id, enabled: false)
+        let trackB = Track(
+            id: "wy_dl_273960_b",
+            title: "Download Guard B",
+            artist: "Tester",
+            source: .wy,
+            songmid: "6002",
+            durationMs: 273_960,
+            qualities: [QualityInfo(type: "flac")]
+        )
+        dm.enqueueDownload(track: trackB, preferredQuality: .flac) { msg in
+            feedbackLog.append(msg)
+        }
+
+        let failedOnPreview = await waitUntilOnMain(timeoutSeconds: 8.0) {
+            env.libraryStore.downloadRecord(for: trackB.id)?.status == .failed
+        }
+        XCTAssertTrue(failedOnPreview)
+        XCTAssertEqual(
+            env.libraryStore.downloadRecord(for: trackB.id)?.errorMessage,
+            "获取到试听或截断音频，已放弃保存"
+        )
+        XCTAssertTrue(feedbackLog.values.contains { $0.contains("获取到试听或截断音频，已放弃保存") })
+        let rejectedUrl = await dm.localCachedFileURL(for: trackB.id, expectedDurationMs: trackB.durationMs)
+        XCTAssertNil(rejectedUrl)
+    }
+
+    @MainActor
+    func testOpaqueOfflinePreviewRuntimeSelfHealingOnlineVsOfflineAndLocalExemption() async throws {
+        let fullFlac = Self.makePaddedFlacSample(sampleRateHz: 44_100, totalSamples: 8_820_000)
+        MockURLProtocol.configure { req in
+            let url = req.url?.absoluteString ?? ""
+            if url.contains("/offline-heal-api") {
+                return MockHttpStub(
+                    statusCode: 200,
+                    body: Data(#"{"url":"https://mock.offheal.test/full.flac"}"#.utf8)
+                )
+            }
+            if url.contains("/full.flac") {
+                return MockHttpStub(
+                    statusCode: 206,
+                    headers: [
+                        "Content-Type": "audio/flac",
+                        "Content-Length": "\(fullFlac.count)",
+                        "Content-Range": "bytes 0-4095/24000000"
+                    ],
+                    body: fullFlac
+                )
+            }
+            return MockHttpStub(statusCode: 404, body: Data())
+        }
+
+        let env = try await makeTestEnvironment(isConnected: false, autoSkipDelayNs: 20_000_000)
+        defer { env.player.clearQueue() }
+        let onlineSource = try await importAndWaitReady(
+            makeHttpScript(name: "OnlineHealSource", requestUrlExpr: "'https://mock.offheal.test/offline-heal-api'"),
+            into: env.userApi
+        )
+
+        let dlDir = env.tempDir.appendingPathComponent("offline_runtime_heal", isDirectory: true)
+        try FileManager.default.createDirectory(at: dlDir, withIntermediateDirectories: true)
+        let dm = DownloadManager(
+            libraryStore: env.libraryStore,
+            session: env.session,
+            userApiManager: env.userApi,
+            downloadDirectory: dlDir
+        )
+        let sessionStore = PlaybackSessionStore(
+            baseDirectory: env.tempDir.appendingPathComponent("offline_heal_session", isDirectory: true)
+        )
+        let player = PlayerController(
+            networkAdvisor: env.advisor,
+            audioCacheManager: env.audioCache,
+            settingsStore: env.settingsStore,
+            libraryStore: env.libraryStore,
+            playbackSessionStore: sessionStore,
+            userApiManager: env.userApi,
+            musicAggregator: MusicAggregator(session: env.session),
+            downloadManager: dm,
+            autoSkipDelayNs: 20_000_000
+        )
+        defer { player.clearQueue() }
+
+        // Real 30s PCM WAV (~1.32 MB > 1.1 MB byte floor for 200s track) passes read-time check
+        // and exercises runtime Layer 2 self-healing for opaque app-downloaded offline files.
+        let wav30s = Self.makeSilentPcm16MonoWav(sampleRateHz: 22_050, durationSeconds: 30)
+        let offlineTrack = Track(
+            id: "wy_offline_opaque_200s",
+            title: "Opaque Offline Track",
+            artist: "Tester",
+            source: .wy,
+            songmid: "7001",
+            durationMs: 200_000,
+            qualities: [QualityInfo(type: "flac")]
+        )
+        let offlineFileName = "opaque_offline_preview.wav"
+        let offlineFileUrl = dlDir.appendingPathComponent(offlineFileName)
+        try wav30s.write(to: offlineFileUrl)
+        env.libraryStore.upsertDownload(DownloadRecord(
+            trackId: offlineTrack.id,
+            track: offlineTrack,
+            quality: .flac,
+            status: .completed,
+            progress: 1.0,
+            filePath: offlineFileName,
+            totalBytes: Int64(wav30s.count),
+            errorMessage: nil,
+            updatedAt: 5_000
+        ))
+
+        var uiEvents: [PlayerUiEvent] = []
+        let bag = player.events.sink { uiEvents.append($0) }
+        defer { bag.cancel() }
+
+        // 1. When offline, opaque preview offline file MUST NOT be deleted or interrupted
+        player.playTracks([offlineTrack], startIndex: 0)
+        let loadedOffline = await waitUntilOnMain(timeoutSeconds: 6.0) {
+            player.state.activeQualityBadge == "离线"
+        }
+        XCTAssertTrue(loadedOffline)
+        XCTAssertFalse(player.simulateDecodedDurationForTesting(actualDurationMs: 30_000))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: offlineFileUrl.path))
+        XCTAssertEqual(env.libraryStore.downloadRecord(for: offlineTrack.id)?.status, .completed)
+
+        // 2. When online with a ready source, runtime self-healing purges the polluted file & switches online
+        env.advisor.simulateConnectivityChangeForTesting(isConnected: true)
+        _ = player.simulateDecodedDurationForTesting(actualDurationMs: 30_000)
+
+        let healedToOnline = await waitUntilOnMain(timeoutSeconds: 8.0) {
+            player.state.activeStreamSourceId == onlineSource.id &&
+                env.libraryStore.downloadRecord(for: offlineTrack.id) == nil &&
+                uiEvents.contains { $0.message == "检测到离线文件为试听片段（30s），正在清理并切换在线完整音源…" }
+        }
+        XCTAssertTrue(healedToOnline)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: offlineFileUrl.path))
+
+        // 3. User's own imported local file (track.isLocal == true) is ALWAYS exempt
+        let userLocalUrl = env.tempDir.appendingPathComponent("user_local_clip.wav")
+        try wav30s.write(to: userLocalUrl)
+        let localTrack = Track(
+            id: "local_user_200s",
+            title: "User Local Track",
+            artist: "Local Artist",
+            source: .local,
+            durationMs: 200_000,
+            localUri: userLocalUrl.path
+        )
+        player.playTracks([localTrack], startIndex: 0)
+        let loadedLocal = await waitUntilOnMain(timeoutSeconds: 6.0) {
+            player.state.activeQualityBadge == "LOCAL"
+        }
+        XCTAssertTrue(loadedLocal)
+        XCTAssertFalse(player.simulateDecodedDurationForTesting(actualDurationMs: 30_000))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: userLocalUrl.path))
+    }
 }

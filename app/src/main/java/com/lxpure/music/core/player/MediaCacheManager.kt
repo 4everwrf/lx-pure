@@ -5,7 +5,9 @@ import androidx.annotation.OptIn
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.database.StandaloneDatabaseProvider
 import androidx.media3.datasource.DataSource
+import androidx.media3.datasource.cache.Cache as Media3Cache
 import androidx.media3.datasource.cache.CacheDataSource
+import androidx.media3.datasource.cache.ContentMetadata
 import androidx.media3.datasource.cache.LeastRecentlyUsedCacheEvictor
 import androidx.media3.datasource.cache.SimpleCache
 import coil.ImageLoader
@@ -27,6 +29,65 @@ class MediaCacheManager(
     companion object {
         const val MAX_AUDIO_CACHE_BYTES: Long = 300L * 1024L * 1024L // 300 MB disk LRU
         const val MAX_IMAGE_DISK_CACHE_BYTES: Long = 64L * 1024L * 1024L // 64 MB image LRU
+
+        /**
+         * Inspects an existing Media3 [Media3Cache] entry before ExoPlayer opens it and evicts it
+         * if the cached upstream content metadata / offset-0 binary header indicates a VIP preview
+         * or truncated clip. Uses only authoritative upstream [ContentMetadata.getContentLength]
+         * (never partial cached bytes) so partially-buffered full tracks are never falsely evicted.
+         */
+        @OptIn(UnstableApi::class)
+        internal fun evictIfSuspectedPreviewFromCache(
+            cache: Media3Cache,
+            cacheKey: String?,
+            expectedDurationMs: Long
+        ): Boolean {
+            if (cacheKey.isNullOrBlank() ||
+                expectedDurationMs < PlaybackRecoveryPolicy.MIN_EXPECTED_DURATION_FOR_PREVIEW_CHECK_MS
+            ) {
+                return false
+            }
+            return runCatching {
+                val contentLength = ContentMetadata.getContentLength(cache.getContentMetadata(cacheKey))
+                    .takeIf { it > 0L }
+                val firstSpan = cache.getCachedSpans(cacheKey)
+                    .firstOrNull { it.isCached && it.position == 0L && it.file != null }
+                val spanFile = firstSpan?.file
+                val headerBytes = if (spanFile != null && spanFile.isFile) {
+                    runCatching {
+                        val maxRead = minOf(spanFile.length(), PlaybackRecoveryPolicy.STREAM_PROBE_RANGE_BYTES.toLong())
+                            .coerceAtLeast(0L)
+                            .toInt()
+                        if (maxRead <= 0) {
+                            ByteArray(0)
+                        } else {
+                            val buf = ByteArray(maxRead)
+                            spanFile.inputStream().use { input ->
+                                var offset = 0
+                                while (offset < maxRead) {
+                                    val read = input.read(buf, offset, maxRead - offset)
+                                    if (read <= 0) break
+                                    offset += read
+                                }
+                                if (offset == maxRead) buf else buf.copyOf(offset)
+                            }
+                        }
+                    }.getOrDefault(ByteArray(0))
+                } else {
+                    ByteArray(0)
+                }
+                if (headerBytes.isEmpty() && contentLength == null) {
+                    return@runCatching false
+                }
+                val inspection = PlaybackRecoveryPolicy.inspectAudioHeader(headerBytes, contentLength)
+                if (PlaybackRecoveryPolicy.isSuspectedPreviewProbeResult(expectedDurationMs, contentLength, inspection)) {
+                    cache.removeResource(cacheKey)
+                    true
+                } else {
+                    false
+                }
+            }.getOrDefault(false)
+        }
     }
 
     private val appContext = context.applicationContext
@@ -66,6 +127,25 @@ class MediaCacheManager(
         runCatching {
             getAudioCache().removeResource(cacheKey)
         }
+    }
+
+    /**
+     * Inspects an existing SimpleCache entry before ExoPlayer opens it and evicts it if the cached
+     * upstream content metadata / offset-0 binary header indicates a VIP preview or truncated clip.
+     */
+    fun evictIfSuspectedPreview(cacheKey: String?, expectedDurationMs: Long): Boolean {
+        if (cacheKey.isNullOrBlank() ||
+            expectedDurationMs < PlaybackRecoveryPolicy.MIN_EXPECTED_DURATION_FOR_PREVIEW_CHECK_MS
+        ) {
+            return false
+        }
+        return runCatching {
+            evictIfSuspectedPreviewFromCache(
+                cache = getAudioCache(),
+                cacheKey = cacheKey,
+                expectedDurationMs = expectedDurationMs
+            )
+        }.getOrDefault(false)
     }
 
     suspend fun calculateTotalCacheBytes(): Long = withContext(Dispatchers.IO) {

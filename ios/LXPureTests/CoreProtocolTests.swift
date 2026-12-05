@@ -2756,6 +2756,711 @@ final class CoreProtocolTests: XCTestCase {
         XCTAssertEqual(fakeSyncInspection.container, .unknown)
         XCTAssertNil(fakeSyncInspection.durationMs)
     }
+
+    func testPrematureTruncatedEofPolicy() {
+        XCTAssertEqual(PlaybackRecoveryPolicy.minDurationForTruncatedEofCheckMs, 60_000)
+        XCTAssertEqual(PlaybackRecoveryPolicy.minRemainingForTruncatedEofMs, 20_000)
+        XCTAssertEqual(PlaybackRecoveryPolicy.truncatedEofCompletionRatioThreshold, 0.85, accuracy: 0.0001)
+
+        // True truncated mid-song EOF cases
+        XCTAssertTrue(
+            PlaybackRecoveryPolicy.isPrematureTruncatedEof(
+                expectedDurationMs: 240_000,
+                playerDurationMs: 240_000,
+                endedPositionMs: 55_000,
+                isLocalOrOfflineTrack: false
+            )
+        )
+        XCTAssertTrue(
+            PlaybackRecoveryPolicy.isPrematureTruncatedEof(
+                expectedDurationMs: 240_000,
+                playerDurationMs: 240_000,
+                endedPositionMs: 0,
+                isLocalOrOfflineTrack: false
+            )
+        )
+        XCTAssertTrue(
+            PlaybackRecoveryPolicy.isPrematureTruncatedEof(
+                expectedDurationMs: 240_000,
+                playerDurationMs: 240_000,
+                endedPositionMs: -500,
+                isLocalOrOfflineTrack: false
+            )
+        )
+
+        // Exact 85% completion ratio boundary on 240s track: Int64(240_000 * 0.85) == 204_000
+        XCTAssertTrue(
+            PlaybackRecoveryPolicy.isPrematureTruncatedEof(
+                expectedDurationMs: 240_000,
+                playerDurationMs: 240_000,
+                endedPositionMs: 203_999,
+                isLocalOrOfflineTrack: false
+            )
+        )
+        XCTAssertFalse(
+            PlaybackRecoveryPolicy.isPrematureTruncatedEof(
+                expectedDurationMs: 240_000,
+                playerDurationMs: 240_000,
+                endedPositionMs: 204_000,
+                isLocalOrOfflineTrack: false
+            )
+        )
+        XCTAssertFalse(
+            PlaybackRecoveryPolicy.isPrematureTruncatedEof(
+                expectedDurationMs: 240_000,
+                playerDurationMs: 240_000,
+                endedPositionMs: 220_000,
+                isLocalOrOfflineTrack: false
+            )
+        )
+
+        // Exact 20s remaining boundary on 100s track (85% = 85_000ms, remaining >= 20_000ms -> <= 80_000ms)
+        XCTAssertTrue(
+            PlaybackRecoveryPolicy.isPrematureTruncatedEof(
+                expectedDurationMs: 100_000,
+                playerDurationMs: 100_000,
+                endedPositionMs: 80_000,
+                isLocalOrOfflineTrack: false
+            )
+        )
+        XCTAssertFalse(
+            PlaybackRecoveryPolicy.isPrematureTruncatedEof(
+                expectedDurationMs: 100_000,
+                playerDurationMs: 100_000,
+                endedPositionMs: 80_001,
+                isLocalOrOfflineTrack: false
+            )
+        )
+
+        // Single-sided known durations (player-only or expected-only)
+        XCTAssertTrue(
+            PlaybackRecoveryPolicy.isPrematureTruncatedEof(
+                expectedDurationMs: 0,
+                playerDurationMs: 240_000,
+                endedPositionMs: 55_000,
+                isLocalOrOfflineTrack: false
+            )
+        )
+        XCTAssertTrue(
+            PlaybackRecoveryPolicy.isPrematureTruncatedEof(
+                expectedDurationMs: 240_000,
+                playerDurationMs: 0,
+                endedPositionMs: 55_000,
+                isLocalOrOfflineTrack: false
+            )
+        )
+        XCTAssertFalse(
+            PlaybackRecoveryPolicy.isPrematureTruncatedEof(
+                expectedDurationMs: 0,
+                playerDurationMs: 0,
+                endedPositionMs: 55_000,
+                isLocalOrOfflineTrack: false
+            )
+        )
+
+        // False-positive guards: VBR MP3 overestimate, shorter radio edit, short track (< 60s), local/offline
+        XCTAssertFalse(
+            PlaybackRecoveryPolicy.isPrematureTruncatedEof(
+                expectedDurationMs: 230_000,
+                playerDurationMs: 300_000,
+                endedPositionMs: 228_000,
+                isLocalOrOfflineTrack: false
+            )
+        )
+        XCTAssertFalse(
+            PlaybackRecoveryPolicy.isPrematureTruncatedEof(
+                expectedDurationMs: 240_000,
+                playerDurationMs: 195_000,
+                endedPositionMs: 193_000,
+                isLocalOrOfflineTrack: false
+            )
+        )
+        XCTAssertFalse(
+            PlaybackRecoveryPolicy.isPrematureTruncatedEof(
+                expectedDurationMs: 59_999,
+                playerDurationMs: 59_999,
+                endedPositionMs: 10_000,
+                isLocalOrOfflineTrack: false
+            )
+        )
+        XCTAssertTrue(
+            PlaybackRecoveryPolicy.isPrematureTruncatedEof(
+                expectedDurationMs: 60_000,
+                playerDurationMs: 60_000,
+                endedPositionMs: 40_000,
+                isLocalOrOfflineTrack: false
+            )
+        )
+        XCTAssertFalse(
+            PlaybackRecoveryPolicy.isPrematureTruncatedEof(
+                expectedDurationMs: 240_000,
+                playerDurationMs: 240_000,
+                endedPositionMs: 55_000,
+                isLocalOrOfflineTrack: true
+            )
+        )
+    }
+
+    func testAudioCacheManagerSelfHealsLegacyPreviewFilesOnDisk() async throws {
+        func buildPaddedFlac(sampleRateHz: Int, totalSamples: Int64, totalLength: Int = 8_192) -> Data {
+            let size = max(42, totalLength)
+            var bytes = [UInt8](repeating: 0, count: size)
+            bytes[0] = 0x66
+            bytes[1] = 0x4C
+            bytes[2] = 0x61
+            bytes[3] = 0x43
+            bytes[4] = 0x00
+            bytes[5] = 0x00
+            bytes[6] = 0x00
+            bytes[7] = 0x22
+            bytes[8] = 0x10
+            bytes[9] = 0x00
+            bytes[10] = 0x10
+            bytes[11] = 0x00
+
+            let srShift12: Int = sampleRateHz >> 12
+            let srByte18: Int = srShift12 & 0xFF
+            bytes[18] = UInt8(srByte18)
+
+            let srShift4: Int = sampleRateHz >> 4
+            let srByte19: Int = srShift4 & 0xFF
+            bytes[19] = UInt8(srByte19)
+
+            let srLow4: Int = sampleRateHz & 0x0F
+            let srHighNibble: Int = srLow4 << 4
+            let byte20Val: Int = srHighNibble | 0x02
+            bytes[20] = UInt8(byte20Val)
+
+            let tsShift32: Int64 = totalSamples >> 32
+            let tsTop4Int64: Int64 = tsShift32 & 0x0F
+            let tsTop4: Int = Int(tsTop4Int64)
+            let byte21Val: Int = 0xF0 | tsTop4
+            bytes[21] = UInt8(byte21Val)
+
+            let tsShift24: Int64 = totalSamples >> 24
+            let tsByte22: Int64 = tsShift24 & 0xFF
+            bytes[22] = UInt8(tsByte22)
+
+            let tsShift16: Int64 = totalSamples >> 16
+            let tsByte23: Int64 = tsShift16 & 0xFF
+            bytes[23] = UInt8(tsByte23)
+
+            let tsShift8: Int64 = totalSamples >> 8
+            let tsByte24: Int64 = tsShift8 & 0xFF
+            bytes[24] = UInt8(tsByte24)
+
+            let tsByte25: Int64 = totalSamples & 0xFF
+            bytes[25] = UInt8(tsByte25)
+
+            return Data(bytes)
+        }
+
+        func buildPaddedMp3Info(totalFrames: UInt32, totalLength: Int = 8_192) -> Data {
+            let size = max(417, totalLength)
+            var bytes = [UInt8](repeating: 0, count: size)
+            bytes[0] = 0xFF
+            bytes[1] = 0xFB
+            bytes[2] = 0x90
+            bytes[3] = 0x00
+            let xingOffset = 36
+            bytes[xingOffset] = 0x49
+            bytes[xingOffset + 1] = 0x6E
+            bytes[xingOffset + 2] = 0x66
+            bytes[xingOffset + 3] = 0x6F
+            bytes[xingOffset + 7] = 0x01
+
+            let fShift24: UInt32 = totalFrames >> 24
+            let fByte0: UInt32 = fShift24 & 0xFF
+            bytes[xingOffset + 8] = UInt8(fByte0)
+
+            let fShift16: UInt32 = totalFrames >> 16
+            let fByte1: UInt32 = fShift16 & 0xFF
+            bytes[xingOffset + 9] = UInt8(fByte1)
+
+            let fShift8: UInt32 = totalFrames >> 8
+            let fByte2: UInt32 = fShift8 & 0xFF
+            bytes[xingOffset + 10] = UInt8(fByte2)
+
+            let fByte3: UInt32 = totalFrames & 0xFF
+            bytes[xingOffset + 11] = UInt8(fByte3)
+
+            return Data(bytes)
+        }
+
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("LXPureCacheSelfHeal_\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let cache = AudioCacheManager(session: .shared, cacheDirectory: tempDir)
+        let expectedFullMs: Int64 = 273_960
+
+        // 1. Write 30s FLAC preview and full 274s FLAC to disk
+        let previewFlacUrl = tempDir.appendingPathComponent("preview_key.flac")
+        let fullFlacUrl = tempDir.appendingPathComponent("full_key.flac")
+        let previewFlacData = buildPaddedFlac(sampleRateHz: 44_100, totalSamples: 1_323_000)
+        let fullFlacData = buildPaddedFlac(sampleRateHz: 44_100, totalSamples: 12_081_636)
+        try previewFlacData.write(to: previewFlacUrl)
+        try fullFlacData.write(to: fullFlacUrl)
+
+        XCTAssertTrue(
+            PlaybackRecoveryPolicy.isSuspectedPreviewLocalFile(
+                at: previewFlacUrl,
+                expectedDurationMs: expectedFullMs
+            )
+        )
+        XCTAssertFalse(
+            PlaybackRecoveryPolicy.isSuspectedPreviewLocalFile(
+                at: fullFlacUrl,
+                expectedDurationMs: expectedFullMs
+            )
+        )
+
+        // 2. Lookup on polluted preview_key returns nil AND physically removes the file from disk
+        let previewHit = await cache.cachedFileURLAsync(
+            for: "preview_key",
+            expectedDurationMs: expectedFullMs
+        )
+        XCTAssertNil(previewHit)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: previewFlacUrl.path))
+
+        // 3. Lookup on healthy full_key returns valid URL and keeps file intact
+        let fullHit = await cache.cachedFileURLAsync(
+            for: "full_key",
+            expectedDurationMs: expectedFullMs
+        )
+        XCTAssertEqual(fullHit?.lastPathComponent, "full_key.flac")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: fullFlacUrl.path))
+
+        // 4. Priority #0 MP3 30s preview + Priority #1 full FLAC -> purges key0 and returns index 1 (key1)
+        let key0 = "priority0_preview_mp3"
+        let key1 = "priority1_full_flac"
+        let key0Url = tempDir.appendingPathComponent("\(key0).mp3")
+        let key1Url = tempDir.appendingPathComponent("\(key1).flac")
+        let mp3Preview30s = buildPaddedMp3Info(totalFrames: 1_150)
+        try mp3Preview30s.write(to: key0Url)
+        try fullFlacData.write(to: key1Url)
+
+        let firstHit = await cache.firstCachedFileAsync(
+            for: [key0, key1],
+            expectedDurationMs: expectedFullMs
+        )
+        XCTAssertNotNil(firstHit)
+        XCTAssertEqual(firstHit?.index, 1)
+        XCTAssertEqual(firstHit?.url.lastPathComponent, "\(key1).flac")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: key0Url.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: key1Url.path))
+
+        // 5. Darwin directory, missing path, and empty file must safely return false (never misclassified or deleted)
+        XCTAssertFalse(
+            PlaybackRecoveryPolicy.isSuspectedPreviewLocalFile(
+                at: tempDir,
+                expectedDurationMs: expectedFullMs
+            )
+        )
+        let missingUrl = tempDir.appendingPathComponent("missing_file.flac")
+        XCTAssertFalse(
+            PlaybackRecoveryPolicy.isSuspectedPreviewLocalFile(
+                at: missingUrl,
+                expectedDurationMs: expectedFullMs
+            )
+        )
+        let emptyUrl = tempDir.appendingPathComponent("empty_file.flac")
+        try Data().write(to: emptyUrl)
+        XCTAssertFalse(
+            PlaybackRecoveryPolicy.isSuspectedPreviewLocalFile(
+                at: emptyUrl,
+                expectedDurationMs: expectedFullMs
+            )
+        )
+    }
+
+    func testAudioCacheManagerCacheInBackgroundRejectsPreviewAndSavesFullFlac() async throws {
+        func buildFlacPayload(sampleRateHz: Int, totalSamples: Int64, totalLength: Int = 8_192) -> Data {
+            let size = max(42, totalLength)
+            var bytes = [UInt8](repeating: 0, count: size)
+            bytes[0] = 0x66
+            bytes[1] = 0x4C
+            bytes[2] = 0x61
+            bytes[3] = 0x43
+            bytes[4] = 0x00
+            bytes[5] = 0x00
+            bytes[6] = 0x00
+            bytes[7] = 0x22
+            bytes[8] = 0x10
+            bytes[9] = 0x00
+            bytes[10] = 0x10
+            bytes[11] = 0x00
+
+            let srShift12: Int = sampleRateHz >> 12
+            let srByte18: Int = srShift12 & 0xFF
+            bytes[18] = UInt8(srByte18)
+
+            let srShift4: Int = sampleRateHz >> 4
+            let srByte19: Int = srShift4 & 0xFF
+            bytes[19] = UInt8(srByte19)
+
+            let srLow4: Int = sampleRateHz & 0x0F
+            let srHighNibble: Int = srLow4 << 4
+            let byte20Val: Int = srHighNibble | 0x02
+            bytes[20] = UInt8(byte20Val)
+
+            let tsShift32: Int64 = totalSamples >> 32
+            let tsTop4Int64: Int64 = tsShift32 & 0x0F
+            let tsTop4: Int = Int(tsTop4Int64)
+            let byte21Val: Int = 0xF0 | tsTop4
+            bytes[21] = UInt8(byte21Val)
+
+            let tsShift24: Int64 = totalSamples >> 24
+            let tsByte22: Int64 = tsShift24 & 0xFF
+            bytes[22] = UInt8(tsByte22)
+
+            let tsShift16: Int64 = totalSamples >> 16
+            let tsByte23: Int64 = tsShift16 & 0xFF
+            bytes[23] = UInt8(tsByte23)
+
+            let tsShift8: Int64 = totalSamples >> 8
+            let tsByte24: Int64 = tsShift8 & 0xFF
+            bytes[24] = UInt8(tsByte24)
+
+            let tsByte25: Int64 = totalSamples & 0xFF
+            bytes[25] = UInt8(tsByte25)
+
+            return Data(bytes)
+        }
+
+        let previewFlac = buildFlacPayload(sampleRateHz: 44_100, totalSamples: 1_323_000, totalLength: 12_288)
+        let fullFlac = buildFlacPayload(sampleRateHz: 44_100, totalSamples: 12_081_636, totalLength: 16_384)
+        let previewUrlStr = "https://mock.bgcache.test/preview-30s.flac"
+        let fullUrlStr = "https://mock.bgcache.test/full-274s.flac"
+
+        AudioCacheStubURLProtocol.configure(stubs: [
+            previewUrlStr: (
+                statusCode: 200,
+                headers: [
+                    "Content-Type": "audio/flac",
+                    "Content-Length": "\(previewFlac.count)"
+                ],
+                body: previewFlac
+            ),
+            fullUrlStr: (
+                statusCode: 200,
+                headers: [
+                    "Content-Type": "audio/flac",
+                    "Content-Length": "\(fullFlac.count)"
+                ],
+                body: fullFlac
+            )
+        ])
+        defer { AudioCacheStubURLProtocol.reset() }
+
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [AudioCacheStubURLProtocol.self]
+        cfg.timeoutIntervalForRequest = 5
+        cfg.timeoutIntervalForResource = 8
+        let session = URLSession(configuration: cfg)
+        defer { session.invalidateAndCancel() }
+
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("LXPureBgCacheGuard_\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let cache = AudioCacheManager(session: session, cacheDirectory: tempDir)
+        let expectedFullMs: Int64 = 273_960
+
+        // 1. Background caching of a 30s FLAC preview must be discarded at write time
+        cache.cacheInBackground(
+            remoteUrlString: previewUrlStr,
+            cacheKey: "bg_preview_key",
+            quality: .flac,
+            expectedDurationMs: expectedFullMs
+        )
+        let previewDeadline = Date().addingTimeInterval(5.0)
+        while Date() < previewDeadline && !AudioCacheStubURLProtocol.didComplete(url: previewUrlStr) {
+            try? await Task.sleep(nanoseconds: 15_000_000)
+        }
+        XCTAssertTrue(AudioCacheStubURLProtocol.didComplete(url: previewUrlStr))
+        try? await Task.sleep(nanoseconds: 150_000_000)
+
+        let previewPath = tempDir.appendingPathComponent("bg_preview_key.flac")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: previewPath.path))
+        let previewLookupWithoutDuration = await cache.cachedFileURLAsync(
+            for: "bg_preview_key",
+            expectedDurationMs: 0
+        )
+        XCTAssertNil(previewLookupWithoutDuration)
+
+        // 2. Background caching of a healthy full 274s FLAC must persist cleanly
+        cache.cacheInBackground(
+            remoteUrlString: fullUrlStr,
+            cacheKey: "bg_full_key",
+            quality: .flac,
+            expectedDurationMs: expectedFullMs
+        )
+        let fullPath = tempDir.appendingPathComponent("bg_full_key.flac")
+        let fullDeadline = Date().addingTimeInterval(5.0)
+        while Date() < fullDeadline && !FileManager.default.fileExists(atPath: fullPath.path) {
+            try? await Task.sleep(nanoseconds: 15_000_000)
+        }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: fullPath.path))
+        let fullHit = await cache.cachedFileURLAsync(
+            for: "bg_full_key",
+            expectedDurationMs: expectedFullMs
+        )
+        XCTAssertEqual(fullHit?.lastPathComponent, "bg_full_key.flac")
+    }
+
+    func testPreviewAndTruncatedEofAdversarialFuzzingNoTraps() throws {
+        // 1. Explicit Swift arithmetic overflow regression guards (Int64.max / Int64.min)
+        XCTAssertFalse(
+            PlaybackRecoveryPolicy.isSuspectedPreviewByByteSize(
+                expectedDurationMs: Int64.max,
+                totalBytes: 480_640
+            )
+        )
+        XCTAssertFalse(
+            PlaybackRecoveryPolicy.isSuspectedPreviewByByteSize(
+                expectedDurationMs: Int64.max,
+                totalBytes: Int64.max
+            )
+        )
+
+        var flac30sBytes = [UInt8](repeating: 0, count: 42)
+        flac30sBytes[0] = 0x66
+        flac30sBytes[1] = 0x4C
+        flac30sBytes[2] = 0x61
+        flac30sBytes[3] = 0x43
+        flac30sBytes[4] = 0x00
+        flac30sBytes[5] = 0x00
+        flac30sBytes[6] = 0x00
+        flac30sBytes[7] = 0x22
+        flac30sBytes[18] = 0x0A
+        flac30sBytes[19] = 0xC4
+        flac30sBytes[20] = 0x42
+        flac30sBytes[21] = 0xF0
+        flac30sBytes[22] = 0x00
+        flac30sBytes[23] = 0x14
+        flac30sBytes[24] = 0x2F
+        flac30sBytes[25] = 0xF8
+        let flacHugeBytesInsp = PlaybackRecoveryPolicy.inspectAudioHeader(
+            Data(flac30sBytes),
+            totalBytes: Int64.max
+        )
+        XCTAssertEqual(flacHugeBytesInsp.container, .flac)
+        XCTAssertEqual(flacHugeBytesInsp.durationMs, 30_000)
+        XCTAssertNil(flacHugeBytesInsp.bitrateKbps)
+        XCTAssertTrue(
+            PlaybackRecoveryPolicy.isSuspectedPreviewProbeResult(
+                expectedDurationMs: Int64.max,
+                totalBytes: Int64.max,
+                headerInspection: flacHugeBytesInsp
+            )
+        )
+
+        // MP3 CBR with Int64.max totalBytes must not overflow (audioBytes * 8)
+        let mp3FrameSize = (144 * 320 * 1_000) / 44_100
+        var mp3CbrBytes = [UInt8](repeating: 0, count: mp3FrameSize * 2)
+        mp3CbrBytes[0] = 0xFF
+        mp3CbrBytes[1] = 0xFB
+        mp3CbrBytes[2] = 0xE0
+        mp3CbrBytes[3] = 0x00
+        mp3CbrBytes[mp3FrameSize] = 0xFF
+        mp3CbrBytes[mp3FrameSize + 1] = 0xFB
+        mp3CbrBytes[mp3FrameSize + 2] = 0xE0
+        mp3CbrBytes[mp3FrameSize + 3] = 0x00
+        let mp3HugeBytesInsp = PlaybackRecoveryPolicy.inspectAudioHeader(
+            Data(mp3CbrBytes),
+            totalBytes: Int64.max
+        )
+        XCTAssertEqual(mp3HugeBytesInsp.container, .mp3)
+        XCTAssertNil(mp3HugeBytesInsp.durationMs)
+        XCTAssertEqual(mp3HugeBytesInsp.bitrateKbps, 320)
+
+        // Corrupt FLAC with sampleRate == 0 must return .unknown matching Android
+        var corruptZeroSrFlac = [UInt8](repeating: 0, count: 42)
+        corruptZeroSrFlac[0] = 0x66
+        corruptZeroSrFlac[1] = 0x4C
+        corruptZeroSrFlac[2] = 0x61
+        corruptZeroSrFlac[3] = 0x43
+        corruptZeroSrFlac[4] = 0x00
+        corruptZeroSrFlac[5] = 0x00
+        corruptZeroSrFlac[6] = 0x00
+        corruptZeroSrFlac[7] = 0x22
+        let corruptFlacInsp = PlaybackRecoveryPolicy.inspectAudioHeader(
+            Data(corruptZeroSrFlac),
+            totalBytes: 5_000_000
+        )
+        XCTAssertEqual(corruptFlacInsp.container, .unknown)
+        XCTAssertNil(corruptFlacInsp.durationMs)
+        XCTAssertNil(corruptFlacInsp.bitrateKbps)
+        XCTAssertNil(corruptFlacInsp.sampleRateHz)
+        XCTAssertEqual(corruptFlacInsp.audioDataOffsetBytes, 0)
+
+        // Extreme truncated EOF bounds must not overflow/trap
+        XCTAssertTrue(
+            PlaybackRecoveryPolicy.isPrematureTruncatedEof(
+                expectedDurationMs: Int64.max,
+                playerDurationMs: Int64.max,
+                endedPositionMs: 0,
+                isLocalOrOfflineTrack: false
+            )
+        )
+        XCTAssertFalse(
+            PlaybackRecoveryPolicy.isPrematureTruncatedEof(
+                expectedDurationMs: Int64.max,
+                playerDurationMs: Int64.max,
+                endedPositionMs: Int64.max,
+                isLocalOrOfflineTrack: false
+            )
+        )
+        XCTAssertTrue(
+            PlaybackRecoveryPolicy.isPrematureTruncatedEof(
+                expectedDurationMs: 240_000,
+                playerDurationMs: 240_000,
+                endedPositionMs: Int64.min,
+                isLocalOrOfflineTrack: false
+            )
+        )
+
+        // 2. 500-case deterministic seeded PRNG adversarial fuzz loop
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("LXPureFuzz_\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        var prngState: UInt64 = 0x5EED_CAFE_1234_5678
+        func nextUInt64() -> UInt64 {
+            let mul: UInt64 = prngState &* 6364136223846793005
+            prngState = mul &+ 1442695040888963407
+            return prngState
+        }
+
+        let candidateSizes: [Int64?] = [
+            nil,
+            0,
+            -1,
+            128,
+            480_640,
+            3_500_000,
+            28_500_000,
+            Int64.max / 8,
+            Int64.max,
+            Int64.min
+        ]
+        let candidateDurations: [Int64] = [
+            Int64.min,
+            -1_000,
+            0,
+            30_000,
+            59_999,
+            60_000,
+            89_999,
+            90_000,
+            180_000,
+            240_000,
+            Int64.max
+        ]
+
+        for caseIdx in 0..<500 {
+            let lenMod = Int(nextUInt64() % 257)
+            var buf = [UInt8](repeating: 0, count: lenMod)
+            for idx in 0..<lenMod {
+                let raw = nextUInt64()
+                let shifted: UInt64 = raw >> 24
+                let masked: UInt64 = shifted & 0xFF
+                buf[idx] = UInt8(masked)
+            }
+
+            // Inject structured adversarial headers on periodic iterations to hit parser branches deeply
+            let mode = caseIdx % 5
+            if mode == 0 && buf.count >= 42 {
+                buf[0] = 0x66; buf[1] = 0x4C; buf[2] = 0x61; buf[3] = 0x43
+                buf[4] = 0x00; buf[5] = 0x00; buf[6] = 0x00; buf[7] = 0x22
+            } else if mode == 1 && buf.count >= 10 {
+                buf[0] = 0x49; buf[1] = 0x44; buf[2] = 0x33
+                buf[3] = 0x03; buf[4] = 0x00
+                let b6: UInt8 = buf[6] & 0x7F
+                let b7: UInt8 = buf[7] & 0x7F
+                let b8: UInt8 = buf[8] & 0x7F
+                let b9: UInt8 = buf[9] & 0x7F
+                buf[6] = b6; buf[7] = b7; buf[8] = b8; buf[9] = b9
+            } else if mode == 2 && buf.count >= 52 {
+                buf[0] = 0xFF; buf[1] = 0xFB; buf[2] = 0x90; buf[3] = 0x00
+                buf[36] = 0x58; buf[37] = 0x69; buf[38] = 0x6E; buf[39] = 0x67
+                buf[43] = 0x01
+            } else if mode == 3 && buf.count >= 56 {
+                buf[0] = 0xFF; buf[1] = 0xFB; buf[2] = 0x90; buf[3] = 0x00
+                buf[36] = 0x56; buf[37] = 0x42; buf[38] = 0x52; buf[39] = 0x49
+            }
+
+            let data = Data(buf)
+            let totalBytes = candidateSizes[Int(nextUInt64() % UInt64(candidateSizes.count))]
+            let expDur = candidateDurations[Int(nextUInt64() % UInt64(candidateDurations.count))]
+            let playerDur = candidateDurations[Int(nextUInt64() % UInt64(candidateDurations.count))]
+            let endedPos = candidateDurations[Int(nextUInt64() % UInt64(candidateDurations.count))]
+
+            let inspection = PlaybackRecoveryPolicy.inspectAudioHeader(data, totalBytes: totalBytes)
+            XCTAssertGreaterThanOrEqual(inspection.audioDataOffsetBytes, 0)
+            if let dur = inspection.durationMs {
+                XCTAssertGreaterThanOrEqual(dur, 0)
+            }
+            if let sr = inspection.sampleRateHz {
+                XCTAssertGreaterThan(sr, 0)
+            }
+            if let br = inspection.bitrateKbps {
+                XCTAssertGreaterThan(br, 0)
+            }
+
+            let previewDecision = PlaybackRecoveryPolicy.isSuspectedPreviewProbeResult(
+                expectedDurationMs: expDur,
+                totalBytes: totalBytes,
+                headerInspection: inspection
+            )
+            if expDur < PlaybackRecoveryPolicy.minExpectedDurationForPreviewCheckMs {
+                XCTAssertFalse(previewDecision)
+            }
+
+            XCTAssertFalse(
+                PlaybackRecoveryPolicy.isPrematureTruncatedEof(
+                    expectedDurationMs: expDur,
+                    playerDurationMs: playerDur,
+                    endedPositionMs: endedPos,
+                    isLocalOrOfflineTrack: true
+                )
+            )
+            let truncatedDecision = PlaybackRecoveryPolicy.isPrematureTruncatedEof(
+                expectedDurationMs: expDur,
+                playerDurationMs: playerDur,
+                endedPositionMs: endedPos,
+                isLocalOrOfflineTrack: false
+            )
+            if expDur <= 0 && playerDur <= 0 {
+                XCTAssertFalse(truncatedDecision)
+            }
+            if expDur > 0 && playerDur > 0 {
+                let refDur = min(expDur, playerDur)
+                if refDur < PlaybackRecoveryPolicy.minDurationForTruncatedEofCheckMs {
+                    XCTAssertFalse(truncatedDecision)
+                }
+                if endedPos >= refDur {
+                    XCTAssertFalse(truncatedDecision)
+                }
+            }
+
+            if caseIdx % 25 == 0 {
+                let fuzzFile = tempDir.appendingPathComponent("fuzz_\(caseIdx).bin")
+                try data.write(to: fuzzFile)
+                let localRes = PlaybackRecoveryPolicy.isSuspectedPreviewLocalFile(
+                    at: fuzzFile,
+                    expectedDurationMs: expDur
+                )
+                if data.isEmpty || expDur < PlaybackRecoveryPolicy.minExpectedDurationForPreviewCheckMs {
+                    XCTAssertFalse(localRes)
+                }
+            }
+        }
+    }
 }
 
 private final class SendableBoolLog: @unchecked Sendable {
@@ -2792,6 +3497,75 @@ private final class FinalUrlStubURLProtocol: URLProtocol {
         client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
         client?.urlProtocol(self, didLoad: Data(#"{"ok":true}"#.utf8))
         client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
+}
+
+private final class AudioCacheStubURLProtocol: URLProtocol {
+    private struct StubResponse: Sendable {
+        let statusCode: Int
+        let headers: [String: String]
+        let body: Data
+    }
+
+    private static let lock = NSLock()
+    private static var stubs: [String: StubResponse] = [:]
+    private static var completedUrls = Set<String>()
+
+    static func configure(stubs map: [String: (statusCode: Int, headers: [String: String], body: Data)]) {
+        lock.lock()
+        stubs = map.mapValues { StubResponse(statusCode: $0.statusCode, headers: $0.headers, body: $0.body) }
+        completedUrls.removeAll()
+        lock.unlock()
+    }
+
+    static func reset() {
+        lock.lock()
+        stubs.removeAll()
+        completedUrls.removeAll()
+        lock.unlock()
+    }
+
+    static func didComplete(url: String) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return completedUrls.contains(url)
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        guard let url = request.url else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badURL))
+            return
+        }
+        let key = url.absoluteString
+        Self.lock.lock()
+        let stub = Self.stubs[key]
+        Self.lock.unlock()
+
+        let statusCode = stub?.statusCode ?? 404
+        let headers = stub?.headers ?? [:]
+        let body = stub?.body ?? Data()
+        guard let resp = HTTPURLResponse(
+            url: url,
+            statusCode: statusCode,
+            httpVersion: "HTTP/1.1",
+            headerFields: headers
+        ) else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
+            return
+        }
+        client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+        if !body.isEmpty {
+            client?.urlProtocol(self, didLoad: body)
+        }
+        client?.urlProtocolDidFinishLoading(self)
+        Self.lock.lock()
+        Self.completedUrls.insert(key)
+        Self.lock.unlock()
     }
 
     override func stopLoading() {}

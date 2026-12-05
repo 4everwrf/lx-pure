@@ -4,6 +4,7 @@ import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.datasource.HttpDataSource
 import com.lxpure.music.domain.model.RepeatMode
+import java.io.File
 
 enum class PlaybackErrorKind {
     TRANSIENT_NETWORK,
@@ -65,6 +66,9 @@ object PlaybackRecoveryPolicy {
     const val PREVIEW_DURATION_RATIO_THRESHOLD = 0.55
     const val MIN_STREAM_BYTES_PER_SECOND_FLOOR = 5_500L
     const val STREAM_PROBE_RANGE_BYTES = 4_096
+    const val MIN_DURATION_FOR_TRUNCATED_EOF_CHECK_MS = 60_000L
+    const val MIN_REMAINING_FOR_TRUNCATED_EOF_MS = 20_000L
+    const val TRUNCATED_EOF_COMPLETION_RATIO_THRESHOLD = 0.85
 
     private const val AUDIO_DEVICE_TYPE_WIRED_HEADSET = 3
     private const val AUDIO_DEVICE_TYPE_WIRED_HEADPHONES = 4
@@ -516,7 +520,11 @@ object PlaybackRecoveryPolicy {
         ) {
             return false
         }
-        val minExpectedBytes = (expectedDurationMs / 1_000L) * MIN_STREAM_BYTES_PER_SECOND_FLOOR
+        val expectedSec = expectedDurationMs / 1_000L
+        if (expectedSec > Long.MAX_VALUE / MIN_STREAM_BYTES_PER_SECOND_FLOOR) {
+            return false
+        }
+        val minExpectedBytes = expectedSec * MIN_STREAM_BYTES_PER_SECOND_FLOOR
         return totalBytes < minExpectedBytes
     }
 
@@ -710,10 +718,28 @@ object PlaybackRecoveryPolicy {
                         ((headerBytes[pos + 23].toInt() and 0xFF).toLong() shl 16) or
                         ((headerBytes[pos + 24].toInt() and 0xFF).toLong() shl 8) or
                         (headerBytes[pos + 25].toInt() and 0xFF).toLong()
-                    if (sampleRate > 0 && totalSamples > 0L) {
+                    if (sampleRate <= 0) {
+                        return AudioHeaderInspection(
+                            container = ProbeAudioContainer.UNKNOWN,
+                            durationMs = null,
+                            bitrateKbps = null,
+                            sampleRateHz = null,
+                            audioDataOffsetBytes = 0L
+                        )
+                    }
+                    if (totalSamples > 0L) {
                         val durationMs = (totalSamples * 1_000L) / sampleRate.toLong()
-                        val bitrateKbps = if (totalBytes != null && totalBytes > audioOffset && durationMs > 0L) {
-                            (((totalBytes - audioOffset) * 8L) / durationMs).toInt().takeIf { it > 0 }
+                        val audioBytes = if (totalBytes != null && totalBytes > audioOffset) {
+                            totalBytes - audioOffset
+                        } else {
+                            0L
+                        }
+                        val bitrateKbps = if (
+                            durationMs > 0L &&
+                            audioBytes in 1L..(Long.MAX_VALUE / 8L)
+                        ) {
+                            val rawKbps = (audioBytes * 8L) / durationMs
+                            if (rawKbps in 1L..Int.MAX_VALUE.toLong()) rawKbps.toInt() else null
                         } else {
                             null
                         }
@@ -724,7 +750,7 @@ object PlaybackRecoveryPolicy {
                             sampleRateHz = sampleRate,
                             audioDataOffsetBytes = audioOffset
                         )
-                    } else if (sampleRate > 0) {
+                    } else {
                         return AudioHeaderInspection(
                             container = ProbeAudioContainer.FLAC,
                             durationMs = null,
@@ -809,12 +835,17 @@ object PlaybackRecoveryPolicy {
                 }
             }
 
-            val durationMs = vbrDurationMs ?: if (
-                totalBytes != null && totalBytes > i.toLong() && header.bitrateKbps > 0
-            ) {
-                ((totalBytes - i.toLong()) * 8L) / header.bitrateKbps.toLong()
-            } else {
-                null
+            val durationMs = vbrDurationMs ?: run {
+                val audioBytes = if (totalBytes != null && totalBytes > i.toLong()) {
+                    totalBytes - i.toLong()
+                } else {
+                    0L
+                }
+                if (header.bitrateKbps > 0 && audioBytes in 1L..(Long.MAX_VALUE / 8L)) {
+                    (audioBytes * 8L) / header.bitrateKbps.toLong()
+                } else {
+                    null
+                }
             }
 
             return AudioHeaderInspection(
@@ -867,5 +898,77 @@ object PlaybackRecoveryPolicy {
             return isSuspectedPreviewByByteSize(expectedDurationMs, effectiveAudioBytes)
         }
         return false
+    }
+
+    /**
+     * Detects premature mid-song EOF on remote streams (e.g. CDN connection silently closing
+     * mid-track without raising an IO exception), using `min(expected, player)` duration so
+     * VBR overestimates and shorter cross-platform edits never false-trigger.
+     */
+    fun isPrematureTruncatedEof(
+        expectedDurationMs: Long,
+        playerDurationMs: Long,
+        endedPositionMs: Long,
+        isLocalOrOfflineTrack: Boolean
+    ): Boolean {
+        if (isLocalOrOfflineTrack) return false
+        val referenceDurationMs = when {
+            expectedDurationMs > 0L && playerDurationMs > 0L -> minOf(expectedDurationMs, playerDurationMs)
+            playerDurationMs > 0L -> playerDurationMs
+            expectedDurationMs > 0L -> expectedDurationMs
+            else -> return false
+        }
+        if (referenceDurationMs < MIN_DURATION_FOR_TRUNCATED_EOF_CHECK_MS) return false
+        val clampedPos = endedPositionMs.coerceAtLeast(0L)
+        val remainingMs = referenceDurationMs - clampedPos
+        return remainingMs >= MIN_REMAINING_FOR_TRUNCATED_EOF_MS &&
+            clampedPos < (referenceDurationMs.toDouble() * TRUNCATED_EOF_COMPLETION_RATIO_THRESHOLD).toLong()
+    }
+
+    /**
+     * Pure helper inspecting a local/cached audio file's leading header bytes and total file size
+     * against [expectedDurationMs] to identify VIP trial clips or truncated files.
+     */
+    fun isSuspectedPreviewAudioFile(
+        headerBytes: ByteArray,
+        fileSizeBytes: Long,
+        expectedDurationMs: Long
+    ): Boolean {
+        val totalBytes = fileSizeBytes.takeIf { it > 0L }
+        val inspection = inspectAudioHeader(headerBytes, totalBytes)
+        return isSuspectedPreviewProbeResult(
+            expectedDurationMs = expectedDurationMs,
+            totalBytes = totalBytes,
+            headerInspection = inspection
+        )
+    }
+
+    /**
+     * File-safe wrapper reading at most [STREAM_PROBE_RANGE_BYTES] bytes from [file] on disk
+     * to check whether an offline download or cached file is a suspected preview clip.
+     */
+    fun isSuspectedPreviewLocalFile(
+        file: File,
+        expectedDurationMs: Long
+    ): Boolean {
+        if (expectedDurationMs < MIN_EXPECTED_DURATION_FOR_PREVIEW_CHECK_MS || !file.isFile) {
+            return false
+        }
+        val fileSize = runCatching { file.length() }.getOrDefault(0L)
+        if (fileSize <= 0L) return false
+        val headerBytes = runCatching {
+            val maxRead = minOf(fileSize, STREAM_PROBE_RANGE_BYTES.toLong()).toInt()
+            val buf = ByteArray(maxRead)
+            file.inputStream().use { input ->
+                var offset = 0
+                while (offset < maxRead) {
+                    val read = input.read(buf, offset, maxRead - offset)
+                    if (read <= 0) break
+                    offset += read
+                }
+                if (offset == maxRead) buf else buf.copyOf(offset)
+            }
+        }.getOrNull()?.takeIf { it.isNotEmpty() } ?: return false
+        return isSuspectedPreviewAudioFile(headerBytes, fileSize, expectedDurationMs)
     }
 }

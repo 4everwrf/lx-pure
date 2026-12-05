@@ -46,6 +46,9 @@ enum PlaybackRecoveryPolicy {
     static let previewDurationRatioThreshold: Double = 0.55
     static let minStreamBytesPerSecondFloor: Int64 = 5_500
     static let streamProbeRangeBytes: Int = 4_096
+    static let minDurationForTruncatedEofCheckMs: Int64 = 60_000
+    static let minRemainingForTruncatedEofMs: Int64 = 20_000
+    static let truncatedEofCompletionRatioThreshold: Double = 0.85
 
     static func maxAutoSkipCount(queueSize: Int) -> Int {
         min(max(queueSize, 0), maxAutoSkipTracksCap)
@@ -289,7 +292,11 @@ enum PlaybackRecoveryPolicy {
               totalBytes > 0 else {
             return false
         }
-        let minExpectedBytes = (expectedDurationMs / 1_000) * minStreamBytesPerSecondFloor
+        let expectedSec = expectedDurationMs / 1_000
+        guard expectedSec <= Int64.max / minStreamBytesPerSecondFloor else {
+            return false
+        }
+        let minExpectedBytes = expectedSec * minStreamBytesPerSecondFloor
         return totalBytes < minExpectedBytes
     }
 
@@ -474,9 +481,12 @@ enum PlaybackRecoveryPolicy {
                         let durationMs = (totalSamples * 1_000) / Int64(sampleRate)
                         var bitrateKbps: Int? = nil
                         if let totalBytes, totalBytes > audioOffset, durationMs > 0 {
-                            let computed = ((totalBytes - audioOffset) * 8) / durationMs
-                            if computed > 0 && computed <= Int64(Int.max) {
-                                bitrateKbps = Int(computed)
+                            let audioBytes = totalBytes - audioOffset
+                            if audioBytes > 0 && audioBytes <= Int64.max / 8 {
+                                let computed = (audioBytes * 8) / durationMs
+                                if computed > 0 && computed <= Int64(Int.max) {
+                                    bitrateKbps = Int(computed)
+                                }
                             }
                         }
                         return AudioHeaderInspection(
@@ -486,14 +496,23 @@ enum PlaybackRecoveryPolicy {
                             sampleRateHz: sampleRate,
                             audioDataOffsetBytes: audioOffset
                         )
+                    } else if sampleRate > 0 {
+                        return AudioHeaderInspection(
+                            container: .flac,
+                            durationMs: nil,
+                            bitrateKbps: nil,
+                            sampleRateHz: sampleRate,
+                            audioDataOffsetBytes: audioOffset
+                        )
+                    } else {
+                        return AudioHeaderInspection(
+                            container: .unknown,
+                            durationMs: nil,
+                            bitrateKbps: nil,
+                            sampleRateHz: nil,
+                            audioDataOffsetBytes: 0
+                        )
                     }
-                    return AudioHeaderInspection(
-                        container: .flac,
-                        durationMs: nil,
-                        bitrateKbps: nil,
-                        sampleRateHz: sampleRate > 0 ? sampleRate : nil,
-                        audioDataOffsetBytes: audioOffset
-                    )
                 }
             }
         }
@@ -583,7 +602,12 @@ enum PlaybackRecoveryPolicy {
                     if let vbrDurationMs {
                         resolvedDurationMs = vbrDurationMs
                     } else if let totalBytes, totalBytes > Int64(i), frame.bitrateKbps > 0 {
-                        resolvedDurationMs = ((totalBytes - Int64(i)) * 8) / Int64(frame.bitrateKbps)
+                        let audioBytes = totalBytes - Int64(i)
+                        if audioBytes > 0 && audioBytes <= Int64.max / 8 {
+                            resolvedDurationMs = (audioBytes * 8) / Int64(frame.bitrateKbps)
+                        } else {
+                            resolvedDurationMs = nil
+                        }
                     } else {
                         resolvedDurationMs = nil
                     }
@@ -646,5 +670,77 @@ enum PlaybackRecoveryPolicy {
             )
         }
         return false
+    }
+
+    /// Detects premature mid-song EOF (e.g. a remote CDN silently closing an HTTP stream mid-track
+    /// so AVPlayer posts `AVPlayerItemDidPlayToEndTime` instead of an error).
+    static func isPrematureTruncatedEof(
+        expectedDurationMs: Int64,
+        playerDurationMs: Int64,
+        endedPositionMs: Int64,
+        isLocalOrOfflineTrack: Bool
+    ) -> Bool {
+        if isLocalOrOfflineTrack { return false }
+        let referenceDurationMs: Int64
+        if expectedDurationMs > 0 && playerDurationMs > 0 {
+            referenceDurationMs = min(expectedDurationMs, playerDurationMs)
+        } else if playerDurationMs > 0 {
+            referenceDurationMs = playerDurationMs
+        } else if expectedDurationMs > 0 {
+            referenceDurationMs = expectedDurationMs
+        } else {
+            return false
+        }
+        if referenceDurationMs < minDurationForTruncatedEofCheckMs {
+            return false
+        }
+        let clampedPos = max(endedPositionMs, 0)
+        let remainingMs = referenceDurationMs - clampedPos
+        let ratioThresholdMs = Int64(Double(referenceDurationMs) * truncatedEofCompletionRatioThreshold)
+        return remainingMs >= minRemainingForTruncatedEofMs && clampedPos < ratioThresholdMs
+    }
+
+    /// Pure local-file preview check combining binary header duration inspection and total file size.
+    static func isSuspectedPreviewAudioFile(
+        headerData: Data,
+        fileSizeBytes: Int64,
+        expectedDurationMs: Int64
+    ) -> Bool {
+        let totalBytes: Int64? = fileSizeBytes > 0 ? fileSizeBytes : nil
+        let inspection = inspectAudioHeader(headerData, totalBytes: totalBytes)
+        return isSuspectedPreviewProbeResult(
+            expectedDurationMs: expectedDurationMs,
+            totalBytes: totalBytes,
+            headerInspection: inspection
+        )
+    }
+
+    /// IO-safe local-file preview check reading at most `streamProbeRangeBytes` (4 KB) from disk.
+    static func isSuspectedPreviewLocalFile(
+        at url: URL,
+        expectedDurationMs: Int64
+    ) -> Bool {
+        guard expectedDurationMs >= minExpectedDurationForPreviewCheckMs else {
+            return false
+        }
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+              (attrs[.type] as? FileAttributeType) == .typeRegular,
+              let fileSize = attrs[.size] as? Int64,
+              fileSize > 0 else {
+            return false
+        }
+        guard let handle = try? FileHandle(forReadingFrom: url) else {
+            return false
+        }
+        defer { try? handle.close() }
+        guard let headerData = try? handle.read(upToCount: streamProbeRangeBytes),
+              !headerData.isEmpty else {
+            return false
+        }
+        return isSuspectedPreviewAudioFile(
+            headerData: headerData,
+            fileSizeBytes: fileSize,
+            expectedDurationMs: expectedDurationMs
+        )
     }
 }

@@ -3,10 +3,18 @@ package com.lxpure.music
 import android.content.BroadcastReceiver
 import android.media.AudioDeviceInfo
 import androidx.media3.common.Player
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.cache.Cache as Media3Cache
+import androidx.media3.datasource.cache.CacheSpan
+import androidx.media3.datasource.cache.ContentMetadata
+import androidx.media3.datasource.cache.ContentMetadataMutations
+import androidx.media3.datasource.cache.DefaultContentMetadata
 import androidx.media3.session.MediaButtonReceiver
 import com.google.common.util.concurrent.ListenableFuture
+import com.lxpure.music.core.download.DownloadManager
 import com.lxpure.music.core.musicsdk.MusicAggregator
 import com.lxpure.music.core.player.AudioHeaderInspection
+import com.lxpure.music.core.player.MediaCacheManager
 import com.lxpure.music.core.player.PendingNetworkRecovery
 import com.lxpure.music.core.player.PlaybackForwardingPlayer
 import com.lxpure.music.core.player.PlaybackRecoveryPolicy
@@ -14,13 +22,22 @@ import com.lxpure.music.core.player.PlaybackService
 import com.lxpure.music.core.player.PlayerController
 import com.lxpure.music.core.player.ProbeAudioContainer
 import com.lxpure.music.core.userapi.UserApiManager
+import com.lxpure.music.data.local.DownloadDao
+import com.lxpure.music.data.local.DownloadEntity
+import com.lxpure.music.data.local.roomJson
 import com.lxpure.music.domain.model.AudioQuality
+import com.lxpure.music.domain.model.DownloadStatus
 import com.lxpure.music.domain.model.MusicSource
 import com.lxpure.music.domain.model.Track
 import com.lxpure.music.domain.model.UserApiRuntimeStatus
 import com.lxpure.music.domain.model.UserApiSource
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import kotlinx.serialization.encodeToString
 import okhttp3.OkHttpClient
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -29,12 +46,17 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
+import java.io.RandomAccessFile
 import java.lang.reflect.Proxy
 import java.net.InetAddress
 import java.net.ServerSocket
+import java.util.NavigableSet
+import java.util.TreeSet
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
+import kotlin.random.Random
 
 /**
  * Pure JVM unit tests for Android playback-interruption hardening:
@@ -1759,6 +1781,930 @@ class PlaybackResilienceHardeningTest {
         } finally {
             runCatching { server.close() }
             serverThread.join(1_000L)
+        }
+    }
+
+    // =========================================================================
+    // Item 6: Truncated Mid-Song EOF Auto-Skip Protection & Local/Cache Preview Guard
+    // =========================================================================
+
+    @Test
+    fun isPrematureTruncatedEofTruthTableAndExactBoundaries() {
+        assertEquals(60_000L, PlaybackRecoveryPolicy.MIN_DURATION_FOR_TRUNCATED_EOF_CHECK_MS)
+        assertEquals(20_000L, PlaybackRecoveryPolicy.MIN_REMAINING_FOR_TRUNCATED_EOF_MS)
+        assertEquals(0.85, PlaybackRecoveryPolicy.TRUNCATED_EOF_COMPLETION_RATIO_THRESHOLD, 1e-9)
+
+        // Mid-song premature EOFs -> true
+        assertTrue(
+            PlaybackRecoveryPolicy.isPrematureTruncatedEof(
+                expectedDurationMs = 240_000L,
+                playerDurationMs = 240_000L,
+                endedPositionMs = 55_000L,
+                isLocalOrOfflineTrack = false
+            )
+        )
+        assertTrue(
+            PlaybackRecoveryPolicy.isPrematureTruncatedEof(
+                expectedDurationMs = 240_000L,
+                playerDurationMs = 240_000L,
+                endedPositionMs = 0L,
+                isLocalOrOfflineTrack = false
+            )
+        )
+        assertTrue(
+            PlaybackRecoveryPolicy.isPrematureTruncatedEof(
+                expectedDurationMs = 240_000L,
+                playerDurationMs = 240_000L,
+                endedPositionMs = -10L,
+                isLocalOrOfflineTrack = false
+            )
+        )
+        assertTrue(
+            "60s remaining & 75% < 85% must trigger truncated EOF recovery",
+            PlaybackRecoveryPolicy.isPrematureTruncatedEof(
+                expectedDurationMs = 240_000L,
+                playerDurationMs = 240_000L,
+                endedPositionMs = 180_000L,
+                isLocalOrOfflineTrack = false
+            )
+        )
+
+        // Normal endings & exact 85% / 20s remaining boundaries
+        assertFalse(
+            PlaybackRecoveryPolicy.isPrematureTruncatedEof(
+                expectedDurationMs = 240_000L,
+                playerDurationMs = 240_000L,
+                endedPositionMs = 235_000L,
+                isLocalOrOfflineTrack = false
+            )
+        )
+        assertFalse(
+            "220s of 240s is 91.6% (>= 85%) despite 20s remaining -> false",
+            PlaybackRecoveryPolicy.isPrematureTruncatedEof(
+                expectedDurationMs = 240_000L,
+                playerDurationMs = 240_000L,
+                endedPositionMs = 220_000L,
+                isLocalOrOfflineTrack = false
+            )
+        )
+        assertFalse(
+            "Exact 85% boundary (204_000ms on 240s) -> false",
+            PlaybackRecoveryPolicy.isPrematureTruncatedEof(
+                expectedDurationMs = 240_000L,
+                playerDurationMs = 240_000L,
+                endedPositionMs = 204_000L,
+                isLocalOrOfflineTrack = false
+            )
+        )
+        assertTrue(
+            "203_999ms on 240s (36s >= 20s left and < 85%) -> true",
+            PlaybackRecoveryPolicy.isPrematureTruncatedEof(
+                expectedDurationMs = 240_000L,
+                playerDurationMs = 240_000L,
+                endedPositionMs = 203_999L,
+                isLocalOrOfflineTrack = false
+            )
+        )
+        // Exact 60s reference floor & exact 20s remaining floor (40_000ms vs 40_001ms)
+        assertTrue(
+            PlaybackRecoveryPolicy.isPrematureTruncatedEof(
+                expectedDurationMs = 60_000L,
+                playerDurationMs = 60_000L,
+                endedPositionMs = 40_000L,
+                isLocalOrOfflineTrack = false
+            )
+        )
+        assertFalse(
+            PlaybackRecoveryPolicy.isPrematureTruncatedEof(
+                expectedDurationMs = 60_000L,
+                playerDurationMs = 60_000L,
+                endedPositionMs = 40_001L,
+                isLocalOrOfflineTrack = false
+            )
+        )
+
+        // VBR MP3 overestimate: min(230k, 300k) = 230k -> ended at 228k is normal end -> false
+        assertFalse(
+            PlaybackRecoveryPolicy.isPrematureTruncatedEof(
+                expectedDurationMs = 230_000L,
+                playerDurationMs = 300_000L,
+                endedPositionMs = 228_000L,
+                isLocalOrOfflineTrack = false
+            )
+        )
+
+        // Cross-platform shorter edit: min(240k, 195k) = 195k -> ended at 193k is normal end -> false
+        assertFalse(
+            PlaybackRecoveryPolicy.isPrematureTruncatedEof(
+                expectedDurationMs = 240_000L,
+                playerDurationMs = 195_000L,
+                endedPositionMs = 193_000L,
+                isLocalOrOfflineTrack = false
+            )
+        )
+
+        // Single-sided known durations still protect against premature mid-song EOF
+        assertTrue(
+            PlaybackRecoveryPolicy.isPrematureTruncatedEof(
+                expectedDurationMs = 0L,
+                playerDurationMs = 240_000L,
+                endedPositionMs = 55_000L,
+                isLocalOrOfflineTrack = false
+            )
+        )
+        assertTrue(
+            PlaybackRecoveryPolicy.isPrematureTruncatedEof(
+                expectedDurationMs = 240_000L,
+                playerDurationMs = 0L,
+                endedPositionMs = 55_000L,
+                isLocalOrOfflineTrack = false
+            )
+        )
+
+        // Short song (< 60s), unknown both (0ms), and local/offline tracks -> always false
+        assertFalse(
+            PlaybackRecoveryPolicy.isPrematureTruncatedEof(
+                expectedDurationMs = 59_999L,
+                playerDurationMs = 59_999L,
+                endedPositionMs = 10_000L,
+                isLocalOrOfflineTrack = false
+            )
+        )
+        assertFalse(
+            PlaybackRecoveryPolicy.isPrematureTruncatedEof(
+                expectedDurationMs = 0L,
+                playerDurationMs = 0L,
+                endedPositionMs = 10_000L,
+                isLocalOrOfflineTrack = false
+            )
+        )
+        assertFalse(
+            PlaybackRecoveryPolicy.isPrematureTruncatedEof(
+                expectedDurationMs = 240_000L,
+                playerDurationMs = 240_000L,
+                endedPositionMs = 55_000L,
+                isLocalOrOfflineTrack = true
+            )
+        )
+    }
+
+    private fun writeSizedTempAudioFile(dir: File, name: String, header: ByteArray, totalSizeBytes: Long): File {
+        val file = File(dir, name)
+        RandomAccessFile(file, "rw").use { raf ->
+            raf.write(header)
+            raf.setLength(totalSizeBytes)
+        }
+        return file
+    }
+
+    @Test
+    fun isSuspectedPreviewLocalFileDetectsDiskPreviewsWithoutFalsePositives() {
+        val tempDir = File(System.getProperty("java.io.tmpdir"), "lxpure_preview_file_test_${System.nanoTime()}")
+        assertTrue("Failed to create temp dir", tempDir.mkdirs())
+        try {
+            // 1. 3.5 MB 30s FLAC preview file on disk for 274s track -> true
+            val flac30sHeader = buildFlacHeader(sampleRate = 44_100, totalSamples = 1_323_000L)
+            val flac30sFile = writeSizedTempAudioFile(tempDir, "preview_30s.flac", flac30sHeader, 3_500_000L)
+            assertTrue(
+                "3.5 MB 30s FLAC preview on disk must be detected via STREAMINFO header",
+                PlaybackRecoveryPolicy.isSuspectedPreviewLocalFile(flac30sFile, expectedDurationMs = 273_960L)
+            )
+            assertTrue(
+                PlaybackRecoveryPolicy.isSuspectedPreviewAudioFile(flac30sHeader, 3_500_000L, 273_960L)
+            )
+
+            // 2. 30s MP3 hiding behind 1.2 MB ID3v2 cover JPEG on disk for 240s track -> true
+            val hugeCoverHeader = prependId3v2Tag(
+                bodySize = 1_200_000,
+                payload = ByteArray(0),
+                includeBodyBytes = false
+            )
+            val hugeCoverFile = writeSizedTempAudioFile(tempDir, "preview_cover.mp3", hugeCoverHeader, 1_680_010L)
+            assertTrue(
+                "30s MP3 behind 1.2 MB ID3v2 cover JPEG on disk must be detected",
+                PlaybackRecoveryPolicy.isSuspectedPreviewLocalFile(hugeCoverFile, expectedDurationMs = 240_000L)
+            )
+
+            // 3. 480 KB 30s MP3 file on disk for 274s track -> true
+            val mp3480kHeader = buildMp3CbrFrames(bitrateKbps = 128, sampleRateHz = 44_100, frameCount = 3)
+            val mp3480kFile = writeSizedTempAudioFile(tempDir, "preview_480k.mp3", mp3480kHeader, 480_640L)
+            assertTrue(
+                "480 KB 30s MP3 on disk must be detected for 274s track",
+                PlaybackRecoveryPolicy.isSuspectedPreviewLocalFile(mp3480kFile, expectedDurationMs = 273_960L)
+            )
+
+            // 4. Full 274s FLAC file on disk -> false
+            val fullFlacHeader = buildFlacHeader(sampleRate = 44_100, totalSamples = 12_081_636L)
+            val fullFlacFile = writeSizedTempAudioFile(tempDir, "full_274s.flac", fullFlacHeader, 28_500_000L)
+            assertFalse(
+                "Full 274s FLAC file on disk must NOT be flagged",
+                PlaybackRecoveryPolicy.isSuspectedPreviewLocalFile(fullFlacFile, expectedDurationMs = 273_960L)
+            )
+
+            // 5. Genuine 45s short FLAC and 45s short MP3 files on disk -> false
+            val shortFlacHeader = buildFlacHeader(sampleRate = 44_100, totalSamples = 1_984_500L)
+            val shortFlacFile = writeSizedTempAudioFile(tempDir, "short_45s.flac", shortFlacHeader, 4_200_000L)
+            assertFalse(
+                "Genuine 45s short FLAC must NOT be flagged",
+                PlaybackRecoveryPolicy.isSuspectedPreviewLocalFile(shortFlacFile, expectedDurationMs = 45_000L)
+            )
+            val shortMp3Header = buildMp3XingFrame(totalFrames = 1_722L)
+            val shortMp3File = writeSizedTempAudioFile(tempDir, "short_45s.mp3", shortMp3Header, 720_000L)
+            assertFalse(
+                "Genuine 45s short MP3 must NOT be flagged",
+                PlaybackRecoveryPolicy.isSuspectedPreviewLocalFile(shortMp3File, expectedDurationMs = 45_000L)
+            )
+
+            // 6. Safety guards: missing file, directory, empty file, unknown expected duration -> false
+            assertFalse(PlaybackRecoveryPolicy.isSuspectedPreviewLocalFile(File(tempDir, "missing.mp3"), 240_000L))
+            assertFalse(PlaybackRecoveryPolicy.isSuspectedPreviewLocalFile(tempDir, 240_000L))
+            val emptyFile = File(tempDir, "empty.mp3").apply { writeBytes(ByteArray(0)) }
+            assertFalse(PlaybackRecoveryPolicy.isSuspectedPreviewLocalFile(emptyFile, 240_000L))
+            assertFalse(PlaybackRecoveryPolicy.isSuspectedPreviewLocalFile(flac30sFile, expectedDurationMs = 0L))
+        } finally {
+            runCatching { tempDir.deleteRecursively() }
+        }
+    }
+
+    // =========================================================================
+    // Item 7: Deep Real-IO Integration Tests & 1,000-Case Adversarial Fuzzing
+    // =========================================================================
+
+    private class FakeInMemoryDownloadDao : DownloadDao {
+        private val store = ConcurrentHashMap<String, DownloadEntity>()
+        private val flow = MutableStateFlow<List<DownloadEntity>>(emptyList())
+
+        private fun publish() {
+            flow.value = store.values.sortedByDescending { it.updatedAt }
+        }
+
+        override fun observeAll(): Flow<List<DownloadEntity>> = flow
+
+        override suspend fun getById(trackId: String): DownloadEntity? = store[trackId]
+
+        override suspend fun getInProgressOnce(): List<DownloadEntity> =
+            store.values.filter {
+                it.status == DownloadStatus.QUEUED.name || it.status == DownloadStatus.DOWNLOADING.name
+            }
+
+        override suspend fun getCompletedOnce(): List<DownloadEntity> =
+            store.values.filter { it.status == DownloadStatus.COMPLETED.name }
+
+        override suspend fun upsert(entity: DownloadEntity) {
+            store[entity.trackId] = entity
+            publish()
+        }
+
+        override suspend fun delete(trackId: String) {
+            store.remove(trackId)
+            publish()
+        }
+    }
+
+    @Test
+    fun downloadManagerWriteTimeGuardRetriesAlternateAbortsOnPreviewOnlyAndSelfHealsReadTime() = runBlocking {
+        val tempRoot = File(System.getProperty("java.io.tmpdir"), "lxpure_dl_integration_${System.nanoTime()}")
+        val retryDir = File(tempRoot, "retry").apply { assertTrue(mkdirs()) }
+        val abortDir = File(tempRoot, "abort").apply { assertTrue(mkdirs()) }
+        val healDir = File(tempRoot, "heal").apply { assertTrue(mkdirs()) }
+
+        val previewFlacHeader = buildFlacHeader(sampleRate = 44_100, totalSamples = 1_323_000L) // 30.0s
+        val fullFlacHeader = buildFlacHeader(sampleRate = 44_100, totalSamples = 12_081_636L) // 273.96s
+        val previewFlacPayload = ByteArray(8_192).also {
+            System.arraycopy(previewFlacHeader, 0, it, 0, previewFlacHeader.size)
+        }
+        val fullFlacPayload = ByteArray(8_192).also {
+            System.arraycopy(fullFlacHeader, 0, it, 0, fullFlacHeader.size)
+        }
+
+        val requestedPaths = CopyOnWriteArrayList<String>()
+        val server = ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"))
+        val serverThread = thread(isDaemon = true) {
+            while (!server.isClosed) {
+                val sock = runCatching { server.accept() }.getOrNull() ?: break
+                thread(isDaemon = true) {
+                    sock.use { s ->
+                        val reader = s.getInputStream().bufferedReader()
+                        val requestLine = reader.readLine().orEmpty()
+                        while (true) {
+                            val line = reader.readLine()
+                            if (line.isNullOrEmpty()) break
+                        }
+                        val path = requestLine.split(" ").getOrNull(1).orEmpty()
+                        requestedPaths.add(path)
+                        val body = if (path == "/full274s.flac") fullFlacPayload else previewFlacPayload
+                        val headers = "HTTP/1.1 200 OK\r\n" +
+                            "Content-Type: audio/flac\r\n" +
+                            "Content-Length: ${body.size}\r\n" +
+                            "Connection: close\r\n\r\n"
+                        val out = s.getOutputStream()
+                        out.write(headers.toByteArray())
+                        out.write(body)
+                        out.flush()
+                    }
+                }
+            }
+        }
+
+        val httpClient = OkHttpClient.Builder()
+            .connectTimeout(3, TimeUnit.SECONDS)
+            .readTimeout(3, TimeUnit.SECONDS)
+            .build()
+
+        try {
+            val baseUrl = "http://127.0.0.1:${server.localPort}"
+            val dao = FakeInMemoryDownloadDao()
+
+            val previewSource = UserApiSource(
+                id = "dl_preview_p0",
+                name = "PreviewSourceP0",
+                description = "",
+                version = "1.0.0",
+                author = "test",
+                homepage = "",
+                script = "/* dl_preview_p0 */",
+                sourceUrl = null,
+                enabled = true,
+                priority = 0,
+                status = UserApiRuntimeStatus.READY,
+                supportedPlatforms = mapOf("wy" to listOf("128k", "320k", "flac"))
+            )
+            val backupFullSource = UserApiSource(
+                id = "dl_full_p1",
+                name = "FullBackupP1",
+                description = "",
+                version = "1.0.0",
+                author = "test",
+                homepage = "",
+                script = "/* dl_full_p1 */",
+                sourceUrl = null,
+                enabled = true,
+                priority = 1,
+                status = UserApiRuntimeStatus.READY,
+                supportedPlatforms = mapOf("wy" to listOf("128k", "320k", "flac"))
+            )
+
+            // 1. Write-time 1x retry: Priority #0 serves 30s FLAC preview (bypassing probe); Backup #1 serves 274s FLAC
+            val retryTrack = Track(
+                id = "wy_dl_retry_01",
+                title = "RetryFullSong",
+                artist = "TestArtist",
+                source = MusicSource.WY,
+                durationMs = 273_960L
+            )
+            val retryUserApi = UserApiManager.createForTesting(
+                httpClient = httpClient,
+                aggregator = MusicAggregator(httpClient),
+                sources = listOf(previewSource, backupFullSource),
+                fetchStreamUrl = { candidate, _ ->
+                    if (candidate.source.id == previewSource.id) {
+                        Result.success("$baseUrl/preview30s.flac")
+                    } else {
+                        // Ensure Priority #0 wins attempt 0 deterministically before write-time guard retries Backup #1
+                        delay(80L)
+                        Result.success("$baseUrl/full274s.flac")
+                    }
+                },
+                verifyStreamUrl = { true } // Simulate sneaky preview bypassing Layer 1 probe
+            )
+            val retryDm = DownloadManager.createForTesting(
+                downloadDir = retryDir,
+                downloadDao = dao,
+                httpClient = httpClient,
+                userApiManager = retryUserApi
+            )
+            val retryFeedback = CompletableDeferred<String>()
+            retryDm.enqueueDownload(retryTrack, AudioQuality.FLAC) { msg ->
+                retryFeedback.complete(msg)
+            }
+            val retryMsg = withTimeout(10_000L) { retryFeedback.await() }
+            assertTrue("Expected offline save success feedback, got: $retryMsg", retryMsg.startsWith("已离线保存"))
+            assertTrue("Priority #0 preview must have been attempted", requestedPaths.contains("/preview30s.flac"))
+            assertTrue("Backup #1 full FLAC must have been retried", requestedPaths.contains("/full274s.flac"))
+
+            val completedEntity = dao.getById(retryTrack.id)
+            assertNotNull(completedEntity)
+            assertEquals(DownloadStatus.COMPLETED.name, completedEntity!!.status)
+            assertNotNull(completedEntity.filePath)
+            val savedFile = File(completedEntity.filePath!!)
+            assertTrue("Saved full FLAC file must exist on disk", savedFile.isFile)
+            assertFalse(
+                "Saved file must be the genuine full FLAC, not preview",
+                PlaybackRecoveryPolicy.isSuspectedPreviewLocalFile(savedFile, retryTrack.durationMs)
+            )
+            val leftoverParts = retryDir.listFiles()?.filter { it.name.endsWith(".part", ignoreCase = true) }.orEmpty()
+            assertTrue("No stray .part files may remain after retry: $leftoverParts", leftoverParts.isEmpty())
+
+            // 2. Write-time abort when ONLY preview source exists -> FAILED + 0 files on disk
+            requestedPaths.clear()
+            val abortTrack = Track(
+                id = "wy_dl_abort_02",
+                title = "PreviewOnlySong",
+                artist = "TestArtist",
+                source = MusicSource.WY,
+                durationMs = 273_960L
+            )
+            val abortUserApi = UserApiManager.createForTesting(
+                httpClient = httpClient,
+                aggregator = MusicAggregator(httpClient),
+                sources = listOf(previewSource),
+                fetchStreamUrl = { _, _ -> Result.success("$baseUrl/preview30s.flac") },
+                verifyStreamUrl = { true }
+            )
+            val abortDm = DownloadManager.createForTesting(
+                downloadDir = abortDir,
+                downloadDao = dao,
+                httpClient = httpClient,
+                userApiManager = abortUserApi
+            )
+            val abortFeedback = CompletableDeferred<String>()
+            abortDm.enqueueDownload(abortTrack, AudioQuality.FLAC) { msg ->
+                abortFeedback.complete(msg)
+            }
+            val abortMsg = withTimeout(10_000L) { abortFeedback.await() }
+            assertTrue("Expected preview-abort feedback, got: $abortMsg", abortMsg.contains("获取到试听或截断音频，已放弃保存"))
+            val failedEntity = dao.getById(abortTrack.id)
+            assertNotNull(failedEntity)
+            assertEquals(DownloadStatus.FAILED.name, failedEntity!!.status)
+            assertNull(failedEntity.filePath)
+            assertEquals("获取到试听或截断音频，已放弃保存", failedEntity.errorMessage)
+            val residualAbortFiles = abortDir.listFiles().orEmpty()
+            assertEquals("Abort must leave 0 files on disk", 0, residualAbortFiles.size)
+
+            // 3. Read-time self-healing via getLocalCachedPath (explicit expectedDurationMs & trackJson fallback)
+            val healDm = DownloadManager.createForTesting(
+                downloadDir = healDir,
+                downloadDao = dao,
+                httpClient = httpClient,
+                userApiManager = retryUserApi
+            )
+            val poisonedTrack = Track(
+                id = "wy_dl_poison_03",
+                title = "LegacyPreviewTrack",
+                artist = "TestArtist",
+                source = MusicSource.WY,
+                durationMs = 273_960L
+            )
+            val poisonedFile = writeSizedTempAudioFile(healDir, "legacy_preview_30s.flac", previewFlacHeader, 3_500_000L)
+            dao.upsert(
+                DownloadEntity(
+                    trackId = poisonedTrack.id,
+                    trackJson = roomJson.encodeToString(poisonedTrack.copy(cachedFilePath = poisonedFile.absolutePath)),
+                    quality = AudioQuality.FLAC.lxType,
+                    status = DownloadStatus.COMPLETED.name,
+                    progress = 1f,
+                    filePath = poisonedFile.absolutePath,
+                    totalBytes = poisonedFile.length(),
+                    errorMessage = null
+                )
+            )
+            assertNull(
+                "Poisoned 30s FLAC download must return null on getLocalCachedPath",
+                healDm.getLocalCachedPath(poisonedTrack.id, poisonedTrack.durationMs)
+            )
+            assertFalse("Poisoned offline file must be physically deleted from disk", poisonedFile.exists())
+            assertNull("Poisoned DB row must be purged from DownloadDao", dao.getById(poisonedTrack.id))
+
+            // Read-time fallback using default expectedDurationMs = 0L (reads durationMs from record.trackJson)
+            val poisonedFallbackTrack = Track(
+                id = "wy_dl_poison_fallback_04",
+                title = "LegacyPreviewTrackJsonFallback",
+                artist = "TestArtist",
+                source = MusicSource.WY,
+                durationMs = 273_960L
+            )
+            val poisonedFallbackFile = writeSizedTempAudioFile(
+                healDir,
+                "legacy_preview_fallback.flac",
+                previewFlacHeader,
+                3_500_000L
+            )
+            dao.upsert(
+                DownloadEntity(
+                    trackId = poisonedFallbackTrack.id,
+                    trackJson = roomJson.encodeToString(poisonedFallbackTrack.copy(cachedFilePath = poisonedFallbackFile.absolutePath)),
+                    quality = AudioQuality.FLAC.lxType,
+                    status = DownloadStatus.COMPLETED.name,
+                    progress = 1f,
+                    filePath = poisonedFallbackFile.absolutePath,
+                    totalBytes = poisonedFallbackFile.length(),
+                    errorMessage = null
+                )
+            )
+            assertNull(
+                "Default expectedDurationMs=0L must still self-heal via trackJson duration",
+                healDm.getLocalCachedPath(poisonedFallbackTrack.id)
+            )
+            assertFalse("Fallback poisoned file must be deleted from disk", poisonedFallbackFile.exists())
+            assertNull("Fallback poisoned DB row must be deleted", dao.getById(poisonedFallbackTrack.id))
+
+            // Healthy full 274s FLAC offline file remains intact and returns its absolute path
+            val healthyTrack = Track(
+                id = "wy_dl_healthy_05",
+                title = "HealthyFullOfflineTrack",
+                artist = "TestArtist",
+                source = MusicSource.WY,
+                durationMs = 273_960L
+            )
+            val healthyFile = writeSizedTempAudioFile(healDir, "healthy_full_274s.flac", fullFlacHeader, 28_500_000L)
+            dao.upsert(
+                DownloadEntity(
+                    trackId = healthyTrack.id,
+                    trackJson = roomJson.encodeToString(healthyTrack.copy(cachedFilePath = healthyFile.absolutePath)),
+                    quality = AudioQuality.FLAC.lxType,
+                    status = DownloadStatus.COMPLETED.name,
+                    progress = 1f,
+                    filePath = healthyFile.absolutePath,
+                    totalBytes = healthyFile.length(),
+                    errorMessage = null
+                )
+            )
+            assertEquals(
+                healthyFile.absolutePath,
+                healDm.getLocalCachedPath(healthyTrack.id, healthyTrack.durationMs)
+            )
+            assertTrue("Healthy offline file must remain on disk", healthyFile.exists())
+            assertNotNull("Healthy DB row must remain intact", dao.getById(healthyTrack.id))
+        } finally {
+            runCatching { server.close() }
+            serverThread.join(1_000L)
+            runCatching { tempRoot.deleteRecursively() }
+        }
+    }
+
+    @androidx.annotation.OptIn(UnstableApi::class)
+    @Test
+    fun mediaCacheManagerEvictsSuspectedPreviewSpansWhilePreservingPartialAndFullTracks() {
+        val tempDir = File(System.getProperty("java.io.tmpdir"), "lxpure_cache_span_test_${System.nanoTime()}")
+        assertTrue(tempDir.mkdirs())
+        try {
+            val spansByKey = HashMap<String, NavigableSet<CacheSpan>>()
+            val metadataByKey = HashMap<String, ContentMetadata>()
+            val removedKeys = CopyOnWriteArrayList<String>()
+
+            val fakeCache = Proxy.newProxyInstance(
+                Media3Cache::class.java.classLoader,
+                arrayOf(Media3Cache::class.java)
+            ) { _, method, args ->
+                when (method.name) {
+                    "getContentMetadata" -> {
+                        val key = args[0] as String
+                        metadataByKey[key] ?: DefaultContentMetadata.EMPTY
+                    }
+                    "getCachedSpans" -> {
+                        val key = args[0] as String
+                        spansByKey[key] ?: TreeSet<CacheSpan>()
+                    }
+                    "removeResource" -> {
+                        val key = args[0] as String
+                        removedKeys.add(key)
+                        spansByKey.remove(key)
+                        metadataByKey.remove(key)
+                        null
+                    }
+                    else -> when (method.returnType) {
+                        java.lang.Boolean.TYPE -> false
+                        java.lang.Integer.TYPE -> 0
+                        java.lang.Long.TYPE -> 0L
+                        else -> null
+                    }
+                }
+            } as Media3Cache
+
+            fun metadataWithLength(length: Long?): ContentMetadata = if (length == null) {
+                DefaultContentMetadata.EMPTY
+            } else {
+                val mutations = ContentMetadataMutations()
+                ContentMetadataMutations.setContentLength(mutations, length)
+                DefaultContentMetadata.EMPTY.copyWithMutationsApplied(mutations)
+            }
+
+            fun registerSpan(key: String, file: File, contentLength: Long?) {
+                val set = TreeSet<CacheSpan>()
+                set.add(CacheSpan(key, 0L, file.length(), System.currentTimeMillis(), file))
+                spansByKey[key] = set
+                metadataByKey[key] = metadataWithLength(contentLength)
+            }
+
+            // 1. Cached 30s FLAC preview span (3.5 MB metadata length + 30s STREAMINFO) -> EVICTED
+            val flac30sSpanFile = writeSizedTempAudioFile(
+                tempDir,
+                "span_flac30s.v3.exo",
+                buildFlacHeader(sampleRate = 44_100, totalSamples = 1_323_000L),
+                64 * 1024L
+            )
+            registerSpan("key_flac_30s", flac30sSpanFile, contentLength = 3_500_000L)
+            assertTrue(
+                "Cached 30s FLAC preview span must be evicted",
+                MediaCacheManager.evictIfSuspectedPreviewFromCache(fakeCache, "key_flac_30s", 273_960L)
+            )
+            assertTrue(removedKeys.contains("key_flac_30s"))
+
+            // 2. Cached 30s MP3 preview span (480_640L metadata length) -> EVICTED
+            val mp330sSpanFile = writeSizedTempAudioFile(
+                tempDir,
+                "span_mp3_30s.v3.exo",
+                buildMp3CbrFrames(bitrateKbps = 128, sampleRateHz = 44_100, frameCount = 3),
+                64 * 1024L
+            )
+            registerSpan("key_mp3_30s", mp330sSpanFile, contentLength = 480_640L)
+            assertTrue(
+                "Cached 30s MP3 preview span must be evicted",
+                MediaCacheManager.evictIfSuspectedPreviewFromCache(fakeCache, "key_mp3_30s", 273_960L)
+            )
+            assertTrue(removedKeys.contains("key_mp3_30s"))
+
+            // 3. Partially buffered full 128k MP3 track (only 256 KB on disk, authoritative length = 4_400_000L) -> PRESERVED!
+            val partialFullMp3SpanFile = writeSizedTempAudioFile(
+                tempDir,
+                "span_partial_full_mp3.v3.exo",
+                buildMp3CbrFrames(bitrateKbps = 128, sampleRateHz = 44_100, frameCount = 3),
+                256 * 1024L
+            )
+            registerSpan("key_partial_full_mp3", partialFullMp3SpanFile, contentLength = 4_400_000L)
+            assertFalse(
+                "Partially buffered full MP3 (256 KB cached of 4.4 MB upstream) must NEVER be evicted",
+                MediaCacheManager.evictIfSuspectedPreviewFromCache(fakeCache, "key_partial_full_mp3", 273_960L)
+            )
+            assertFalse(removedKeys.contains("key_partial_full_mp3"))
+
+            // 4. Partially buffered full MP3 with unset upstream ContentMetadata length -> PRESERVED!
+            registerSpan("key_partial_unset_len", partialFullMp3SpanFile, contentLength = null)
+            assertFalse(
+                "Partially buffered CBR MP3 with unset ContentMetadata length must NEVER be evicted",
+                MediaCacheManager.evictIfSuspectedPreviewFromCache(fakeCache, "key_partial_unset_len", 273_960L)
+            )
+            assertFalse(removedKeys.contains("key_partial_unset_len"))
+
+            // 5. Full 274s FLAC span -> PRESERVED!
+            val fullFlacSpanFile = writeSizedTempAudioFile(
+                tempDir,
+                "span_full_flac.v3.exo",
+                buildFlacHeader(sampleRate = 44_100, totalSamples = 12_081_636L),
+                256 * 1024L
+            )
+            registerSpan("key_full_flac", fullFlacSpanFile, contentLength = 28_500_000L)
+            assertFalse(
+                "Full 274s FLAC cached span must be preserved",
+                MediaCacheManager.evictIfSuspectedPreviewFromCache(fakeCache, "key_full_flac", 273_960L)
+            )
+            assertFalse(removedKeys.contains("key_full_flac"))
+
+            // 6. Genuine 45s short tracks -> PRESERVED!
+            val shortFlacSpanFile = writeSizedTempAudioFile(
+                tempDir,
+                "span_short_45s.v3.exo",
+                buildFlacHeader(sampleRate = 44_100, totalSamples = 1_984_500L),
+                128 * 1024L
+            )
+            registerSpan("key_short_45s", shortFlacSpanFile, contentLength = 4_200_000L)
+            assertFalse(
+                "Genuine 45s short track must be preserved",
+                MediaCacheManager.evictIfSuspectedPreviewFromCache(fakeCache, "key_short_45s", 45_000L)
+            )
+            assertFalse(removedKeys.contains("key_short_45s"))
+
+            // 7. Missing cache key (empty spans + unset metadata) -> false, no removeResource
+            assertFalse(
+                MediaCacheManager.evictIfSuspectedPreviewFromCache(fakeCache, "key_missing", 273_960L)
+            )
+            assertFalse(removedKeys.contains("key_missing"))
+        } finally {
+            runCatching { tempDir.deleteRecursively() }
+        }
+    }
+
+    @Test
+    fun adversarialAndOverflowFuzz1000CasesHoldAllInvariantsWithoutExceptions() {
+        // Explicit QA BUG-1 overflow & invalid-FLAC parity regressions
+        assertFalse(
+            "Long.MAX_VALUE expectedDurationMs must never overflow signed multiplication",
+            PlaybackRecoveryPolicy.isSuspectedPreviewByByteSize(
+                expectedDurationMs = Long.MAX_VALUE,
+                totalBytes = Long.MAX_VALUE
+            )
+        )
+        assertFalse(
+            "Corrupt astronomical expectedDurationMs must not wrap and false-reject",
+            PlaybackRecoveryPolicy.isSuspectedPreviewByByteSize(
+                expectedDurationMs = Long.MAX_VALUE,
+                totalBytes = 480_640L
+            )
+        )
+        assertFalse(
+            PlaybackRecoveryPolicy.isSuspectedPreviewByByteSize(
+                expectedDurationMs = 273_960L,
+                totalBytes = Long.MAX_VALUE
+            )
+        )
+
+        val fullFlacHdr = buildFlacHeader(sampleRate = 44_100, totalSamples = 12_081_636L)
+        val overflowFlacInsp = PlaybackRecoveryPolicy.inspectAudioHeader(fullFlacHdr, totalBytes = Long.MAX_VALUE)
+        assertEquals(ProbeAudioContainer.FLAC, overflowFlacInsp.container)
+        assertEquals(273_960L, overflowFlacInsp.durationMs)
+        assertNull("FLAC bitrate with Long.MAX_VALUE totalBytes must safely return null", overflowFlacInsp.bitrateKbps)
+        assertFalse(
+            PlaybackRecoveryPolicy.isSuspectedPreviewProbeResult(273_960L, Long.MAX_VALUE, overflowFlacInsp)
+        )
+
+        val cbrMp3Hdr = buildMp3CbrFrames(bitrateKbps = 128, sampleRateHz = 44_100, frameCount = 3)
+        val overflowMp3Insp = PlaybackRecoveryPolicy.inspectAudioHeader(cbrMp3Hdr, totalBytes = Long.MAX_VALUE)
+        assertEquals(ProbeAudioContainer.MP3, overflowMp3Insp.container)
+        assertNull("MP3 CBR duration with Long.MAX_VALUE totalBytes must safely return null", overflowMp3Insp.durationMs)
+        assertFalse(
+            PlaybackRecoveryPolicy.isSuspectedPreviewProbeResult(273_960L, Long.MAX_VALUE, overflowMp3Insp)
+        )
+
+        // Corrupt FLAC header with sampleRate == 0 followed by valid MP3 sync bytes must return UNKNOWN (no fall-through!)
+        val corruptFlacZeroSr = buildFlacHeader(sampleRate = 0, totalSamples = 1_323_000L) + cbrMp3Hdr
+        val corruptFlacInsp = PlaybackRecoveryPolicy.inspectAudioHeader(corruptFlacZeroSr, totalBytes = 480_640L)
+        assertEquals(
+            "FLAC STREAMINFO with sampleRate == 0 must return UNKNOWN without falling through to MP3 scan",
+            AudioHeaderInspection(ProbeAudioContainer.UNKNOWN, null, null, null, 0L),
+            corruptFlacInsp
+        )
+
+        // 1,000-case deterministic adversarial fuzzing
+        val rng = Random(20261205)
+        val extremeLongs = longArrayOf(
+            Long.MIN_VALUE,
+            Long.MIN_VALUE + 1L,
+            -1_000_000L,
+            -1L,
+            0L,
+            1L,
+            59_999L,
+            60_000L,
+            89_999L,
+            90_000L,
+            240_000L,
+            480_640L,
+            Long.MAX_VALUE / 8L,
+            Long.MAX_VALUE / 8L + 1L,
+            Long.MAX_VALUE / 5_500L,
+            Long.MAX_VALUE - 1L,
+            Long.MAX_VALUE
+        )
+
+        fun pickExtremeOrRandomLong(): Long = if (rng.nextInt(3) == 0) {
+            extremeLongs[rng.nextInt(extremeLongs.size)]
+        } else {
+            rng.nextLong()
+        }
+
+        val tempDir = File(System.getProperty("java.io.tmpdir"), "lxpure_fuzz_test_${System.nanoTime()}")
+        assertTrue(tempDir.mkdirs())
+        try {
+            repeat(1_000) { idx ->
+                val blob: ByteArray = when (idx % 6) {
+                    0 -> ByteArray(rng.nextInt(0, PlaybackRecoveryPolicy.STREAM_PROBE_RANGE_BYTES + 1)).also {
+                        rng.nextBytes(it)
+                    }
+                    1 -> {
+                        // Extreme ID3v2 header (including max synchsafe 0x0FFFFFFF + footer flag 0x10)
+                        val len = rng.nextInt(10, 512)
+                        ByteArray(len).also { buf ->
+                            rng.nextBytes(buf)
+                            buf[0] = 'I'.code.toByte()
+                            buf[1] = 'D'.code.toByte()
+                            buf[2] = '3'.code.toByte()
+                            buf[3] = rng.nextInt(0, 6).toByte()
+                            buf[4] = if (rng.nextBoolean()) 0x00 else 0xFF.toByte()
+                            buf[5] = if (rng.nextBoolean()) 0x10 else rng.nextInt(0, 256).toByte()
+                            val extremeSize = if (rng.nextBoolean()) 0x0FFFFFFF else rng.nextInt(0, 4096)
+                            buf[6] = ((extremeSize ushr 21) and 0x7F).toByte()
+                            buf[7] = ((extremeSize ushr 14) and 0x7F).toByte()
+                            buf[8] = ((extremeSize ushr 7) and 0x7F).toByte()
+                            buf[9] = (extremeSize and 0x7F).toByte()
+                        }
+                    }
+                    2 -> {
+                        // fLaC magic with random/corrupt STREAMINFO & stray MP3 sync bytes
+                        val len = rng.nextInt(4, 256)
+                        ByteArray(len).also { buf ->
+                            rng.nextBytes(buf)
+                            buf[0] = 'f'.code.toByte()
+                            buf[1] = 'L'.code.toByte()
+                            buf[2] = 'a'.code.toByte()
+                            buf[3] = 'C'.code.toByte()
+                            if (len >= 42 && rng.nextBoolean()) {
+                                buf[4] = 0x00
+                                buf[5] = 0x00
+                                buf[6] = 0x00
+                                buf[7] = 34
+                                if (rng.nextBoolean()) {
+                                    // Zero sample rate edge case
+                                    buf[18] = 0
+                                    buf[19] = 0
+                                    buf[20] = (buf[20].toInt() and 0x0F).toByte()
+                                }
+                            }
+                        }
+                    }
+                    3 -> {
+                        // Stray 0xFF 0xE0..0xFF sync bytes + Xing/Info/VBRI markers with extreme uint32
+                        val len = rng.nextInt(64, 1024)
+                        ByteArray(len).also { buf ->
+                            rng.nextBytes(buf)
+                            val pos = rng.nextInt(0, len - 40)
+                            buf[pos] = 0xFF.toByte()
+                            buf[pos + 1] = (0xE0 or rng.nextInt(0, 32)).toByte()
+                            if (pos + 48 < len) {
+                                val marker = when (idx % 3) {
+                                    0 -> "Xing"
+                                    1 -> "Info"
+                                    else -> "VBRI"
+                                }
+                                for (k in 0..3) buf[pos + 36 + k] = marker[k].code.toByte()
+                            }
+                        }
+                    }
+                    4 -> {
+                        if (rng.nextBoolean()) {
+                            buildFlacHeader(
+                                sampleRate = listOf(0, 8_000, 44_100, 48_000, 96_000)[rng.nextInt(5)],
+                                totalSamples = listOf(0L, 1L, 1_323_000L, 12_081_636L, 0x0F_FFFF_FFFFL)[rng.nextInt(5)]
+                            )
+                        } else {
+                            prependId3v2Tag(
+                                bodySize = rng.nextInt(0, 2048),
+                                payload = buildMp3CbrFrames(
+                                    bitrateKbps = listOf(32, 64, 128, 192, 320)[rng.nextInt(5)],
+                                    sampleRateHz = listOf(32_000, 44_100, 48_000)[rng.nextInt(3)],
+                                    frameCount = 2
+                                ),
+                                includeBodyBytes = rng.nextBoolean()
+                            )
+                        }
+                    }
+                    else -> ByteArray(rng.nextInt(0, 17)).also { rng.nextBytes(it) }
+                }
+
+                val totalBytes: Long? = if (rng.nextInt(5) == 0) null else pickExtremeOrRandomLong()
+                val expectedDur = pickExtremeOrRandomLong()
+                val playerDur = pickExtremeOrRandomLong()
+                val endedPos = pickExtremeOrRandomLong()
+
+                val inspection = PlaybackRecoveryPolicy.inspectAudioHeader(blob, totalBytes)
+                assertTrue("audioDataOffsetBytes must be >= 0 at case $idx", inspection.audioDataOffsetBytes >= 0L)
+                assertTrue(
+                    "durationMs must be null or >= 0 at case $idx",
+                    inspection.durationMs == null || inspection.durationMs >= 0L
+                )
+                assertTrue(
+                    "bitrateKbps must be null or > 0 at case $idx",
+                    inspection.bitrateKbps == null || inspection.bitrateKbps > 0
+                )
+                assertTrue(
+                    "sampleRateHz must be null or > 0 at case $idx",
+                    inspection.sampleRateHz == null || inspection.sampleRateHz > 0
+                )
+
+                val probeSuspected = PlaybackRecoveryPolicy.isSuspectedPreviewProbeResult(
+                    expectedDurationMs = expectedDur,
+                    totalBytes = totalBytes,
+                    headerInspection = inspection
+                )
+                val sizeSuspected = PlaybackRecoveryPolicy.isSuspectedPreviewByByteSize(expectedDur, totalBytes)
+                if (expectedDur < PlaybackRecoveryPolicy.MIN_EXPECTED_DURATION_FOR_PREVIEW_CHECK_MS) {
+                    assertFalse("expectedDur < 90s must NEVER trigger preview probe at case $idx", probeSuspected)
+                    assertFalse("expectedDur < 90s must NEVER trigger size preview at case $idx", sizeSuspected)
+                }
+
+                // Local/offline tracks must NEVER trigger truncated EOF
+                assertFalse(
+                    "isLocalOrOfflineTrack=true must NEVER trigger truncated EOF at case $idx",
+                    PlaybackRecoveryPolicy.isPrematureTruncatedEof(
+                        expectedDurationMs = expectedDur,
+                        playerDurationMs = playerDur,
+                        endedPositionMs = endedPos,
+                        isLocalOrOfflineTrack = true
+                    )
+                )
+                val remoteTruncated = PlaybackRecoveryPolicy.isPrematureTruncatedEof(
+                    expectedDurationMs = expectedDur,
+                    playerDurationMs = playerDur,
+                    endedPositionMs = endedPos,
+                    isLocalOrOfflineTrack = false
+                )
+                if (expectedDur < PlaybackRecoveryPolicy.MIN_DURATION_FOR_TRUNCATED_EOF_CHECK_MS &&
+                    playerDur < PlaybackRecoveryPolicy.MIN_DURATION_FOR_TRUNCATED_EOF_CHECK_MS
+                ) {
+                    assertFalse("Durations < 60s must NEVER trigger truncated EOF at case $idx", remoteTruncated)
+                }
+
+                // Exercise real disk reads on 50 representative fuzz cases
+                if (idx % 20 == 0) {
+                    val f = File(tempDir, "fuzz_$idx.bin").apply { writeBytes(blob) }
+                    val localSuspected = PlaybackRecoveryPolicy.isSuspectedPreviewLocalFile(f, expectedDur)
+                    if (expectedDur < PlaybackRecoveryPolicy.MIN_EXPECTED_DURATION_FOR_PREVIEW_CHECK_MS || blob.isEmpty()) {
+                        assertFalse("Short/empty disk fuzz file must not trigger preview at case $idx", localSuspected)
+                    }
+                    f.delete()
+                }
+            }
+        } finally {
+            runCatching { tempDir.deleteRecursively() }
         }
     }
 }

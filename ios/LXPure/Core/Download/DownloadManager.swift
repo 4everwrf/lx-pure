@@ -161,23 +161,35 @@ final class DownloadManager: @unchecked Sendable {
     private let libraryStore: LibraryStore
     private let session: URLSession
     private let userApiManager: UserApiManager
+    private let customDownloadDirectory: URL?
     private let lock = NSLock()
     private let ioQueue = DispatchQueue(label: "com.lxpure.download.io", qos: .utility)
     private var activeTasks: [String: Task<Void, Never>] = [:]
     private var activeTaskTokens: [String: UUID] = [:]
 
     var downloadDirectory: URL {
-        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
-            ?? FileManager.default.temporaryDirectory
-        let dir = docs.appendingPathComponent("Downloads", isDirectory: true)
+        let dir: URL
+        if let customDownloadDirectory {
+            dir = customDownloadDirectory
+        } else {
+            let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
+                ?? FileManager.default.temporaryDirectory
+            dir = docs.appendingPathComponent("Downloads", isDirectory: true)
+        }
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir
     }
 
-    init(libraryStore: LibraryStore, session: URLSession, userApiManager: UserApiManager) {
+    init(
+        libraryStore: LibraryStore,
+        session: URLSession,
+        userApiManager: UserApiManager,
+        downloadDirectory: URL? = nil
+    ) {
         self.libraryStore = libraryStore
         self.session = session
         self.userApiManager = userApiManager
+        self.customDownloadDirectory = downloadDirectory
 
         // Reconcile any .queued/.downloading rows stranded by a previous force-quit/crash
         Task { [weak self] in
@@ -192,13 +204,20 @@ final class DownloadManager: @unchecked Sendable {
                     let resolved = self.resolveStoredDownloadURL(stored, in: dir)
                     try? fm.removeItem(at: resolved)
                 }
-                if let files = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) {
+                if self.withLock({ self.activeTasks.isEmpty }),
+                   let files = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) {
                     for file in files where file.lastPathComponent.hasSuffix(".part") {
                         try? fm.removeItem(at: file)
                     }
                 }
             }
         }
+    }
+
+    private func withLock<T>(_ body: () -> T) -> T {
+        lock.lock()
+        defer { lock.unlock() }
+        return body()
     }
 
     static func isDisallowedAudioContentType(_ contentType: String?) -> Bool {
@@ -334,7 +353,7 @@ final class DownloadManager: @unchecked Sendable {
         )
         guard !Task.isCancelled && isTokenActive(track.id, token: token) else { return }
 
-        let resolved: ResolvedStream
+        var resolved: ResolvedStream
         switch resolveResult {
         case .success(let stream):
             resolved = stream
@@ -356,13 +375,14 @@ final class DownloadManager: @unchecked Sendable {
         }
 
         let startedAtMs = Int64(Date().timeIntervalSince1970 * 1000)
+        let initialQuality = resolved.quality
         await MainActor.run {
             guard !Task.isCancelled && self.isTokenActive(track.id, token: token) else { return }
             self.libraryStore.upsertDownload(
                 DownloadRecord(
                     trackId: track.id,
                     track: track,
-                    quality: resolved.quality,
+                    quality: initialQuality,
                     status: .downloading,
                     progress: 0.01,
                     filePath: nil,
@@ -376,7 +396,7 @@ final class DownloadManager: @unchecked Sendable {
         }
 
         do {
-            let dlOutput = try await downloadAudioToPartFile(
+            var dlOutput = try await downloadAudioToPartFile(
                 remoteUrl: remoteUrl,
                 partUrl: partUrl,
                 track: track,
@@ -389,12 +409,142 @@ final class DownloadManager: @unchecked Sendable {
                 return
             }
 
-            let actualSize: Int64 = (try? FileManager.default.attributesOfItem(atPath: dlOutput.tempFileURL.path)[.size] as? Int64) ?? 0
+            var actualSize: Int64 = (try? FileManager.default.attributesOfItem(atPath: dlOutput.tempFileURL.path)[.size] as? Int64) ?? 0
             if actualSize <= 4096 {
                 throw LxRuntimeError.message("音频文件异常（仅 \(actualSize) 字节）")
             }
             if dlOutput.expectedLength > 0 && actualSize < dlOutput.expectedLength {
                 throw LxRuntimeError.message("下载不完整（已接收 \(actualSize)/\(dlOutput.expectedLength) 字节）")
+            }
+
+            let initialTempUrl = dlOutput.tempFileURL
+            let initialIsPreview: Bool = await withCheckedContinuation { cont in
+                self.ioQueue.async {
+                    cont.resume(
+                        returning: PlaybackRecoveryPolicy.isSuspectedPreviewLocalFile(
+                            at: initialTempUrl,
+                            expectedDurationMs: track.durationMs
+                        )
+                    )
+                }
+            }
+            if initialIsPreview {
+                try? FileManager.default.removeItem(at: initialTempUrl)
+                var excludedSourcePlatforms = Set<String>()
+                var excludedSourceTracks = Set<String>()
+                var excludedTrackIds = Set<String>()
+                excludedSourcePlatforms.insert(
+                    UserApiManager.sourcePlatformKey(
+                        sourceId: resolved.sourceId,
+                        platformCode: resolved.resolvedTrack.source.code
+                    )
+                )
+                excludedSourceTracks.insert(
+                    UserApiManager.sourceTrackKey(
+                        sourceId: resolved.sourceId,
+                        trackId: resolved.resolvedTrack.id
+                    )
+                )
+                if resolved.resolvedTrack.id != track.id {
+                    excludedTrackIds.insert(resolved.resolvedTrack.id)
+                }
+
+                let retryResolveResult = await userApiManager.resolveStream(
+                    track: track,
+                    preferredQuality: preferredQuality,
+                    allowCrossPlatformFallback: true,
+                    excludedTrackIds: excludedTrackIds,
+                    excludedSourcePlatforms: excludedSourcePlatforms,
+                    excludedSourceTracks: excludedSourceTracks
+                )
+                guard !Task.isCancelled && isTokenActive(track.id, token: token) else { return }
+
+                let retryStream: ResolvedStream
+                switch retryResolveResult {
+                case .success(let stream):
+                    retryStream = stream
+                case .failure(let err):
+                    if err is CancellationError || (err as NSError).code == NSURLErrorCancelled {
+                        return
+                    }
+                    throw LxRuntimeError.message("获取到试听或截断音频，已放弃保存")
+                }
+
+                guard let retryRemoteUrl = LxJsRuntime.parseLenientURL(retryStream.url) else {
+                    throw LxRuntimeError.message("获取到试听或截断音频，已放弃保存")
+                }
+
+                resolved = retryStream
+                let retryQuality = retryStream.quality
+                await MainActor.run {
+                    guard !Task.isCancelled && self.isTokenActive(track.id, token: token) else { return }
+                    self.libraryStore.upsertDownload(
+                        DownloadRecord(
+                            trackId: track.id,
+                            track: track,
+                            quality: retryQuality,
+                            status: .downloading,
+                            progress: 0.01,
+                            filePath: nil,
+                            totalBytes: 0,
+                            errorMessage: nil,
+                            updatedAt: startedAtMs
+                        ),
+                        persist: false,
+                        reorder: false
+                    )
+                }
+
+                let retryOutput: TrackDownloadOutput
+                do {
+                    retryOutput = try await downloadAudioToPartFile(
+                        remoteUrl: retryRemoteUrl,
+                        partUrl: partUrl,
+                        track: track,
+                        quality: retryQuality,
+                        startedAtMs: startedAtMs,
+                        token: token
+                    )
+                } catch {
+                    if error is CancellationError ||
+                        (error as NSError).code == NSURLErrorCancelled ||
+                        Task.isCancelled ||
+                        !isTokenActive(track.id, token: token) {
+                        throw error
+                    }
+                    try? FileManager.default.removeItem(at: partUrl)
+                    throw LxRuntimeError.message("获取到试听或截断音频，已放弃保存")
+                }
+
+                guard !Task.isCancelled && isTokenActive(track.id, token: token) else {
+                    try? FileManager.default.removeItem(at: retryOutput.tempFileURL)
+                    return
+                }
+
+                let retryTempUrl = retryOutput.tempFileURL
+                let retrySize: Int64 = (try? FileManager.default.attributesOfItem(atPath: retryTempUrl.path)[.size] as? Int64) ?? 0
+                if retrySize <= 4096 || (retryOutput.expectedLength > 0 && retrySize < retryOutput.expectedLength) {
+                    try? FileManager.default.removeItem(at: retryTempUrl)
+                    throw LxRuntimeError.message("获取到试听或截断音频，已放弃保存")
+                }
+
+                let retryIsPreview: Bool = await withCheckedContinuation { cont in
+                    self.ioQueue.async {
+                        cont.resume(
+                            returning: PlaybackRecoveryPolicy.isSuspectedPreviewLocalFile(
+                                at: retryTempUrl,
+                                expectedDurationMs: track.durationMs
+                            )
+                        )
+                    }
+                }
+                if retryIsPreview {
+                    try? FileManager.default.removeItem(at: retryTempUrl)
+                    throw LxRuntimeError.message("获取到试听或截断音频，已放弃保存")
+                }
+
+                dlOutput = retryOutput
+                actualSize = retrySize
             }
 
             let ext = AudioCacheManager.inferExtension(
@@ -408,6 +558,7 @@ final class DownloadManager: @unchecked Sendable {
             let outUrl = downloadDirectory.appendingPathComponent(finalFileName)
 
             let dir = downloadDirectory
+            let finalTempUrl = dlOutput.tempFileURL
             try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
                 self.ioQueue.async {
                     do {
@@ -415,7 +566,7 @@ final class DownloadManager: @unchecked Sendable {
                         if fm.fileExists(atPath: outUrl.path) {
                             try fm.removeItem(at: outUrl)
                         }
-                        try fm.moveItem(at: dlOutput.tempFileURL, to: outUrl)
+                        try fm.moveItem(at: finalTempUrl, to: outUrl)
                         if let prev = previousStoredPath, !prev.isEmpty {
                             let prevUrl = self.resolveStoredDownloadURL(prev, in: dir)
                             if prevUrl.standardizedFileURL != outUrl.standardizedFileURL {
@@ -436,16 +587,19 @@ final class DownloadManager: @unchecked Sendable {
 
             var completedTrack = track
             completedTrack.cachedFilePath = finalFileName
+            let finalCompletedTrack = completedTrack
+            let finalQuality = resolved.quality
+            let finalTotalBytes = actualSize
             await MainActor.run {
                 guard !Task.isCancelled && self.isTokenActive(track.id, token: token) else { return }
                 self.libraryStore.upsertDownload(DownloadRecord(
                     trackId: track.id,
-                    track: completedTrack,
-                    quality: resolved.quality,
+                    track: finalCompletedTrack,
+                    quality: finalQuality,
                     status: .completed,
                     progress: 1.0,
                     filePath: finalFileName,
-                    totalBytes: actualSize,
+                    totalBytes: finalTotalBytes,
                     errorMessage: nil,
                     updatedAt: Int64(Date().timeIntervalSince1970 * 1000)
                 ))
@@ -456,7 +610,7 @@ final class DownloadManager: @unchecked Sendable {
                     self.activeTasks.removeValue(forKey: track.id)
                 }
                 self.lock.unlock()
-                onFeedback?("已离线保存《\(track.title)》(\(resolved.quality.badge))")
+                onFeedback?("已离线保存《\(track.title)》(\(finalQuality.badge))")
             }
         } catch {
             if error is CancellationError || (error as NSError).code == NSURLErrorCancelled || Task.isCancelled || !isTokenActive(track.id, token: token) {
@@ -487,6 +641,9 @@ final class DownloadManager: @unchecked Sendable {
         config.timeoutIntervalForRequest = 30
         config.timeoutIntervalForResource = 900
         config.waitsForConnectivity = false
+        if let protocolClasses = session.configuration.protocolClasses, !protocolClasses.isEmpty {
+            config.protocolClasses = protocolClasses
+        }
 
         var req = URLRequest(url: remoteUrl, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 30)
         req.setValue("Mozilla/5.0 (Windows NT 10.0; Win64; x64)", forHTTPHeaderField: "User-Agent")
@@ -580,11 +737,12 @@ final class DownloadManager: @unchecked Sendable {
         }
     }
 
-    func localCachedFileURL(for trackId: String) async -> URL? {
+    func localCachedFileURL(for trackId: String, expectedDurationMs: Int64 = 0) async -> URL? {
         let record = await MainActor.run { libraryStore.downloadRecord(for: trackId) }
         guard let record, record.status == .completed, let storedPath = record.filePath, !storedPath.isEmpty else {
             return nil
         }
+        let effectiveExpectedMs = expectedDurationMs > 0 ? expectedDurationMs : record.track.durationMs
         let dir = downloadDirectory
         let resolved: URL? = await withCheckedContinuation { cont in
             ioQueue.async {
@@ -593,16 +751,28 @@ final class DownloadManager: @unchecked Sendable {
                    let attrs = try? FileManager.default.attributesOfItem(atPath: candidate.path),
                    let size = attrs[.size] as? Int64,
                    size > 1024 {
-                    cont.resume(returning: candidate)
+                    if PlaybackRecoveryPolicy.isSuspectedPreviewLocalFile(
+                        at: candidate,
+                        expectedDurationMs: effectiveExpectedMs
+                    ) {
+                        try? FileManager.default.removeItem(at: candidate)
+                        cont.resume(returning: nil)
+                    } else {
+                        cont.resume(returning: candidate)
+                    }
                 } else {
                     cont.resume(returning: nil)
                 }
             }
         }
         if resolved == nil {
-            // Self-heal stale .completed record whose file was deleted in Files app
+            // Self-heal stale .completed record whose file was deleted in Files app or purged as a suspected preview
+            let snapshotUpdatedAt = record.updatedAt
             await MainActor.run {
-                if self.libraryStore.downloadRecord(for: trackId)?.status == .completed {
+                let current = self.libraryStore.downloadRecord(for: trackId)
+                if current?.status == .completed &&
+                    current?.filePath == storedPath &&
+                    current?.updatedAt == snapshotUpdatedAt {
                     self.libraryStore.deleteDownloadRecord(trackId: trackId)
                 }
             }

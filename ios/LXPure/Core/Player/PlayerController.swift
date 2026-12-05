@@ -68,6 +68,7 @@ private struct PendingBackgroundCache {
     let remoteUrlString: String
     let cacheKey: String
     let quality: AudioQuality
+    let expectedDurationMs: Int64
 }
 
 @MainActor
@@ -1314,7 +1315,11 @@ final class PlayerController: ObservableObject {
             }
 
             // 2. Offline downloaded file (bypassed on explicit online source switch or runtime error fallback)
-            if resetRecoveryState && !bypassOfflineCache, let offlineUrl = await self.downloadManager.localCachedFileURL(for: track.id) {
+            if resetRecoveryState && !bypassOfflineCache,
+               let offlineUrl = await self.downloadManager.localCachedFileURL(
+                   for: track.id,
+                   expectedDurationMs: track.durationMs
+               ) {
                 guard self.activeLoadToken == loadToken else { return }
                 self.playPreparedTrack(
                     track: track,
@@ -1415,7 +1420,10 @@ final class PlayerController: ObservableObject {
                 )
                 // Check scoped disk cache (keyed by track + resolvedTrack + source + script revision + quality)
                 if resetRecoveryState && !preserveExclusions,
-                   let cachedUrl = await self.audioCacheManager.cachedFileURLAsync(for: finalCacheKey) {
+                   let cachedUrl = await self.audioCacheManager.cachedFileURLAsync(
+                       for: finalCacheKey,
+                       expectedDurationMs: track.durationMs
+                   ) {
                     guard self.activeLoadToken == loadToken else { return }
                     self.playPreparedTrack(
                         track: track,
@@ -1513,7 +1521,10 @@ final class PlayerController: ObservableObject {
 
         guard !candidates.isEmpty else { return nil }
         let keys = candidates.map(\.cacheKey)
-        guard let hit = await audioCacheManager.firstCachedFileAsync(for: keys) else { return nil }
+        guard let hit = await audioCacheManager.firstCachedFileAsync(
+            for: keys,
+            expectedDurationMs: track.durationMs
+        ) else { return nil }
         let matched = candidates[hit.index]
         return (url: hit.url, source: matched.source, quality: matched.quality, cacheKey: matched.cacheKey)
     }
@@ -1578,7 +1589,8 @@ final class PlayerController: ObservableObject {
             pendingBackgroundCache = PendingBackgroundCache(
                 remoteUrlString: url.absoluteString,
                 cacheKey: cacheKey,
-                quality: quality
+                quality: quality,
+                expectedDurationMs: track.durationMs
             )
         } else {
             pendingBackgroundCache = nil
@@ -1616,7 +1628,8 @@ final class PlayerController: ObservableObject {
         audioCacheManager.cacheInBackground(
             remoteUrlString: pending.remoteUrlString,
             cacheKey: pending.cacheKey,
-            quality: pending.quality
+            quality: pending.quality,
+            expectedDurationMs: max(pending.expectedDurationMs, max(progress.durationMs, state.durationMs))
         )
     }
 
@@ -1785,7 +1798,11 @@ final class PlayerController: ObservableObject {
         }
     }
 
-    private func handleRuntimePlaybackError(item: AVPlayerItem, error: Error?) {
+    private func handleRuntimePlaybackError(
+        item: AVPlayerItem,
+        error: Error?,
+        forcedKind: PlaybackErrorKind? = nil
+    ) {
         guard let track = state.currentTrack, !isRecoveringError else { return }
         if track.isLocal {
             handleResolutionFailure(
@@ -1808,7 +1825,7 @@ final class PlayerController: ObservableObject {
         let wasReady = hasEnteredReadyForActiveMedia
         let httpCode = item.errorLog()?.events.last?.errorStatusCode
         let normalizedCode = (httpCode != nil && httpCode! >= 400) ? httpCode : nil
-        let kind = PlaybackRecoveryPolicy.classify(error: error, httpStatusCode: normalizedCode)
+        let kind = forcedKind ?? PlaybackRecoveryPolicy.classify(error: error, httpStatusCode: normalizedCode)
 
         guard runtimeRetryCount < PlaybackRecoveryPolicy.maxRuntimeRetries else {
             let noSource = !userApiManager.hasReadySource()
@@ -1860,7 +1877,11 @@ final class PlayerController: ObservableObject {
         case .expiredOrDeniedUrl:
             events.send(PlayerUiEvent(message: plan.excludeCurrentSource ? "当前音源不可用，正在自动换源播放…" : "音频链接已刷新，正在无缝续播…"))
         case .streamOrSourceBroken:
-            events.send(PlayerUiEvent(message: "音频流异常，正在自动切换备用音源续播…"))
+            let errMsg = error?.localizedDescription ?? ""
+            let toastMsg = errMsg.contains("提前中断")
+                ? "音频流提前中断，正在自动切换备用音源续播…"
+                : "音频流异常，正在自动切换备用音源续播…"
+            events.send(PlayerUiEvent(message: toastMsg))
         }
 
         recoveryTask?.cancel()
@@ -1901,6 +1922,13 @@ final class PlayerController: ObservableObject {
         return false
     }
 
+    private func isAppOfflineDownloadItem(_ item: AVPlayerItem, track: Track) -> Bool {
+        guard !track.isLocal, activeCacheKey == nil else { return false }
+        return state.activeQualityBadge == "离线" ||
+            state.activeProviderName == "已离线保存" ||
+            state.activeProviderName == "离线缓存"
+    }
+
     private func maybeRecoverFromSuspectedPreviewDuration(item: AVPlayerItem, actualDurationMs: Int64) -> Bool {
         guard actualDurationMs > 0,
               resolveTask == nil,
@@ -1910,6 +1938,70 @@ final class PlayerController: ObservableObject {
               let track = state.currentTrack else {
             return false
         }
+        // User's own imported local files are always exempt from preview detection
+        if track.isLocal {
+            return false
+        }
+
+        if isAppOfflineDownloadItem(item, track: track) {
+            guard PlaybackRecoveryPolicy.isSuspectedPreviewOrTruncatedDuration(
+                expectedDurationMs: track.durationMs,
+                actualDurationMs: actualDurationMs,
+                isLocalOrOfflineTrack: false
+            ) else {
+                return false
+            }
+            guard networkAdvisor.isNetworkConnected() && userApiManager.hasReadySource() else {
+                return false
+            }
+
+            pendingBackgroundCache = nil
+            pendingInitialSeekMs = nil
+            isSeeking = false
+            activeSeekToken = UUID()
+            clearPreloadedNext()
+            detachCurrentPlayerItem()
+
+            pendingResumePositionMs = 0
+            lastRecoveryStartPositionMs = 0
+            state.durationMs = track.durationMs
+            progress.durationMs = track.durationMs
+            state.positionMs = 0
+            progress.positionMs = 0
+            state.isPlaying = false
+            state.isBuffering = true
+            isRecoveringError = true
+            updateNowPlayingInfo()
+
+            let previewSec = max(actualDurationMs / 1_000, 1)
+            events.send(PlayerUiEvent(message: "检测到离线文件为试听片段（\(previewSec)s），正在清理并切换在线完整音源…"))
+
+            let failedTrackId = track.id
+            let dm = downloadManager
+            let deleteTask = Task {
+                await dm.deleteDownload(trackId: failedTrackId)
+            }
+            recoveryTask?.cancel()
+            recoveryTask = Task { [weak self] in
+                await deleteTask.value
+                try? await Task.sleep(nanoseconds: 150_000_000)
+                guard !Task.isCancelled, let self else { return }
+                self.recoveryTask = nil
+                guard self.state.currentTrack?.id == failedTrackId else {
+                    self.isRecoveringError = false
+                    self.state.isBuffering = false
+                    return
+                }
+                self.loadAndPlayCurrent(
+                    resetRecoveryState: true,
+                    seekToMs: 0,
+                    preferredSourceId: nil,
+                    bypassOfflineCache: true
+                )
+            }
+            return true
+        }
+
         let isLocalOrOffline = isOfflineOrLocalItem(item, track: track)
         guard PlaybackRecoveryPolicy.isSuspectedPreviewOrTruncatedDuration(
             expectedDurationMs: track.durationMs,
@@ -2073,7 +2165,10 @@ final class PlayerController: ObservableObject {
                 }
             }
 
-            if let offlineUrl = await self.downloadManager.localCachedFileURL(for: nextTrack.id) {
+            if let offlineUrl = await self.downloadManager.localCachedFileURL(
+                for: nextTrack.id,
+                expectedDurationMs: nextTrack.durationMs
+            ) {
                 guard !Task.isCancelled else { return }
                 let asset = Self.makeURLAsset(url: offlineUrl, isRemote: false)
                 commitIfStillValid(PreloadedNextItem(
@@ -2104,7 +2199,10 @@ final class PlayerController: ObservableObject {
                     sourceRevision: resolved.sourceRevision,
                     quality: resolved.quality
                 )
-                if let cachedUrl = await self.audioCacheManager.cachedFileURLAsync(for: key) {
+                if let cachedUrl = await self.audioCacheManager.cachedFileURLAsync(
+                    for: key,
+                    expectedDurationMs: nextTrack.durationMs
+                ) {
                     guard !Task.isCancelled else { return }
                     let asset = Self.makeURLAsset(url: cachedUrl, isRemote: false)
                     commitIfStillValid(PreloadedNextItem(
@@ -2310,6 +2408,73 @@ final class PlayerController: ObservableObject {
         handleRuntimePlaybackError(item: item, error: error)
     }
 
+    func simulateItemDidPlayToEndForTesting(
+        endedPositionMs: Int64,
+        playerDurationMs: Int64
+    ) {
+        guard let item = player.currentItem else { return }
+        handleItemDidPlayToEnd(
+            item: item,
+            overridePositionMs: endedPositionMs,
+            overridePlayerDurationMs: playerDurationMs
+        )
+    }
+
+    @discardableResult
+    func simulateDecodedDurationForTesting(actualDurationMs: Int64) -> Bool {
+        guard let item = player.currentItem else { return false }
+        return maybeRecoverFromSuspectedPreviewDuration(item: item, actualDurationMs: actualDurationMs)
+    }
+
+    func setRuntimeRetryCountForTesting(_ count: Int) {
+        runtimeRetryCount = max(count, 0)
+    }
+
+    private func handleItemDidPlayToEnd(
+        item: AVPlayerItem,
+        overridePositionMs: Int64? = nil,
+        overridePlayerDurationMs: Int64? = nil
+    ) {
+        let livePosMs: Int64
+        if let overridePositionMs {
+            livePosMs = overridePositionMs
+        } else {
+            let livePosSec = item.currentTime().seconds
+            let rawLiveMs: Int64 = (livePosSec.isFinite && livePosSec > 0)
+                ? Int64(livePosSec * 1000.0)
+                : 0
+            livePosMs = rawLiveMs > 0 ? rawLiveMs : max(progress.positionMs, 0)
+        }
+        let playerDurMs: Int64
+        if let overridePlayerDurationMs {
+            playerDurMs = overridePlayerDurationMs
+        } else {
+            let playerDurSec = item.duration.seconds
+            playerDurMs = (playerDurSec.isFinite && playerDurSec > 0)
+                ? Int64(playerDurSec * 1000.0)
+                : 0
+        }
+        if let track = state.currentTrack,
+           !isRecoveringError,
+           resolveTask == nil,
+           PlaybackRecoveryPolicy.isPrematureTruncatedEof(
+               expectedDurationMs: track.durationMs,
+               playerDurationMs: playerDurMs,
+               endedPositionMs: livePosMs,
+               isLocalOrOfflineTrack: isOfflineOrLocalItem(item, track: track)
+           ) {
+            pendingResumePositionMs = livePosMs
+            progress.positionMs = livePosMs
+            handleRuntimePlaybackError(
+                item: item,
+                error: LxRuntimeError.message("音频流提前中断"),
+                forcedKind: .streamOrSourceBroken
+            )
+            return
+        }
+        next(isAutoAdvance: true)
+    }
+
     private func observePlayerState() {
         timeControlObservation = player.observe(\.timeControlStatus, options: [.new]) { [weak self] _, _ in
             Task { @MainActor in
@@ -2512,7 +2677,7 @@ final class PlayerController: ObservableObject {
         ) { [weak self, weak item] _ in
             MainActor.assumeIsolated {
                 guard let self, let item, self.player.currentItem == item else { return }
-                self.next(isAutoAdvance: true)
+                self.handleItemDidPlayToEnd(item: item)
             }
         }
 

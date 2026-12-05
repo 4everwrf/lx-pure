@@ -3,6 +3,7 @@ package com.lxpure.music.core.download
 import android.content.Context
 import android.os.Environment
 import android.util.Log
+import com.lxpure.music.core.player.PlaybackRecoveryPolicy
 import com.lxpure.music.core.userapi.UserApiManager
 import com.lxpure.music.data.local.DownloadDao
 import com.lxpure.music.data.local.DownloadEntity
@@ -31,25 +32,47 @@ import java.io.FileOutputStream
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 
-class DownloadManager(
-    private val context: Context,
+class DownloadManager private constructor(
+    private val context: Context?,
     private val downloadDao: DownloadDao,
     private val httpClient: OkHttpClient,
-    private val userApiManager: UserApiManager
+    private val userApiManager: UserApiManager,
+    private val downloadDirOverride: File? = null,
+    private val recoverOnInit: Boolean = true,
+    private val loggerWarn: (String) -> Unit = { msg -> Log.w("DownloadManager", msg) }
 ) {
+    constructor(
+        context: Context,
+        downloadDao: DownloadDao,
+        httpClient: OkHttpClient,
+        userApiManager: UserApiManager
+    ) : this(
+        context = context,
+        downloadDao = downloadDao,
+        httpClient = httpClient,
+        userApiManager = userApiManager,
+        downloadDirOverride = null,
+        recoverOnInit = true
+    )
+
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val activeJobs = ConcurrentHashMap<String, Job>()
 
     init {
-        scope.launch {
-            recoverInterruptedDownloads()
+        if (recoverOnInit) {
+            scope.launch {
+                recoverInterruptedDownloads()
+            }
         }
     }
 
     val downloadDir: File
         get() {
-            val baseDir = context.getExternalFilesDir(Environment.DIRECTORY_MUSIC) ?: context.filesDir
-            val dir = File(baseDir, "LXPure")
+            val dir = downloadDirOverride ?: run {
+                val appCtx = requireNotNull(context) { "DownloadManager requires Context or downloadDirOverride" }
+                val baseDir = appCtx.getExternalFilesDir(Environment.DIRECTORY_MUSIC) ?: appCtx.filesDir
+                File(baseDir, "LXPure")
+            }
             if (!dir.exists()) dir.mkdirs()
             return dir
         }
@@ -83,7 +106,7 @@ class DownloadManager(
                 }
             }
         }.onFailure { err ->
-            Log.w("DownloadManager", "Failed to recover interrupted downloads: ${err.message}")
+            loggerWarn("Failed to recover interrupted downloads: ${err.message}")
         }
     }
 
@@ -111,132 +134,181 @@ class DownloadManager(
                     )
                 )
 
-                val resolved = userApiManager.resolveStream(track, preferredQuality, allowCrossPlatformFallback = true)
-                    .getOrElse { err ->
+                val excludedTrackIds = mutableSetOf<String>()
+                val excludedSourcePlatforms = mutableSetOf<String>()
+                val excludedSourceTracks = mutableSetOf<String>()
+
+                for (attempt in 0..1) {
+                    val resolved = userApiManager.resolveStream(
+                        track = track,
+                        preferredQuality = preferredQuality,
+                        allowCrossPlatformFallback = true,
+                        excludedTrackIds = excludedTrackIds.toSet(),
+                        excludedSourcePlatforms = excludedSourcePlatforms.toSet(),
+                        excludedSourceTracks = excludedSourceTracks.toSet()
+                    ).getOrElse { err ->
                         if (err is CancellationException || !currentCoroutineContext().isActive) {
                             throw CancellationException("Download cancelled during resolve")
+                        }
+                        if (attempt > 0) {
+                            throw IllegalStateException("获取到试听或截断音频，已放弃保存")
                         }
                         markFailed(track, preferredQuality, err.message ?: "无法获取下载链接")
                         onFeedback?.invoke(err.message ?: "下载失败")
                         return@launch
                     }
 
-                ensureActive()
-
-                val request = Request.Builder()
-                    .url(resolved.url)
-                    .cacheControl(CacheControl.FORCE_NETWORK)
-                    .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
-                    .build()
-
-                val call = httpClient.newCall(request)
-                cancelHandle = currentCoroutineContext()[Job]?.invokeOnCompletion { call.cancel() }
-
-                call.execute().use { resp ->
                     ensureActive()
-                    if (!resp.isSuccessful) error("服务器返回 HTTP ${resp.code}")
-                    val contentType = resp.header("Content-Type")
-                    if (isDisallowedAudioContentType(contentType)) {
-                        error("音源返回了非音频响应 (${contentType.orEmpty().substringBefore(';').trim()})")
-                    }
-                    val body = resp.body ?: error("响应体为空")
-                    val total = body.contentLength().coerceAtLeast(0L)
-                    val ext = inferAudioExtension(
-                        urlPath = resp.request.url.encodedPath,
-                        contentType = contentType,
-                        contentDisposition = resp.header("Content-Disposition"),
-                        quality = resolved.quality
-                    )
-                    val safeName = sanitizeFileName("${track.artist} - ${track.title}")
-                    val idSuffix = sanitizeFileName(track.id).takeLast(8).ifBlank { "id" }
-                    val outFile = File(downloadDir, "${safeName}_${idSuffix}.$ext")
-                    val tempPart = File(downloadDir, "${outFile.name}.${System.nanoTime()}.part")
-                    partFile = tempPart
 
-                    var downloaded = 0L
-                    var lastEmit = 0L
+                    val request = Request.Builder()
+                        .url(resolved.url)
+                        .cacheControl(CacheControl.FORCE_NETWORK)
+                        .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
+                        .build()
 
-                    downloadDao.upsert(
-                        DownloadEntity(
-                            trackId = track.id,
-                            trackJson = roomJson.encodeToString(track),
-                            quality = resolved.quality.lxType,
-                            status = DownloadStatus.DOWNLOADING.name,
-                            progress = 0.01f,
-                            filePath = null,
-                            totalBytes = total,
-                            errorMessage = null
-                        )
-                    )
+                    val call = httpClient.newCall(request)
+                    cancelHandle?.dispose()
+                    cancelHandle = currentCoroutineContext()[Job]?.invokeOnCompletion { call.cancel() }
 
-                    body.byteStream().use { input ->
-                        FileOutputStream(tempPart).use { output ->
-                            val buffer = ByteArray(16 * 1024)
-                            while (true) {
-                                ensureActive()
-                                val read = input.read(buffer)
-                                if (read == -1) break
-                                output.write(buffer, 0, read)
-                                downloaded += read
-                                val now = System.currentTimeMillis()
-                                if (now - lastEmit >= 300L) {
-                                    lastEmit = now
-                                    val progress = if (total > 0L) (downloaded.toFloat() / total).coerceIn(0f, 0.99f) else 0.5f
-                                    downloadDao.upsert(
-                                        DownloadEntity(
-                                            trackId = track.id,
-                                            trackJson = roomJson.encodeToString(track),
-                                            quality = resolved.quality.lxType,
-                                            status = DownloadStatus.DOWNLOADING.name,
-                                            progress = progress,
-                                            filePath = null,
-                                            totalBytes = total.coerceAtLeast(downloaded),
-                                            errorMessage = null
-                                        )
-                                    )
+                    var shouldRetryAlternate = false
+                    try {
+                        call.execute().use { resp ->
+                            ensureActive()
+                            if (!resp.isSuccessful) error("服务器返回 HTTP ${resp.code}")
+                            val contentType = resp.header("Content-Type")
+                            if (isDisallowedAudioContentType(contentType)) {
+                                error("音源返回了非音频响应 (${contentType.orEmpty().substringBefore(';').trim()})")
+                            }
+                            val body = resp.body ?: error("响应体为空")
+                            val total = body.contentLength().coerceAtLeast(0L)
+                            val ext = inferAudioExtension(
+                                urlPath = resp.request.url.encodedPath,
+                                contentType = contentType,
+                                contentDisposition = resp.header("Content-Disposition"),
+                                quality = resolved.quality
+                            )
+                            val safeName = sanitizeFileName("${track.artist} - ${track.title}")
+                            val idSuffix = sanitizeFileName(track.id).takeLast(8).ifBlank { "id" }
+                            val outFile = File(downloadDir, "${safeName}_${idSuffix}.$ext")
+                            val tempPart = File(downloadDir, "${outFile.name}.${System.nanoTime()}.part")
+                            partFile = tempPart
+
+                            var downloaded = 0L
+                            var lastEmit = 0L
+
+                            downloadDao.upsert(
+                                DownloadEntity(
+                                    trackId = track.id,
+                                    trackJson = roomJson.encodeToString(track),
+                                    quality = resolved.quality.lxType,
+                                    status = DownloadStatus.DOWNLOADING.name,
+                                    progress = 0.01f,
+                                    filePath = null,
+                                    totalBytes = total,
+                                    errorMessage = null
+                                )
+                            )
+
+                            body.byteStream().use { input ->
+                                FileOutputStream(tempPart).use { output ->
+                                    val buffer = ByteArray(16 * 1024)
+                                    while (true) {
+                                        ensureActive()
+                                        val read = input.read(buffer)
+                                        if (read == -1) break
+                                        output.write(buffer, 0, read)
+                                        downloaded += read
+                                        val now = System.currentTimeMillis()
+                                        if (now - lastEmit >= 300L) {
+                                            lastEmit = now
+                                            val progress = if (total > 0L) (downloaded.toFloat() / total).coerceIn(0f, 0.99f) else 0.5f
+                                            downloadDao.upsert(
+                                                DownloadEntity(
+                                                    trackId = track.id,
+                                                    trackJson = roomJson.encodeToString(track),
+                                                    quality = resolved.quality.lxType,
+                                                    status = DownloadStatus.DOWNLOADING.name,
+                                                    progress = progress,
+                                                    filePath = null,
+                                                    totalBytes = total.coerceAtLeast(downloaded),
+                                                    errorMessage = null
+                                                )
+                                            )
+                                        }
+                                    }
+                                    output.flush()
                                 }
                             }
-                            output.flush()
+
+                            ensureActive()
+                            if (downloaded <= 1024L) {
+                                error("音频文件异常（仅 ${downloaded} 字节）")
+                            }
+                            if (total > 0L && downloaded < total) {
+                                error("下载不完整（已接收 ${downloaded}/${total} 字节）")
+                            }
+
+                            if (PlaybackRecoveryPolicy.isSuspectedPreviewLocalFile(tempPart, track.durationMs)) {
+                                runCatching { tempPart.delete() }
+                                partFile = null
+                                if (attempt == 0) {
+                                    val resolvedTrack = resolved.resolvedTrack
+                                    excludedSourcePlatforms.add(
+                                        UserApiManager.sourcePlatformKey(resolved.sourceId, resolvedTrack.source.code)
+                                    )
+                                    excludedSourceTracks.add(
+                                        UserApiManager.sourceTrackKey(resolved.sourceId, resolvedTrack.id)
+                                    )
+                                    if (resolvedTrack.id != track.id) {
+                                        excludedTrackIds.add(resolvedTrack.id)
+                                    }
+                                    loggerWarn(
+                                        "Detected suspected preview download for ${track.title} from ${resolved.providerName}; retrying alternate source"
+                                    )
+                                    shouldRetryAlternate = true
+                                } else {
+                                    throw IllegalStateException("获取到试听或截断音频，已放弃保存")
+                                }
+                            } else {
+                                if (outFile.exists()) {
+                                    outFile.delete()
+                                }
+                                val moved = tempPart.renameTo(outFile)
+                                if (!moved) {
+                                    tempPart.copyTo(outFile, overwrite = true)
+                                    tempPart.delete()
+                                }
+                                partFile = null
+
+                                if (!previousPath.isNullOrBlank() && previousPath != outFile.absolutePath) {
+                                    runCatching { File(previousPath).delete() }
+                                }
+
+                                ensureActive()
+                                val completedTrack = track.copy(cachedFilePath = outFile.absolutePath)
+                                downloadDao.upsert(
+                                    DownloadEntity(
+                                        trackId = track.id,
+                                        trackJson = roomJson.encodeToString(completedTrack),
+                                        quality = resolved.quality.lxType,
+                                        status = DownloadStatus.COMPLETED.name,
+                                        progress = 1f,
+                                        filePath = outFile.absolutePath,
+                                        totalBytes = outFile.length(),
+                                        errorMessage = null
+                                    )
+                                )
+                                onFeedback?.invoke("已离线保存《${track.title}》(${resolved.quality.badge})")
+                            }
                         }
+                    } finally {
+                        cancelHandle?.dispose()
+                        cancelHandle = null
                     }
 
-                    ensureActive()
-                    if (downloaded <= 1024L) {
-                        error("音频文件异常（仅 ${downloaded} 字节）")
+                    if (!shouldRetryAlternate) {
+                        break
                     }
-                    if (total > 0L && downloaded < total) {
-                        error("下载不完整（已接收 ${downloaded}/${total} 字节）")
-                    }
-
-                    if (outFile.exists()) {
-                        outFile.delete()
-                    }
-                    val moved = tempPart.renameTo(outFile)
-                    if (!moved) {
-                        tempPart.copyTo(outFile, overwrite = true)
-                        tempPart.delete()
-                    }
-                    partFile = null
-
-                    if (!previousPath.isNullOrBlank() && previousPath != outFile.absolutePath) {
-                        runCatching { File(previousPath).delete() }
-                    }
-
-                    ensureActive()
-                    val completedTrack = track.copy(cachedFilePath = outFile.absolutePath)
-                    downloadDao.upsert(
-                        DownloadEntity(
-                            trackId = track.id,
-                            trackJson = roomJson.encodeToString(completedTrack),
-                            quality = resolved.quality.lxType,
-                            status = DownloadStatus.COMPLETED.name,
-                            progress = 1f,
-                            filePath = outFile.absolutePath,
-                            totalBytes = outFile.length(),
-                            errorMessage = null
-                        )
-                    )
-                    onFeedback?.invoke("已离线保存《${track.title}》(${resolved.quality.badge})")
                 }
             } catch (ce: CancellationException) {
                 partFile?.let { runCatching { it.delete() } }
@@ -262,13 +334,23 @@ class DownloadManager(
         job.start()
     }
 
-    suspend fun getLocalCachedPath(trackId: String): String? = withContext(Dispatchers.IO) {
+    suspend fun getLocalCachedPath(trackId: String, expectedDurationMs: Long = 0L): String? = withContext(Dispatchers.IO) {
         val record = downloadDao.getById(trackId) ?: return@withContext null
         if (record.status == DownloadStatus.COMPLETED.name) {
             val path = record.filePath
             if (!path.isNullOrBlank()) {
                 val file = File(path)
                 if (file.isFile && file.length() > 1024L) {
+                    val effectiveExpectedMs = expectedDurationMs.takeIf { it > 0L }
+                        ?: runCatching { roomJson.decodeFromString<Track>(record.trackJson).durationMs }.getOrDefault(0L)
+                    if (PlaybackRecoveryPolicy.isSuspectedPreviewLocalFile(file, effectiveExpectedMs)) {
+                        loggerWarn(
+                            "Self-healing suspected preview offline file for trackId=$trackId (size=${file.length()}, expected=${effectiveExpectedMs}ms)"
+                        )
+                        runCatching { file.delete() }
+                        downloadDao.delete(trackId)
+                        return@withContext null
+                    }
                     return@withContext file.absolutePath
                 }
             }
@@ -312,6 +394,21 @@ class DownloadManager(
         private val CONTROL_CHARS_REGEX = Regex("\\p{Cntrl}")
         private val CONTENT_DISPOSITION_EXT_REGEX = Regex("filename\\*?=['\"]?[^'\"\\s;]+\\.([A-Za-z0-9]{2,5})['\"]?", RegexOption.IGNORE_CASE)
         private val SUPPORTED_EXTENSIONS = setOf("flac", "mp3", "m4a", "aac", "ogg", "opus", "wav")
+
+        internal fun createForTesting(
+            downloadDir: File,
+            downloadDao: DownloadDao,
+            httpClient: OkHttpClient,
+            userApiManager: UserApiManager
+        ): DownloadManager = DownloadManager(
+            context = null,
+            downloadDao = downloadDao,
+            httpClient = httpClient,
+            userApiManager = userApiManager,
+            downloadDirOverride = downloadDir,
+            recoverOnInit = false,
+            loggerWarn = {}
+        )
 
         fun isDisallowedAudioContentType(contentType: String?): Boolean {
             val normalized = contentType?.substringBefore(';')?.trim()?.lowercase(Locale.ROOT).orEmpty()

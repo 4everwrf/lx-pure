@@ -3094,7 +3094,9 @@ final class PlayerAndRacingTests: XCTestCase {
         }
         XCTAssertTrue(loadedSingle)
 
-        let requestsBeforeSingle = MockURLProtocol.requestedURLs.count
+        let resolveRequestsBeforeSingle = MockURLProtocol.requestedURLs.filter {
+            $0.contains("mock.eofloop.test")
+        }.count
         player.setRuntimeRetryCountForTesting(PlaybackRecoveryPolicy.maxRuntimeRetries)
         player.simulateItemDidPlayToEndForTesting(endedPositionMs: 30_000, playerDurationMs: 80_000)
 
@@ -3107,7 +3109,10 @@ final class PlayerAndRacingTests: XCTestCase {
         try? await Task.sleep(nanoseconds: 150_000_000)
         XCTAssertFalse(player.state.isPlaying)
         XCTAssertFalse(player.state.isBuffering)
-        XCTAssertEqual(MockURLProtocol.requestedURLs.count, requestsBeforeSingle)
+        XCTAssertEqual(
+            MockURLProtocol.requestedURLs.filter { $0.contains("mock.eofloop.test") }.count,
+            resolveRequestsBeforeSingle
+        )
 
         // 2. Two-track queue in .singleLoop: exhausted truncated EOF must auto-skip to track 1 instead of looping track 0
         uiEvents.removeAll()

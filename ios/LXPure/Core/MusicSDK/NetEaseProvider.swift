@@ -317,8 +317,11 @@ final class NetEaseProvider: Sendable {
     }
 
     func getLyric(songmid: String) async -> ParsedLyrics {
+        let trimmedMid = songmid.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedMid.isEmpty else { return ParsedLyrics() }
+
         let payload = JsonSafe.stringify([
-            "id": songmid,
+            "id": trimmedMid,
             "cp": false,
             "tv": 0,
             "lv": 0,
@@ -328,11 +331,25 @@ final class NetEaseProvider: Sendable {
             "ytv": 0,
             "yrv": 0
         ])
-        guard let body = await postForm(
+        let primaryBody = await postForm(
             url: "https://interface3.music.163.com/eapi/song/lyric/v1",
             params: NetEaseCrypto.eapi(path: "/api/song/lyric/v1", jsonBody: payload)
-        ),
-              let root = JsonSafe.parseObject(body) else {
+        )
+        let primaryParsed = parseLyricResponse(primaryBody)
+        if !primaryParsed.isEmpty { return primaryParsed }
+        if Task.isCancelled { return ParsedLyrics() }
+
+        let encoded = urlEncodeFormComponent(trimmedMid)
+        let fallbackUrl = "https://music.163.com/api/song/lyric?id=\(encoded)&lv=-1&kv=-1&tv=-1"
+        let fallbackBody = await getString(fallbackUrl)
+        return parseLyricResponse(fallbackBody)
+    }
+
+    func parseLyricResponse(_ body: String?) -> ParsedLyrics {
+        guard let body, let root = JsonSafe.parseObject(body) else {
+            return ParsedLyrics()
+        }
+        if let code = JsonSafe.asInt(root["code"]), code != 200 {
             return ParsedLyrics()
         }
 
@@ -432,6 +449,21 @@ final class NetEaseProvider: Sendable {
             qualities: qualities,
             artistNames: artistsList
         )
+    }
+
+    private func getString(_ urlStr: String) async -> String? {
+        guard let targetUrl = URL(string: urlStr) else { return nil }
+        var req = URLRequest(url: targetUrl)
+        req.setValue(ua, forHTTPHeaderField: "User-Agent")
+        req.setValue("https://music.163.com", forHTTPHeaderField: "Origin")
+        req.setValue("https://music.163.com/", forHTTPHeaderField: "Referer")
+
+        guard let (data, resp) = try? await session.data(for: req),
+              let httpResp = resp as? HTTPURLResponse,
+              (200..<300).contains(httpResp.statusCode) else {
+            return nil
+        }
+        return String(data: data, encoding: .utf8)
     }
 
     private func postForm(url: String, params: [String: String]) async -> String? {

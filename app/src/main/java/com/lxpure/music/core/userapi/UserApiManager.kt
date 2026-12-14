@@ -1231,23 +1231,50 @@ class UserApiManager private constructor(
         preferredQuality: AudioQuality,
         allowCrossPlatformFallback: Boolean = true,
         preferredSourceId: String? = null,
+        strictSourceLock: Boolean = false,
         excludedSourceIds: Set<String> = emptySet(),
         excludedTrackIds: Set<String> = emptySet(),
         excludedSourcePlatforms: Set<String> = emptySet(),
         excludedSourceTracks: Set<String> = emptySet()
     ): Result<ResolvedStream> = withContext(Dispatchers.IO) {
+        if (strictSourceLock && preferredSourceId.isNullOrBlank()) {
+            return@withContext Result.failure(IllegalStateException("未指定有效音源"))
+        }
         awaitInitialLoadIfNeeded(preferredSourceId = preferredSourceId)
         val deadlineMs = System.currentTimeMillis() + RESOLVE_TOTAL_BUDGET_MS
-        val readySources = _sources.value
-            .filter {
-                it.enabled &&
+        val allSources = _sources.value
+        val targetSource = if (strictSourceLock) {
+            allSources.firstOrNull { it.id == preferredSourceId }
+        } else {
+            null
+        }
+        val readySources = if (strictSourceLock) {
+            allSources.filter {
+                it.id == preferredSourceId &&
+                    it.enabled &&
                     it.status == UserApiRuntimeStatus.READY &&
                     it.id !in excludedSourceIds
             }
-            .sortedWith(compareByDescending<UserApiSource> { it.id == preferredSourceId }.thenBy { it.priority })
+        } else {
+            allSources
+                .filter {
+                    it.enabled &&
+                        it.status == UserApiRuntimeStatus.READY &&
+                        it.id !in excludedSourceIds
+                }
+                .sortedWith(compareByDescending<UserApiSource> { it.id == preferredSourceId }.thenBy { it.priority })
+        }
 
         if (readySources.isEmpty()) {
-            val hasAny = _sources.value.isNotEmpty()
+            if (strictSourceLock) {
+                val msg = if (targetSource != null) {
+                    "「${targetSource.name}」当前未就绪或已停用，无法切换"
+                } else {
+                    "指定音源不存在或已移除"
+                }
+                return@withContext Result.failure(IllegalStateException(msg))
+            }
+            val hasAny = allSources.isNotEmpty()
             val msg = when {
                 excludedSourceIds.isNotEmpty() -> "所有已启用音源均无法播放《${track.title}》"
                 hasAny -> "当前无可用自定义音源，请检查音源状态或重新测速启用"
@@ -1258,6 +1285,15 @@ class UserApiManager private constructor(
 
         val hasPlatformSupport = hasReadySourceSupportingPlatform(readySources, track.source)
         if (!hasPlatformSupport && !allowCrossPlatformFallback) {
+            if (strictSourceLock && targetSource != null) {
+                return@withContext Result.failure(
+                    UnsupportedSourcePlatformException(
+                        source = track.source,
+                        allowCrossPlatformFallback = false,
+                        message = "「${targetSource.name}」暂不支持${track.source.displayName}，可开启跨平台兜底或点自动换源重试"
+                    )
+                )
+            }
             return@withContext Result.failure(
                 buildUnsupportedPlatformFailure(track, allowCrossPlatformFallback = false)
             )
@@ -1269,10 +1305,18 @@ class UserApiManager private constructor(
         prunedSourceTracks.addAll(excludedSourceTracks)
         val trackMissCounts = ConcurrentHashMap<String, AtomicInteger>()
 
+        val allowedPlatformsForStrict = if (strictSourceLock && targetSource != null) {
+            targetSource.supportedPlatforms.keys.map { it.lowercase(Locale.ROOT) }.toSet()
+        } else {
+            null
+        }
         val attemptedTrackIds = excludedTrackIds.toMutableSet()
         val attachedAlts = if (allowCrossPlatformFallback) {
             track.alternates
-                .filter { it.id !in excludedTrackIds }
+                .filter { alt ->
+                    alt.id !in excludedTrackIds &&
+                        (allowedPlatformsForStrict == null || alt.source.code.lowercase(Locale.ROOT) in allowedPlatformsForStrict)
+                }
                 .sortedByDescending { MusicAggregator.platformPriority(it.source) }
         } else {
             emptyList()
@@ -1280,7 +1324,7 @@ class UserApiManager private constructor(
         var matchedCrossPlatformCount = attachedAlts.size
 
         // Phase A: Healthy (non-cooling) sources — Primary -> Attached Alts -> Dynamic Alts
-        if (track.id !in excludedTrackIds) {
+        if (track.id !in excludedTrackIds && (!strictSourceLock || hasPlatformSupport)) {
             attemptedTrackIds.add(track.id)
             tryResolveTracks(
                 tracks = listOf(track),
@@ -1292,7 +1336,8 @@ class UserApiManager private constructor(
                 prunedSourceTracks = prunedSourceTracks,
                 trackMissCounts = trackMissCounts,
                 includeCooling = false,
-                deadlineMs = deadlineMs
+                deadlineMs = deadlineMs,
+                strictSourceLock = strictSourceLock
             )?.let { return@withContext Result.success(it) }
         }
 
@@ -1310,7 +1355,8 @@ class UserApiManager private constructor(
                     prunedSourceTracks = prunedSourceTracks,
                     trackMissCounts = trackMissCounts,
                     includeCooling = false,
-                    deadlineMs = deadlineMs
+                    deadlineMs = deadlineMs,
+                    strictSourceLock = strictSourceLock
                 )?.let { return@withContext Result.success(it) }
             }
 
@@ -1328,7 +1374,10 @@ class UserApiManager private constructor(
                 val dynamicAlts = if (searchPlatformCodes.isNotEmpty()) {
                     withTimeoutOrNull(searchBudgetMs) {
                         aggregator.findAlternativeTracks(track, searchPlatformCodes)
-                    }.orEmpty().filter { it.id !in attemptedTrackIds }
+                    }.orEmpty().filter { cand ->
+                        cand.id !in attemptedTrackIds &&
+                            (allowedPlatformsForStrict == null || cand.source.code.lowercase(Locale.ROOT) in allowedPlatformsForStrict)
+                    }
                 } else {
                     emptyList()
                 }
@@ -1347,14 +1396,16 @@ class UserApiManager private constructor(
                         prunedSourceTracks = prunedSourceTracks,
                         trackMissCounts = trackMissCounts,
                         includeCooling = false,
-                        deadlineMs = deadlineMs
+                        deadlineMs = deadlineMs,
+                        strictSourceLock = strictSourceLock
                     )?.let { return@withContext Result.success(it) }
                 }
             }
         }
 
         // Phase B: Cooling sources fallback ONLY after healthy primary & cross-platform alternates are exhausted
-        if (System.currentTimeMillis() < deadlineMs) {
+        // (Skipped when strictSourceLock == true because Phase A already bypassed cooldown for targetSource.)
+        if (!strictSourceLock && System.currentTimeMillis() < deadlineMs) {
             if (track.id !in excludedTrackIds) {
                 tryResolveTracks(
                     tracks = listOf(track),
@@ -1366,7 +1417,8 @@ class UserApiManager private constructor(
                     prunedSourceTracks = prunedSourceTracks,
                     trackMissCounts = trackMissCounts,
                     includeCooling = true,
-                    deadlineMs = deadlineMs
+                    deadlineMs = deadlineMs,
+                    strictSourceLock = false
                 )?.let { return@withContext Result.success(it) }
             }
             val allAlts = (attachedAlts + dynamicCandidates).distinctBy { it.id }
@@ -1381,11 +1433,20 @@ class UserApiManager private constructor(
                     prunedSourceTracks = prunedSourceTracks,
                     trackMissCounts = trackMissCounts,
                     includeCooling = true,
-                    deadlineMs = deadlineMs
+                    deadlineMs = deadlineMs,
+                    strictSourceLock = false
                 )?.let { return@withContext Result.success(it) }
             }
         }
 
+        if (strictSourceLock && targetSource != null) {
+            val msg = if (!hasPlatformSupport && matchedCrossPlatformCount == 0) {
+                "「${targetSource.name}」暂不支持${track.source.displayName}，且未匹配到其他可播平台，可点自动换源重试"
+            } else {
+                "「${targetSource.name}」暂不支持或无法解析《${track.title}》，可点自动换源重试"
+            }
+            return@withContext Result.failure(IllegalStateException(msg))
+        }
         if (!hasPlatformSupport && matchedCrossPlatformCount == 0) {
             return@withContext Result.failure(
                 buildUnsupportedPlatformFailure(track, allowCrossPlatformFallback = allowCrossPlatformFallback)
@@ -1404,7 +1465,8 @@ class UserApiManager private constructor(
         prunedSourceTracks: MutableSet<String>,
         trackMissCounts: ConcurrentHashMap<String, AtomicInteger>,
         includeCooling: Boolean,
-        deadlineMs: Long
+        deadlineMs: Long,
+        strictSourceLock: Boolean = false
     ): ResolvedStream? = raceCoordinator.tryResolveTracks(
         tracks = tracks,
         preferredQuality = preferredQuality,
@@ -1415,7 +1477,8 @@ class UserApiManager private constructor(
         prunedSourceTracks = prunedSourceTracks,
         trackMissCounts = trackMissCounts,
         includeCooling = includeCooling,
-        deadlineMs = deadlineMs
+        deadlineMs = deadlineMs,
+        strictSourceLock = strictSourceLock
     )
 
     private suspend fun verifyPlayableAudioUrl(url: String, expectedDurationMs: Long = 0L): Boolean =
@@ -1573,9 +1636,43 @@ internal class SourceRaceCoordinator(
         prunedSourceTracks: MutableSet<String>,
         trackMissCounts: ConcurrentHashMap<String, AtomicInteger>,
         includeCooling: Boolean,
-        deadlineMs: Long
+        deadlineMs: Long,
+        strictSourceLock: Boolean = false
     ): ResolvedStream? {
         val qualityChain = AudioQuality.fallbackChain(preferredQuality)
+
+        if (strictSourceLock) {
+            val preferredSources = if (!preferredSourceId.isNullOrBlank()) {
+                sources.filter { it.id == preferredSourceId }
+            } else {
+                emptyList()
+            }
+            if (preferredSources.isEmpty() || includeCooling) return null
+            for (quality in qualityChain) {
+                if (nowMs() >= deadlineMs) return null
+                val candidates = buildTierCandidates(
+                    tracks = tracks,
+                    quality = quality,
+                    sources = preferredSources,
+                    switchedPlatform = switchedPlatform,
+                    prunedSourcePlatforms = prunedSourcePlatforms,
+                    prunedSourceTracks = prunedSourceTracks,
+                    trackMissCounts = trackMissCounts,
+                    includeCooling = false,
+                    ignoreCooldown = true
+                )
+                if (candidates.isEmpty()) continue
+                raceFirstValid(
+                    candidates = candidates,
+                    prunedSourcePlatforms = prunedSourcePlatforms,
+                    prunedSourceTracks = prunedSourceTracks,
+                    trackMissCounts = trackMissCounts,
+                    switchedSourceOnWin = false,
+                    deadlineMs = deadlineMs
+                )?.let { return it }
+            }
+            return null
+        }
 
         // When user explicitly selected a source, honor it across its full downward quality chain first
         // (bypassing cooldown in Phase A so explicit manual source picks always try the chosen source).

@@ -18,6 +18,7 @@ import kotlinx.serialization.json.put
 import okhttp3.FormBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import java.net.URLEncoder
 
 data class PlaylistDetailResult(
     val playlist: OnlinePlaylist,
@@ -277,8 +278,11 @@ class NetEaseProvider(private val httpClient: OkHttpClient) {
 
     suspend fun getLyric(songmid: String): ParsedLyrics = withContext(Dispatchers.IO) {
         suspendRunCatching {
+            val cleanMid = songmid.trim()
+            if (cleanMid.isEmpty()) return@suspendRunCatching ParsedLyrics()
+
             val payload = buildJsonObject {
-                put("id", songmid)
+                put("id", cleanMid)
                 put("cp", false)
                 put("tv", 0)
                 put("lv", 0)
@@ -288,9 +292,26 @@ class NetEaseProvider(private val httpClient: OkHttpClient) {
                 put("ytv", 0)
                 put("yrv", 0)
             }.toString()
-            val body = postForm("https://interface3.music.163.com/eapi/song/lyric/v1", NetEaseCrypto.eapi("/api/song/lyric/v1", payload))
-                ?: return@suspendRunCatching ParsedLyrics()
-            val root = json.parseToJsonElement(body).asJsonObjectOrNull() ?: return@suspendRunCatching ParsedLyrics()
+            val primaryBody = suspendRunCatching {
+                postForm("https://interface3.music.163.com/eapi/song/lyric/v1", NetEaseCrypto.eapi("/api/song/lyric/v1", payload))
+            }.getOrNull()
+            val primaryParsed = parseLyricResponse(primaryBody)
+            if (!primaryParsed.isEmpty) return@suspendRunCatching primaryParsed
+
+            val encodedMid = URLEncoder.encode(cleanMid, "UTF-8")
+            val fallbackUrl = "https://music.163.com/api/song/lyric?id=$encodedMid&lv=-1&kv=-1&tv=-1"
+            val fallbackBody = suspendRunCatching { getStringWithReferer(fallbackUrl) }.getOrNull()
+            parseLyricResponse(fallbackBody)
+        }.getOrDefault(ParsedLyrics())
+    }
+
+    internal fun parseLyricResponse(body: String?): ParsedLyrics {
+        if (body.isNullOrBlank()) return ParsedLyrics()
+        return runCatching {
+            val root = json.parseToJsonElement(body).asJsonObjectOrNull() ?: return@runCatching ParsedLyrics()
+            val code = root["code"].asIntOrNull()
+            if (code != null && code != 200) return@runCatching ParsedLyrics()
+
             val yrcText = root["yrc"].asJsonObjectOrNull()?.get("lyric").asNonBlankStringOrNull()
             val lrcText = root["lrc"].asJsonObjectOrNull()?.get("lyric").asNonBlankStringOrNull()
             val ytlrcText = root["ytlrc"].asJsonObjectOrNull()?.get("lyric").asNonBlankStringOrNull()
@@ -298,7 +319,7 @@ class NetEaseProvider(private val httpClient: OkHttpClient) {
 
             if (yrcText != null) {
                 val yrcParsed = LrcParser.parse(yrcText, ytlrcText ?: tlyricText)
-                if (!yrcParsed.isEmpty) return@suspendRunCatching yrcParsed
+                if (!yrcParsed.isEmpty) return@runCatching yrcParsed
             }
             LrcParser.parse(lrcText, tlyricText ?: ytlrcText)
         }.getOrDefault(ParsedLyrics())
@@ -387,6 +408,18 @@ class NetEaseProvider(private val httpClient: OkHttpClient) {
             qualities = qualities,
             artistNames = artistList
         )
+    }
+
+    private suspend fun getStringWithReferer(url: String): String? {
+        val req = Request.Builder()
+            .url(url)
+            .header("User-Agent", ua)
+            .header("Origin", "https://music.163.com")
+            .header("Referer", "https://music.163.com/")
+            .build()
+        return httpClient.newCall(req).awaitResponse().use { resp ->
+            if (resp.isSuccessful) resp.body?.string() else null
+        }
     }
 
     private suspend fun postForm(url: String, params: Map<String, String>): String? {

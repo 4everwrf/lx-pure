@@ -58,6 +58,7 @@ private struct PreloadedNextItem {
     let qualityBadge: String
     let providerName: String
     let sourceId: String?
+    let resolvedTrack: Track?
     let resolvedTrackId: String?
     let resolvedPlatformCode: String?
     let cacheKey: String?
@@ -122,6 +123,7 @@ final class PlayerController: ObservableObject {
     private var networkObserverToken: UUID?
 
     private var resolveTask: Task<Void, Never>?
+    private var manualSwitchTask: Task<Void, Never>?
     private var recoveryTask: Task<Void, Never>?
     private var bufferingWatchdogTask: Task<Void, Never>?
     private var preloadTask: Task<Void, Never>?
@@ -131,11 +133,15 @@ final class PlayerController: ObservableObject {
     private var sleepTimerTask: Task<Void, Never>?
 
     private var activeLoadToken = UUID()
+    private var manualSwitchToken = UUID()
+    private var activeLyricToken = UUID()
     private var activeSeekToken = UUID()
     private var isSeeking = false
     private var isRestartingForPlay = false
     private var wantsPlayback = false
     private var hasEnteredReadyForActiveMedia = false
+    private var lockedSourceIdForCurrentTrack: String?
+    private var activeResolvedTrack: Track?
     private var activeStreamSourceId: String?
     private var activeResolvedTrackId: String?
     private var activeResolvedPlatformCode: String?
@@ -414,6 +420,30 @@ final class PlayerController: ObservableObject {
         persistCursor(force: true, synchronous: synchronous)
     }
 
+    private func cancelManualSwitch() {
+        manualSwitchTask?.cancel()
+        manualSwitchTask = nil
+        manualSwitchToken = UUID()
+    }
+
+    private func resetTrackSourceLock() {
+        lockedSourceIdForCurrentTrack = nil
+        activeResolvedTrack = nil
+    }
+
+    private func currentLivePositionMs() -> Int64 {
+        if player.currentItem != nil, pendingInitialSeekMs == nil, !isSeeking {
+            let secs = player.currentTime().seconds
+            if secs.isFinite && secs >= 0 {
+                let liveMs = Int64(secs * 1000.0)
+                if liveMs > 0 || progress.positionMs == 0 {
+                    return liveMs
+                }
+            }
+        }
+        return max(progress.positionMs, pendingResumePositionMs, 0)
+    }
+
     private func detachCurrentPlayerItem() {
         isRestartingForPlay = false
         hasEnteredReadyForActiveMedia = false
@@ -498,6 +528,8 @@ final class PlayerController: ObservableObject {
             // Avoid cancelling and restarting an identical in-flight stream resolution on rapid double-taps
             return
         }
+        cancelManualSwitch()
+        resetTrackSourceLock()
         autoSkippedTrackIndices.removeAll()
         pendingQualityOverride = nil
         clearPreloadedNext()
@@ -518,6 +550,8 @@ final class PlayerController: ObservableObject {
         guard index >= 0 && index < state.queue.count else { return }
         pendingNetworkRecovery = nil
         hasUserInitiatedPlayback = true
+        cancelManualSwitch()
+        resetTrackSourceLock()
         autoSkippedTrackIndices.removeAll()
         pendingQualityOverride = nil
         clearPreloadedNext()
@@ -623,6 +657,8 @@ final class PlayerController: ObservableObject {
             syncNavigationCapabilities()
             persistQueueAndCursor()
         } else if removingCurrent {
+            cancelManualSwitch()
+            resetTrackSourceLock()
             let nextIdx = min(index, state.queue.count - 1)
             pendingQualityOverride = nil
             state.currentIndex = nextIdx
@@ -658,6 +694,7 @@ final class PlayerController: ObservableObject {
 
     func pause() {
         pendingNetworkRecovery = nil
+        cancelManualSwitch()
         wantsPlayback = false
         resumeAfterInterruption = false
         if resolveTask != nil || recoveryTask != nil || isRecoveringError {
@@ -826,6 +863,9 @@ final class PlayerController: ObservableObject {
                 promotedIndex: preloaded.nextIndex,
                 mode: state.repeatMode
             )
+            cancelManualSwitch()
+            resetTrackSourceLock()
+            activeResolvedTrack = preloaded.resolvedTrack
             resolveTask?.cancel()
             resolveTask = nil
             recoveryTask?.cancel()
@@ -876,6 +916,8 @@ final class PlayerController: ObservableObject {
         )
         switch outcome {
         case .switchTo(let nextIdx):
+            cancelManualSwitch()
+            resetTrackSourceLock()
             pendingQualityOverride = nil
             state.currentIndex = nextIdx
             state.positionMs = 0
@@ -907,6 +949,8 @@ final class PlayerController: ObservableObject {
         )
         switch outcome {
         case .switchTo(let prevIdx):
+            cancelManualSwitch()
+            resetTrackSourceLock()
             autoSkippedTrackIndices.removeAll()
             pendingQualityOverride = nil
             state.currentIndex = prevIdx
@@ -931,6 +975,7 @@ final class PlayerController: ObservableObject {
     private func restartCurrentTrack(forcePlay: Bool, message: String?) {
         guard state.currentTrack != nil else { return }
         pendingNetworkRecovery = nil
+        cancelManualSwitch()
         let alreadyLoadingFromStart = resolveTask != nil &&
             !isRecoveringError &&
             pendingResumePositionMs == 0 &&
@@ -1032,6 +1077,8 @@ final class PlayerController: ObservableObject {
 
     private func stopAtQueueEnd(message: String?) {
         pendingNetworkRecovery = nil
+        cancelManualSwitch()
+        resetTrackSourceLock()
         resolveTask?.cancel()
         resolveTask = nil
         recoveryTask?.cancel()
@@ -1080,6 +1127,7 @@ final class PlayerController: ObservableObject {
 
     func changePreferredQuality(_ quality: AudioQuality) {
         pendingNetworkRecovery = nil
+        cancelManualSwitch()
         autoSkippedTrackIndices.removeAll()
         settingsStore.update { $0.preferredQuality = quality }
         clearPreloadedNext()
@@ -1114,22 +1162,156 @@ final class PlayerController: ObservableObject {
             events.send(PlayerUiEvent(message: "当前播放本地音频，无需切换在线音源"))
             return
         }
-        autoSkippedTrackIndices.removeAll()
+        cancelManualSwitch()
+        let token = manualSwitchToken
+        let targetTrack = track
         let sourceName = userApiManager.sources.first(where: { $0.id == sourceId })?.name ?? "指定音源"
-        userApiManager.clearCooldowns(forSourceId: sourceId)
-        let resumePos = max(progress.positionMs, pendingResumePositionMs)
         events.send(PlayerUiEvent(message: "正在切换至音源：\(sourceName)"))
-        loadAndPlayCurrent(
-            resetRecoveryState: true,
-            seekToMs: resumePos,
-            preferredSourceId: sourceId,
-            bypassOfflineCache: true,
-            allowAutoSkipOnFailure: false
-        )
+        userApiManager.clearCooldowns(forSourceId: sourceId)
+
+        let settings = settingsStore.settings
+        let overrideQuality = pendingQualityOverride
+        let qualityDecision: EffectiveQualityDecision
+        if let overrideQuality {
+            qualityDecision = EffectiveQualityDecision(quality: overrideQuality, downgradedForCellular: false)
+        } else {
+            qualityDecision = networkAdvisor.decideQuality(
+                preferred: settings.preferredQuality,
+                cellularDataSaverEnabled: settings.wifiOnlyHighQuality
+            )
+        }
+
+        manualSwitchTask = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                if self.manualSwitchToken == token {
+                    self.manualSwitchTask = nil
+                }
+            }
+
+            let result = await self.userApiManager.resolveStream(
+                track: targetTrack,
+                preferredQuality: qualityDecision.quality,
+                allowCrossPlatformFallback: settings.autoFallbackSource,
+                preferredSourceId: sourceId,
+                strictSourceLock: true
+            )
+
+            guard !Task.isCancelled,
+                  self.manualSwitchToken == token,
+                  self.state.currentTrack?.id == targetTrack.id else {
+                return
+            }
+
+            switch result {
+            case .failure(let error):
+                let errMsg = error.localizedDescription.trimmingCharacters(in: .whitespacesAndNewlines)
+                let displayMsg = errMsg.isEmpty
+                    ? "「\(sourceName)」暂不支持或无法解析《\(targetTrack.title)》，可点自动换源重试"
+                    : errMsg
+                self.events.send(PlayerUiEvent(message: displayMsg))
+                return
+
+            case .success(let resolved):
+                guard let remoteUrl = LxJsRuntime.parseLenientURL(resolved.url) else {
+                    self.events.send(PlayerUiEvent(
+                        message: "「\(sourceName)」返回的音频地址无效，可点自动换源重试"
+                    ))
+                    return
+                }
+
+                let finalCacheKey = AudioCacheManager.cacheKey(
+                    trackId: targetTrack.id,
+                    resolvedTrackId: resolved.resolvedTrack.id,
+                    sourceId: resolved.sourceId,
+                    sourceRevision: resolved.sourceRevision,
+                    quality: resolved.quality
+                )
+                let cachedUrl = await self.audioCacheManager.cachedFileURLAsync(
+                    for: finalCacheKey,
+                    expectedDurationMs: targetTrack.durationMs
+                )
+                guard !Task.isCancelled,
+                      self.manualSwitchToken == token,
+                      self.state.currentTrack?.id == targetTrack.id else {
+                    return
+                }
+
+                let livePosMs = self.currentLivePositionMs()
+                self.resolveTask?.cancel()
+                self.resolveTask = nil
+                self.recoveryTask?.cancel()
+                self.recoveryTask = nil
+                self.clearPreloadedNext()
+                self.detachCurrentPlayerItem()
+
+                self.activeLoadToken = UUID()
+                self.runtimeRetryCount = 0
+                self.isRecoveringError = false
+                self.preserveExclusionsForCurrentLoad = false
+                self.lastRecoveryStartPositionMs = livePosMs
+                self.pendingResumePositionMs = livePosMs
+                self.pendingQualityOverride = nil
+                self.failedSourcePlatformsForCurrentTrack.removeAll()
+                self.failedSourceTracksForCurrentTrack.removeAll()
+                self.failedTrackIdsForCurrentTrack.removeAll()
+                self.autoSkippedTrackIndices.removeAll()
+
+                self.lockedSourceIdForCurrentTrack = sourceId
+                self.activeResolvedTrack = resolved.resolvedTrack
+                self.allowAutoSkipForCurrentLoad = false
+
+                if resolved.switchedPlatform {
+                    self.events.send(PlayerUiEvent(
+                        message: "已切换至「\(resolved.providerName)」(\(resolved.resolvedTrack.source.shortLabel))"
+                    ))
+                } else {
+                    self.events.send(PlayerUiEvent(message: "已切换至音源：\(resolved.providerName)"))
+                }
+
+                if let cachedUrl {
+                    self.playPreparedTrack(
+                        track: targetTrack,
+                        url: cachedUrl,
+                        isRemote: false,
+                        quality: resolved.quality,
+                        qualityBadge: "\(resolved.quality.badge) · 缓存",
+                        providerName: resolved.providerName,
+                        sourceId: resolved.sourceId,
+                        resolvedTrackId: resolved.resolvedTrack.id,
+                        resolvedPlatformCode: resolved.resolvedTrack.source.code,
+                        cacheKey: finalCacheKey,
+                        seekToMs: livePosMs
+                    )
+                } else {
+                    self.playPreparedTrack(
+                        track: targetTrack,
+                        url: remoteUrl,
+                        isRemote: true,
+                        quality: resolved.quality,
+                        qualityBadge: resolved.quality.badge,
+                        providerName: resolved.providerName,
+                        sourceId: resolved.sourceId,
+                        resolvedTrackId: resolved.resolvedTrack.id,
+                        resolvedPlatformCode: resolved.resolvedTrack.source.code,
+                        cacheKey: finalCacheKey,
+                        seekToMs: livePosMs
+                    )
+                }
+
+                if self.lyricsLoadedForTrackId != targetTrack.id,
+                   resolved.resolvedTrack.id != targetTrack.id,
+                   self.lyricTask == nil {
+                    self.loadLyricsAsync(for: targetTrack, resolvedTrack: resolved.resolvedTrack)
+                }
+            }
+        }
     }
 
     func switchToAlternateSource() {
         pendingNetworkRecovery = nil
+        cancelManualSwitch()
+        resetTrackSourceLock()
         guard let track = state.currentTrack else { return }
         if track.isLocal {
             events.send(PlayerUiEvent(message: "当前播放本地音频，无需换源"))
@@ -1186,6 +1368,7 @@ final class PlayerController: ObservableObject {
             }
             guard !Task.isCancelled, let self else { return }
             self.pendingNetworkRecovery = nil
+            self.cancelManualSwitch()
             self.wantsPlayback = false
             self.resumeAfterInterruption = false
             self.resolveTask?.cancel()
@@ -1223,13 +1406,21 @@ final class PlayerController: ObservableObject {
     ) {
         guard let track = state.currentTrack else { return }
         pendingNetworkRecovery = nil
+        cancelManualSwitch()
+
+        let effectivePreferredSourceId = preferredSourceId ?? lockedSourceIdForCurrentTrack
+        let strictSourceLock = (effectivePreferredSourceId != nil && effectivePreferredSourceId == lockedSourceIdForCurrentTrack)
+        let effectiveBypassOfflineCache = bypassOfflineCache || strictSourceLock
+        let effectiveAllowAutoSkip = allowAutoSkipOnFailure && !strictSourceLock
 
         let effectiveQualityOverride = qualityOverride ?? pendingQualityOverride
         pendingQualityOverride = nil
         let previousActiveSourceId = activeStreamSourceId
         if resetRecoveryState {
-            allowAutoSkipForCurrentLoad = !preserveExclusions && allowAutoSkipOnFailure
+            allowAutoSkipForCurrentLoad = !preserveExclusions && effectiveAllowAutoSkip
             preserveExclusionsForCurrentLoad = preserveExclusions
+        } else if strictSourceLock {
+            allowAutoSkipForCurrentLoad = false
         }
 
         resolveTask?.cancel()
@@ -1248,6 +1439,7 @@ final class PlayerController: ObservableObject {
             activeStreamSourceId = nil
             activeResolvedTrackId = nil
             activeResolvedPlatformCode = nil
+            activeResolvedTrack = nil
             activeCacheKey = nil
             runtimeRetryCount = 0
             isRecoveringError = false
@@ -1315,7 +1507,7 @@ final class PlayerController: ObservableObject {
             }
 
             // 2. Offline downloaded file (bypassed on explicit online source switch or runtime error fallback)
-            if resetRecoveryState && !bypassOfflineCache,
+            if resetRecoveryState && !effectiveBypassOfflineCache,
                let offlineUrl = await self.downloadManager.localCachedFileURL(
                    for: track.id,
                    expectedDurationMs: track.durationMs
@@ -1350,11 +1542,11 @@ final class PlayerController: ObservableObject {
             let targetQuality = qualityDecision.quality
 
             // 4. Fast pre-resolution scoped disk cache lookup for active/ready sources
-            if resetRecoveryState && !preserveExclusions && !bypassOfflineCache {
+            if resetRecoveryState && !preserveExclusions && !effectiveBypassOfflineCache {
                 if let cacheHit = await self.findPreResolutionCacheHit(
                     track: track,
                     targetQuality: targetQuality,
-                    preferredSourceId: preferredSourceId
+                    preferredSourceId: effectivePreferredSourceId
                 ) {
                     guard self.activeLoadToken == loadToken else { return }
                     if qualityDecision.downgradedForCellular {
@@ -1383,7 +1575,8 @@ final class PlayerController: ObservableObject {
                 track: track,
                 preferredQuality: targetQuality,
                 allowCrossPlatformFallback: settings.autoFallbackSource,
-                preferredSourceId: preferredSourceId,
+                preferredSourceId: effectivePreferredSourceId,
+                strictSourceLock: strictSourceLock,
                 excludedTrackIds: self.failedTrackIdsForCurrentTrack,
                 excludedSourcePlatforms: self.failedSourcePlatformsForCurrentTrack,
                 excludedSourceTracks: self.failedSourceTracksForCurrentTrack
@@ -1393,13 +1586,20 @@ final class PlayerController: ObservableObject {
             switch result {
             case .success(let resolved):
                 guard let remoteUrl = LxJsRuntime.parseLenientURL(resolved.url) else {
+                    let isSourceLocked = self.lockedSourceIdForCurrentTrack != nil && strictSourceLock
+                    let invalidUrlMsg = isSourceLocked
+                        ? "「\(resolved.providerName)」返回的音频地址无效，可点自动换源重试"
+                        : "返回的音频地址无效"
                     self.handleResolutionFailure(
                         track: track,
-                        message: "返回的音频地址无效",
-                        allowNetworkAutoResume: !preserveExclusions && !self.preserveExclusionsForCurrentLoad
+                        message: invalidUrlMsg,
+                        allowAutoSkip: self.allowAutoSkipForCurrentLoad && !isSourceLocked,
+                        preferFallbackErrorOnStop: isSourceLocked,
+                        allowNetworkAutoResume: !preserveExclusions && !self.preserveExclusionsForCurrentLoad && !isSourceLocked
                     )
                     return
                 }
+                self.activeResolvedTrack = resolved.resolvedTrack
                 let actuallySwitchedSource = resolved.switchedSource ||
                     ((!resetRecoveryState || preserveExclusions) &&
                         previousActiveSourceId != nil &&
@@ -1438,21 +1638,26 @@ final class PlayerController: ObservableObject {
                         cacheKey: finalCacheKey,
                         seekToMs: self.pendingResumePositionMs
                     )
-                    return
+                } else {
+                    self.playPreparedTrack(
+                        track: track,
+                        url: remoteUrl,
+                        isRemote: true,
+                        quality: resolved.quality,
+                        qualityBadge: resolved.quality.badge,
+                        providerName: resolved.providerName,
+                        sourceId: resolved.sourceId,
+                        resolvedTrackId: resolved.resolvedTrack.id,
+                        resolvedPlatformCode: resolved.resolvedTrack.source.code,
+                        cacheKey: finalCacheKey,
+                        seekToMs: self.pendingResumePositionMs
+                    )
                 }
-                self.playPreparedTrack(
-                    track: track,
-                    url: remoteUrl,
-                    isRemote: true,
-                    quality: resolved.quality,
-                    qualityBadge: resolved.quality.badge,
-                    providerName: resolved.providerName,
-                    sourceId: resolved.sourceId,
-                    resolvedTrackId: resolved.resolvedTrack.id,
-                    resolvedPlatformCode: resolved.resolvedTrack.source.code,
-                    cacheKey: finalCacheKey,
-                    seekToMs: self.pendingResumePositionMs
-                )
+                if self.lyricsLoadedForTrackId != track.id,
+                   resolved.resolvedTrack.id != track.id,
+                   self.lyricTask == nil {
+                    self.loadLyricsAsync(for: track, resolvedTrack: resolved.resolvedTrack)
+                }
 
             case .failure(let error):
                 if preserveExclusions {
@@ -1461,12 +1666,13 @@ final class PlayerController: ObservableObject {
                     self.failedTrackIdsForCurrentTrack.removeAll()
                 }
                 let noSource = !self.userApiManager.hasReadySource()
+                let isSourceLocked = self.lockedSourceIdForCurrentTrack != nil && strictSourceLock
                 let unsupportedWithoutFallback = !noSource &&
                     !settings.autoFallbackSource &&
                     !self.userApiManager.hasReadySourceSupporting(platformCode: track.source.code)
-                let preferFallbackErrorOnStop = !noSource &&
+                let preferFallbackErrorOnStop = isSourceLocked || (!noSource &&
                     !preserveExclusions &&
-                    !self.userApiManager.hasReadySourceSupporting(platformCode: track.source.code)
+                    !self.userApiManager.hasReadySourceSupporting(platformCode: track.source.code))
                 let msg = (preserveExclusions && !noSource)
                     ? "暂无其他可用音源或平台，点击播放可重新尝试默认音源"
                     : error.localizedDescription
@@ -1474,9 +1680,9 @@ final class PlayerController: ObservableObject {
                     track: track,
                     message: msg,
                     openSourceManager: noSource,
-                    allowAutoSkip: self.allowAutoSkipForCurrentLoad && !unsupportedWithoutFallback,
+                    allowAutoSkip: self.allowAutoSkipForCurrentLoad && !unsupportedWithoutFallback && !isSourceLocked,
                     preferFallbackErrorOnStop: preferFallbackErrorOnStop,
-                    allowNetworkAutoResume: !preserveExclusions && !self.preserveExclusionsForCurrentLoad && !unsupportedWithoutFallback
+                    allowNetworkAutoResume: !preserveExclusions && !self.preserveExclusionsForCurrentLoad && !unsupportedWithoutFallback && !isSourceLocked
                 )
             }
         }
@@ -1570,7 +1776,7 @@ final class PlayerController: ObservableObject {
 
         // Refresh visuals & lyrics only when switching to a different track
         if visualsTrackId != track.id {
-            loadMetadataAndVisuals(for: track)
+            loadMetadataAndVisuals(for: track, resolvedTrack: activeResolvedTrack)
         }
 
         let asset = prebuiltAsset ?? Self.makeURLAsset(url: url, isRemote: isRemote)
@@ -1703,18 +1909,20 @@ final class PlayerController: ObservableObject {
             return
         }
 
+        let isSourceLocked = lockedSourceIdForCurrentTrack != nil
         let unsupportedWithoutFallback = !track.isLocal &&
             !settingsStore.settings.autoFallbackSource &&
             userApiManager.hasReadySource() &&
             !userApiManager.hasReadySourceSupporting(platformCode: track.source.code)
         let canAttemptAutoSkip = !track.isLocal &&
             allowAutoSkip &&
+            !isSourceLocked &&
             !unsupportedWithoutFallback &&
             networkAdvisor.isNetworkConnected() &&
             state.queue.indices.contains(state.currentIndex)
 
         let trimmedMessage = message.trimmingCharacters(in: .whitespacesAndNewlines)
-        let shouldPreferFallback = (preferFallbackErrorOnStop || !userApiManager.hasReadySourceSupporting(platformCode: track.source.code)) &&
+        let shouldPreferFallback = (preferFallbackErrorOnStop || isSourceLocked || !userApiManager.hasReadySourceSupporting(platformCode: track.source.code)) &&
             !trimmedMessage.isEmpty &&
             !track.isLocal
         let stopMessage = shouldPreferFallback
@@ -1757,8 +1965,8 @@ final class PlayerController: ObservableObject {
             isLocalTrack: track.isLocal,
             hasReadySource: userApiManager.hasReadySource(),
             isNetworkConnected: networkAdvisor.isNetworkConnected(),
-            isUserPausedOrSuppressed: !allowNetworkAutoResume || wasUserPausedOrSuppressed,
-            preserveExclusions: !allowNetworkAutoResume
+            isUserPausedOrSuppressed: !allowNetworkAutoResume || isSourceLocked || wasUserPausedOrSuppressed,
+            preserveExclusions: !allowNetworkAutoResume || isSourceLocked
         ) {
             pendingNetworkRecovery = PendingNetworkRecovery(
                 trackId: track.id,
@@ -1782,6 +1990,8 @@ final class PlayerController: ObservableObject {
         switch outcome {
         case .switchTo(let nextIdx):
             guard state.queue.indices.contains(nextIdx) else { return }
+            cancelManualSwitch()
+            resetTrackSourceLock()
             pendingQualityOverride = nil
             state.currentIndex = nextIdx
             state.positionMs = 0
@@ -1829,12 +2039,25 @@ final class PlayerController: ObservableObject {
 
         guard runtimeRetryCount < PlaybackRecoveryPolicy.maxRuntimeRetries else {
             let noSource = !userApiManager.hasReadySource()
+            let lockedSid = lockedSourceIdForCurrentTrack
+            let lockedName = lockedSid.flatMap { sid in
+                userApiManager.sources.first(where: { $0.id == sid })?.name
+            }
+            let exhaustedMessage: String
+            if let lockedName, !lockedName.isEmpty {
+                exhaustedMessage = "「\(lockedName)」无法播放《\(track.title)》，可点自动换源重试"
+            } else if lockedSid != nil {
+                exhaustedMessage = "指定音源无法播放《\(track.title)》，可点自动换源重试"
+            } else {
+                exhaustedMessage = "《\(track.title)》播放中断，已尝试切换其他音源"
+            }
             handleResolutionFailure(
                 track: track,
-                message: "《\(track.title)》播放中断，已尝试切换其他音源",
+                message: exhaustedMessage,
                 openSourceManager: noSource,
-                allowAutoSkip: allowAutoSkipForCurrentLoad,
-                allowNetworkAutoResume: !preserveExclusionsForCurrentLoad
+                allowAutoSkip: allowAutoSkipForCurrentLoad && lockedSid == nil,
+                preferFallbackErrorOnStop: lockedSid != nil,
+                allowNetworkAutoResume: !preserveExclusionsForCurrentLoad && lockedSid == nil
             )
             return
         }
@@ -1865,7 +2088,11 @@ final class PlayerController: ObservableObject {
         }
 
         pendingResumePositionMs = plan.preservePosition ? max(progress.positionMs, pendingResumePositionMs) : 0
-        let preferSource = plan.preferSameSourceFirst ? activeStreamSourceId : nil
+        let lockedSid = lockedSourceIdForCurrentTrack
+        let lockedLabel = lockedSid.flatMap { sid in
+            userApiManager.sources.first(where: { $0.id == sid })?.name
+        }.flatMap { $0.isEmpty ? nil : $0 } ?? "指定音源"
+        let preferSource = lockedSid ?? (plan.preferSameSourceFirst ? activeStreamSourceId : nil)
         let backoffNs = UInt64(max(plan.backoffMs, 100)) * 1_000_000
 
         state.isPlaying = false
@@ -1875,13 +2102,29 @@ final class PlayerController: ObservableObject {
         case .transientNetwork:
             events.send(PlayerUiEvent(message: "网络波动，正在自动恢复播放…"))
         case .expiredOrDeniedUrl:
-            events.send(PlayerUiEvent(message: plan.excludeCurrentSource ? "当前音源不可用，正在自动换源播放…" : "音频链接已刷新，正在无缝续播…"))
+            if lockedSid != nil {
+                events.send(PlayerUiEvent(
+                    message: plan.excludeCurrentSource
+                        ? "「\(lockedLabel)」音频链接异常，正在重新尝试…"
+                        : "音频链接已刷新，正在无缝续播…"
+                ))
+            } else {
+                events.send(PlayerUiEvent(
+                    message: plan.excludeCurrentSource
+                        ? "当前音源不可用，正在自动换源播放…"
+                        : "音频链接已刷新，正在无缝续播…"
+                ))
+            }
         case .streamOrSourceBroken:
-            let errMsg = error?.localizedDescription ?? ""
-            let toastMsg = errMsg.contains("提前中断")
-                ? "音频流提前中断，正在自动切换备用音源续播…"
-                : "音频流异常，正在自动切换备用音源续播…"
-            events.send(PlayerUiEvent(message: toastMsg))
+            if lockedSid != nil {
+                events.send(PlayerUiEvent(message: "「\(lockedLabel)」音频流异常，正在重新尝试…"))
+            } else {
+                let errMsg = error?.localizedDescription ?? ""
+                let toastMsg = errMsg.contains("提前中断")
+                    ? "音频流提前中断，正在自动切换备用音源续播…"
+                    : "音频流异常，正在自动切换备用音源续播…"
+                events.send(PlayerUiEvent(message: toastMsg))
+            }
         }
 
         recoveryTask?.cancel()
@@ -2053,10 +2296,20 @@ final class PlayerController: ObservableObject {
             state.isBuffering = true
             updateNowPlayingInfo()
 
-            let previewSec = max(actualDurationMs / 1_000, 1)
-            events.send(PlayerUiEvent(message: "检测到试听片段（\(previewSec)s），正在自动切换完整音源…"))
-
             let failedTrackId = track.id
+            let lockedSid = lockedSourceIdForCurrentTrack
+            let lockedLabel = lockedSid.flatMap { sid in
+                userApiManager.sources.first(where: { $0.id == sid })?.name
+            }.flatMap { $0.isEmpty ? nil : $0 } ?? "指定音源"
+            let previewSec = max(actualDurationMs / 1_000, 1)
+            if lockedSid != nil {
+                events.send(PlayerUiEvent(
+                    message: "检测到试听片段（\(previewSec)s），正在尝试「\(lockedLabel)」其他可用版本…"
+                ))
+            } else {
+                events.send(PlayerUiEvent(message: "检测到试听片段（\(previewSec)s），正在自动切换完整音源…"))
+            }
+
             recoveryTask?.cancel()
             recoveryTask = Task { [weak self] in
                 try? await Task.sleep(nanoseconds: 150_000_000)
@@ -2067,15 +2320,27 @@ final class PlayerController: ObservableObject {
                     self.state.isBuffering = false
                     return
                 }
-                self.loadAndPlayCurrent(resetRecoveryState: false, seekToMs: 0, preferredSourceId: nil)
+                self.loadAndPlayCurrent(resetRecoveryState: false, seekToMs: 0, preferredSourceId: lockedSid)
             }
             return true
         } else {
+            let lockedSid = lockedSourceIdForCurrentTrack
+            let lockedName = lockedSid.flatMap { sid in
+                userApiManager.sources.first(where: { $0.id == sid })?.name
+            }
+            let previewStopMessage: String
+            if let lockedName, !lockedName.isEmpty {
+                previewStopMessage = "「\(lockedName)」无法播放《\(track.title)》，可点自动换源重试"
+            } else if lockedSid != nil {
+                previewStopMessage = "指定音源无法播放《\(track.title)》，可点自动换源重试"
+            } else {
+                previewStopMessage = "《\(track.title)》仅获取到试听片段，暂无完整音源"
+            }
             handleResolutionFailure(
                 track: track,
-                message: "《\(track.title)》仅获取到试听片段，暂无完整音源",
+                message: previewStopMessage,
                 openSourceManager: !userApiManager.hasReadySource(),
-                allowAutoSkip: allowAutoSkipForCurrentLoad,
+                allowAutoSkip: allowAutoSkipForCurrentLoad && lockedSid == nil,
                 preferFallbackErrorOnStop: true,
                 allowNetworkAutoResume: false
             )
@@ -2158,7 +2423,7 @@ final class PlayerController: ObservableObject {
                         forTrackId: forTrackId, nextIndex: nextIdx, track: nextTrack,
                         playbackURL: localUrl, isRemote: false, prebuiltAsset: asset, quality: nil,
                         qualityBadge: "LOCAL", providerName: "本地音乐",
-                        sourceId: nil, resolvedTrackId: nextTrack.id, resolvedPlatformCode: nextTrack.source.code,
+                        sourceId: nil, resolvedTrack: nextTrack, resolvedTrackId: nextTrack.id, resolvedPlatformCode: nextTrack.source.code,
                         cacheKey: nil, createdAt: Date()
                     ))
                     return
@@ -2175,7 +2440,7 @@ final class PlayerController: ObservableObject {
                     forTrackId: forTrackId, nextIndex: nextIdx, track: nextTrack,
                     playbackURL: offlineUrl, isRemote: false, prebuiltAsset: asset, quality: nil,
                     qualityBadge: "离线", providerName: "已离线保存",
-                    sourceId: nil, resolvedTrackId: nextTrack.id, resolvedPlatformCode: nextTrack.source.code,
+                    sourceId: nil, resolvedTrack: nextTrack, resolvedTrackId: nextTrack.id, resolvedPlatformCode: nextTrack.source.code,
                     cacheKey: nil, createdAt: Date()
                 ))
                 return
@@ -2209,7 +2474,7 @@ final class PlayerController: ObservableObject {
                         forTrackId: forTrackId, nextIndex: nextIdx, track: nextTrack,
                         playbackURL: cachedUrl, isRemote: false, prebuiltAsset: asset, quality: resolved.quality,
                         qualityBadge: "\(resolved.quality.badge) · 缓存", providerName: resolved.providerName,
-                        sourceId: resolved.sourceId, resolvedTrackId: resolved.resolvedTrack.id,
+                        sourceId: resolved.sourceId, resolvedTrack: resolved.resolvedTrack, resolvedTrackId: resolved.resolvedTrack.id,
                         resolvedPlatformCode: resolved.resolvedTrack.source.code,
                         cacheKey: key, createdAt: Date()
                     ))
@@ -2220,7 +2485,7 @@ final class PlayerController: ObservableObject {
                     forTrackId: forTrackId, nextIndex: nextIdx, track: nextTrack,
                     playbackURL: url, isRemote: true, prebuiltAsset: asset, quality: resolved.quality,
                     qualityBadge: resolved.quality.badge, providerName: resolved.providerName,
-                    sourceId: resolved.sourceId, resolvedTrackId: resolved.resolvedTrack.id,
+                    sourceId: resolved.sourceId, resolvedTrack: resolved.resolvedTrack, resolvedTrackId: resolved.resolvedTrack.id,
                     resolvedPlatformCode: resolved.resolvedTrack.source.code,
                     cacheKey: key, createdAt: Date()
                 ))
@@ -2252,7 +2517,7 @@ final class PlayerController: ObservableObject {
 
     // MARK: - Metadata, Cover, Lyrics & Ambient Palette
 
-    private func loadMetadataAndVisuals(for track: Track) {
+    private func loadMetadataAndVisuals(for track: Track, resolvedTrack: Track? = nil) {
         coverTask?.cancel()
         lyricTask?.cancel()
         paletteTask?.cancel()
@@ -2301,12 +2566,45 @@ final class PlayerController: ObservableObject {
             }
         }
 
+        loadLyricsAsync(for: track, resolvedTrack: resolvedTrack)
+    }
+
+    private func loadLyricsAsync(for track: Track, resolvedTrack: Track? = nil) {
+        lyricTask?.cancel()
+        let token = UUID()
+        activeLyricToken = token
+        let trackId = track.id
+        if state.lyrics.isEmpty {
+            state.isLoadingLyrics = true
+        }
+
         lyricTask = Task { [weak self] in
             guard let self else { return }
-            let fetched = await self.musicAggregator.fetchLyrics(for: track)
+            defer {
+                if self.activeLyricToken == token {
+                    self.lyricTask = nil
+                }
+            }
+
+            var fetched = await self.musicAggregator.fetchLyrics(for: track, resolvedTrack: resolvedTrack)
             guard !Task.isCancelled, self.state.currentTrack?.id == trackId else { return }
-            self.lyricsLoadedForTrackId = fetched.isEmpty ? nil : trackId
-            self.state.lyrics = fetched
+
+            if fetched.isEmpty,
+               let latestResolved = self.activeResolvedTrack,
+               latestResolved.id != trackId,
+               latestResolved.id != resolvedTrack?.id {
+                let supplemental = await self.musicAggregator.fetchLyrics(for: track, resolvedTrack: latestResolved)
+                guard !Task.isCancelled, self.state.currentTrack?.id == trackId else { return }
+                fetched = supplemental
+            }
+
+            if !fetched.isEmpty {
+                self.lyricsLoadedForTrackId = trackId
+                self.state.lyrics = fetched
+            } else if self.state.lyrics.isEmpty {
+                self.lyricsLoadedForTrackId = nil
+                self.state.lyrics = ParsedLyrics()
+            }
             self.state.isLoadingLyrics = false
         }
     }
@@ -2720,6 +3018,7 @@ final class PlayerController: ObservableObject {
                 guard let self else { return }
                 if type == .began {
                     self.pendingNetworkRecovery = nil
+                    self.cancelManualSwitch()
                     self.resumeAfterInterruption = self.wantsPlayback || self.state.isPlaying || self.state.isBuffering ||
                         self.isRestartingForPlay || self.resolveTask != nil || self.player.rate > 0
                     self.wantsPlayback = false
@@ -2777,6 +3076,7 @@ final class PlayerController: ObservableObject {
             Task { @MainActor in
                 guard let self else { return }
                 self.pendingNetworkRecovery = nil
+                self.cancelManualSwitch()
                 self.wantsPlayback = false
                 self.resumeAfterInterruption = false
                 self.resolveTask?.cancel()
@@ -2828,6 +3128,8 @@ final class PlayerController: ObservableObject {
 
     private func stopAndReset() {
         pendingNetworkRecovery = nil
+        cancelManualSwitch()
+        resetTrackSourceLock()
         queueNavigator.reset()
         resolveTask?.cancel()
         resolveTask = nil
@@ -2837,6 +3139,7 @@ final class PlayerController: ObservableObject {
         coverTask = nil
         lyricTask?.cancel()
         lyricTask = nil
+        activeLyricToken = UUID()
         paletteTask?.cancel()
         paletteTask = nil
         sleepTimerTask?.cancel()

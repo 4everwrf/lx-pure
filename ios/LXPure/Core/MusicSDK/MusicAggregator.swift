@@ -291,30 +291,114 @@ final class MusicAggregator: Sendable {
         return await getPlaylistDetail(source: detected, idOrUrl: text)
     }
 
-    func fetchLyrics(for track: Track) async -> ParsedLyrics {
-        let direct: ParsedLyrics
-        switch track.source {
-        case .wy: direct = await netEase.getLyric(songmid: track.songmid)
-        case .tx: direct = await qq.getLyric(songmid: track.songmid)
-        case .kw: direct = await kuwo.getLyric(songmid: track.songmid)
-        case .kg: direct = await kugou.getLyric(track: track)
-        case .soda: direct = await qishui.getLyric(songmid: track.songmid)
-        default: direct = ParsedLyrics()
-        }
-        if !direct.isEmpty { return direct }
+    func fetchLyrics(for track: Track, resolvedTrack: Track? = nil) async -> ParsedLyrics {
+        var attemptedKeys = Set<String>()
 
+        // Step 1: Original track direct fetch
+        if let key = Self.lyricAttemptKey(for: track) {
+            attemptedKeys.insert(key)
+            let direct = await fetchDirectLyrics(for: track)
+            if !direct.isEmpty { return direct }
+        }
+        if Task.isCancelled { return ParsedLyrics() }
+
+        // Step 2: Cross-platform resolvedTrack & track.alternates
+        var crossPlatformCandidates: [Track] = []
+        if let resolvedTrack {
+            crossPlatformCandidates.append(resolvedTrack)
+        }
+        crossPlatformCandidates.append(contentsOf: track.alternates)
+
+        for cand in crossPlatformCandidates {
+            if Task.isCancelled { return ParsedLyrics() }
+            guard let key = Self.lyricAttemptKey(for: cand),
+                  attemptedKeys.insert(key).inserted else {
+                continue
+            }
+            let res = await fetchDirectLyrics(for: cand)
+            if !res.isEmpty { return res }
+        }
+        if Task.isCancelled { return ParsedLyrics() }
+
+        // Step 3: Concurrent NetEase & QQ search fallback (bounded top 2 per platform)
+        let trimmedTitle = track.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedTitle.isEmpty else { return ParsedLyrics() }
         let primaryArtist = ArtistParser.extractArtists(from: track).first ?? ""
         let query = "\(track.title) \(primaryArtist)".trimmingCharacters(in: .whitespacesAndNewlines)
         guard !query.isEmpty else { return ParsedLyrics() }
 
-        let candidates = await netEase.search(query: query, page: 1, limit: 5)
-        guard let matched = candidates.first(where: { cand in
-            !(track.source == .wy && cand.songmid == track.songmid) &&
-                Self.isTrackMatch(track, cand, maxDurationDiffMs: 10_000)
-        }) else {
-            return ParsedLyrics()
+        let (wyCandidates, txCandidates): ([Track], [Track]) = await withTaskGroup(of: (Bool, [Track]).self) { group in
+            group.addTask {
+                let list = await self.netEase.search(query: query, page: 1, limit: 5)
+                return (true, list)
+            }
+            group.addTask {
+                let list = await self.qq.search(query: query, page: 1, limit: 5)
+                return (false, list)
+            }
+            var wy: [Track] = []
+            var tx: [Track] = []
+            for await (isWy, list) in group {
+                if isWy { wy = list } else { tx = list }
+            }
+            return (wy, tx)
         }
-        return await netEase.getLyric(songmid: matched.songmid)
+        if Task.isCancelled { return ParsedLyrics() }
+
+        let wyMatches = wyCandidates.filter { cand in
+            guard let key = Self.lyricAttemptKey(for: cand),
+                  !attemptedKeys.contains(key) else { return false }
+            return Self.isTrackMatch(track, cand, maxDurationDiffMs: 10_000)
+        }.prefix(2)
+
+        let txMatches = txCandidates.filter { cand in
+            guard let key = Self.lyricAttemptKey(for: cand),
+                  !attemptedKeys.contains(key) else { return false }
+            return Self.isTrackMatch(track, cand, maxDurationDiffMs: 10_000)
+        }.prefix(2)
+
+        for cand in wyMatches {
+            if Task.isCancelled { return ParsedLyrics() }
+            if let key = Self.lyricAttemptKey(for: cand) {
+                attemptedKeys.insert(key)
+            }
+            let res = await netEase.getLyric(songmid: cand.songmid)
+            if !res.isEmpty { return res }
+        }
+        for cand in txMatches {
+            if Task.isCancelled { return ParsedLyrics() }
+            if let key = Self.lyricAttemptKey(for: cand) {
+                attemptedKeys.insert(key)
+            }
+            let res = await qq.getLyric(songmid: cand.songmid)
+            if !res.isEmpty { return res }
+        }
+        return ParsedLyrics()
+    }
+
+    private static func lyricAttemptKey(for track: Track) -> String? {
+        guard !track.isLocal, track.source != .mg else { return nil }
+        let mid = track.songmid.trimmingCharacters(in: .whitespacesAndNewlines)
+        if track.source == .kg {
+            let hash = (track.hash ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let token = !mid.isEmpty ? mid : hash
+            guard !token.isEmpty else { return nil }
+            return "\(track.source.code):\(token)"
+        }
+        guard !mid.isEmpty else { return nil }
+        return "\(track.source.code):\(mid)"
+    }
+
+    private func fetchDirectLyrics(for candidate: Track) async -> ParsedLyrics {
+        let mid = candidate.songmid.trimmingCharacters(in: .whitespacesAndNewlines)
+        switch candidate.source {
+        case .wy: return await netEase.getLyric(songmid: mid)
+        case .tx: return await qq.getLyric(songmid: mid)
+        case .kw: return await kuwo.getLyric(songmid: mid)
+        case .kg: return await kugou.getLyric(track: candidate)
+        case .soda: return await qishui.getLyric(songmid: mid)
+        default: return ParsedLyrics()
+        }
     }
 
     func resolveCoverIfNeeded(for track: Track) async -> String? {

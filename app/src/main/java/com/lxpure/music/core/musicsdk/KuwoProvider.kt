@@ -261,31 +261,53 @@ class KuwoProvider(private val httpClient: OkHttpClient) {
 
     suspend fun getLyric(songmid: String): ParsedLyrics = withContext(Dispatchers.IO) {
         suspendRunCatching {
-            val url = "http://m.kuwo.cn/newh5/singles/songinfoandlrc?musicId=$songmid"
-            val body = getString(url) ?: return@suspendRunCatching ParsedLyrics()
-            val root = json.parseToJsonElement(body).asJsonObjectOrNull() ?: return@suspendRunCatching ParsedLyrics()
-            val lrcList = root["data"].asJsonObjectOrNull()?.get("lrclist").asJsonArrayOrNull()
-                ?: return@suspendRunCatching ParsedLyrics()
-            val lines = mutableListOf<LyricLine>()
-            lrcList.forEach { el ->
-                val obj = el.asJsonObjectOrNull() ?: return@forEach
-                val sec = obj["time"].asDoubleOrNull() ?: return@forEach
-                if (!sec.isFinite()) return@forEach
-                val text = FormatUtils.decodeHtml(obj["lineLyric"].asStringOrNull())
-                if (text.isNotEmpty()) {
-                    lines.add(
-                        LyricLine(
-                            timeMs = (sec * 1000.0).roundToLong().coerceAtLeast(0L),
-                            text = text
+            val cleanMid = songmid.trim()
+            if (cleanMid.isEmpty()) return@suspendRunCatching ParsedLyrics()
+            val encodedMid = URLEncoder.encode(cleanMid, "UTF-8")
+
+            val primaryUrl = "https://www.kuwo.cn/openapi/v1/www/lyric/getlyric?musicId=$encodedMid&httpsStatus=1"
+            val primaryBody = suspendRunCatching {
+                getString(primaryUrl, referer = "https://www.kuwo.cn/")
+            }.getOrNull()
+            val primaryParsed = parseKuwoLyricJson(primaryBody)
+            if (!primaryParsed.isEmpty) return@suspendRunCatching primaryParsed
+
+            val fallbackUrl = "https://m.kuwo.cn/newh5/singles/songinfoandlrc?musicId=$encodedMid&httpsStatus=1"
+            val fallbackBody = suspendRunCatching {
+                getString(fallbackUrl, referer = "https://m.kuwo.cn/")
+            }.getOrNull()
+            parseKuwoLyricJson(fallbackBody)
+        }.getOrDefault(ParsedLyrics())
+    }
+
+    internal fun parseKuwoLyricJson(body: String?): ParsedLyrics {
+        if (body.isNullOrBlank()) return ParsedLyrics()
+        return runCatching {
+            val root = json.parseToJsonElement(body).asJsonObjectOrNull() ?: return@runCatching ParsedLyrics()
+            val dataObj = root["data"].asJsonObjectOrNull() ?: return@runCatching ParsedLyrics()
+            val lrcList = dataObj["lrclist"].asJsonArrayOrNull()
+            if (lrcList != null) {
+                val lines = mutableListOf<LyricLine>()
+                lrcList.forEach { el ->
+                    val obj = el.asJsonObjectOrNull() ?: return@forEach
+                    val sec = obj["time"].asDoubleOrNull() ?: return@forEach
+                    if (!sec.isFinite()) return@forEach
+                    val text = FormatUtils.decodeHtml(obj["lineLyric"].asStringOrNull())
+                    if (text.isNotEmpty()) {
+                        lines.add(
+                            LyricLine(
+                                timeMs = (sec * 1000.0).roundToLong().coerceAtLeast(0L),
+                                text = text
+                            )
                         )
-                    )
+                    }
+                }
+                if (lines.isNotEmpty()) {
+                    return@runCatching ParsedLyrics(lines = lines.sortedBy { it.timeMs }, hasTranslation = false)
                 }
             }
-            if (lines.isEmpty()) {
-                ParsedLyrics()
-            } else {
-                ParsedLyrics(lines = lines.sortedBy { it.timeMs }, hasTranslation = false)
-            }
+            val rawLrc = dataObj["lrc"].asNonBlankStringOrNull() ?: return@runCatching ParsedLyrics()
+            LrcParser.parse(rawLrc)
         }.getOrDefault(ParsedLyrics())
     }
 
@@ -378,10 +400,15 @@ class KuwoProvider(private val httpClient: OkHttpClient) {
         return result.ifEmpty { listOf(QualityInfo("128k")) }
     }
 
-    private suspend fun getString(url: String): String? {
+    private suspend fun getString(url: String, referer: String? = null): String? {
         val req = Request.Builder()
             .url(url)
             .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
+            .apply {
+                if (!referer.isNullOrBlank()) {
+                    header("Referer", referer)
+                }
+            }
             .build()
         return httpClient.newCall(req).awaitResponse().use { if (it.isSuccessful) it.body?.string() else null }
     }

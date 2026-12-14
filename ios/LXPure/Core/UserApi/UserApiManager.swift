@@ -947,26 +947,52 @@ final class UserApiManager: ObservableObject, @unchecked Sendable {
         preferredQuality: AudioQuality,
         allowCrossPlatformFallback: Bool = true,
         preferredSourceId: String? = nil,
+        strictSourceLock: Bool = false,
         excludedSourceIds: Set<String> = [],
         excludedTrackIds: Set<String> = [],
         excludedSourcePlatforms: Set<String> = [],
         excludedSourceTracks: Set<String> = []
     ) async -> Result<ResolvedStream, Error> {
-        await awaitInitialLoadIfNeeded(preferredSourceId: preferredSourceId)
+        let trimmedPreferredId = preferredSourceId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if strictSourceLock && (trimmedPreferredId == nil || trimmedPreferredId?.isEmpty == true) {
+            return .failure(LxRuntimeError.message("未指定有效音源"))
+        }
+        let effectivePreferredId = (trimmedPreferredId?.isEmpty == false) ? trimmedPreferredId : nil
+
+        await awaitInitialLoadIfNeeded(preferredSourceId: effectivePreferredId)
         if Task.isCancelled { return .failure(CancellationError()) }
 
         let deadline = Date().addingTimeInterval(Self.resolveTotalBudgetSec)
         let allSources = currentSources()
-        let readySources = allSources
-            .filter { $0.enabled && $0.status == .ready && !excludedSourceIds.contains($0.id) }
-            .sorted { lhs, rhs in
-                let lp = (lhs.id == preferredSourceId) ? 0 : 1
-                let rp = (rhs.id == preferredSourceId) ? 0 : 1
-                if lp != rp { return lp < rp }
-                return lhs.priority < rhs.priority
+        let lockedTargetSource: UserApiSource? = strictSourceLock
+            ? effectivePreferredId.flatMap { targetId in allSources.first(where: { $0.id == targetId }) }
+            : nil
+
+        let readySources: [UserApiSource]
+        if strictSourceLock, let lockedId = effectivePreferredId {
+            readySources = allSources.filter {
+                $0.id == lockedId && $0.enabled && $0.status == .ready && !excludedSourceIds.contains($0.id)
             }
+        } else {
+            readySources = allSources
+                .filter { $0.enabled && $0.status == .ready && !excludedSourceIds.contains($0.id) }
+                .sorted { lhs, rhs in
+                    let lp = (lhs.id == effectivePreferredId) ? 0 : 1
+                    let rp = (rhs.id == effectivePreferredId) ? 0 : 1
+                    if lp != rp { return lp < rp }
+                    return lhs.priority < rhs.priority
+                }
+        }
 
         guard !readySources.isEmpty else {
+            if strictSourceLock {
+                if let lockedTargetSource {
+                    return .failure(LxRuntimeError.message(
+                        "「\(lockedTargetSource.name)」当前未就绪或已停用，无法切换"
+                    ))
+                }
+                return .failure(LxRuntimeError.message("指定音源不存在或已移除"))
+            }
             let msg: String
             if !excludedSourceIds.isEmpty {
                 msg = "所有已启用音源均无法播放《\(track.title)》"
@@ -983,6 +1009,11 @@ final class UserApiManager: ObservableObject, @unchecked Sendable {
             $0.supportedPlatforms[trackPlatformCode] != nil
         }
         if !hasReadyForTrackPlatform && !allowCrossPlatformFallback {
+            if strictSourceLock, let lockedTargetSource {
+                return .failure(LxRuntimeError.message(
+                    "「\(lockedTargetSource.name)」暂不支持\(track.source.displayName)，可开启跨平台兜底或点自动换源重试"
+                ))
+            }
             return .failure(LxRuntimeError.message(
                 "当前自定义音源不支持\(track.source.displayName)，请在设置开启「无感自动换源兜底」或导入支持\(track.source.displayName)的音源"
             ))
@@ -993,22 +1024,35 @@ final class UserApiManager: ObservableObject, @unchecked Sendable {
         let missCounterBox = MissCounterBox()
 
         var attemptedTrackIds = excludedTrackIds
-        let attachedAlts = allowCrossPlatformFallback
-            ? track.alternates
-                .filter { !excludedTrackIds.contains($0.id) }
-                .sorted { MusicAggregator.platformPriority($0.source) > MusicAggregator.platformPriority($1.source) }
-            : []
+        let attachedAlts: [Track]
+        if allowCrossPlatformFallback {
+            let unexcludedAlts = track.alternates.filter { !excludedTrackIds.contains($0.id) }
+            let platformFilteredAlts: [Track]
+            if strictSourceLock, let lockedTargetSource {
+                platformFilteredAlts = unexcludedAlts.filter {
+                    lockedTargetSource.supportedPlatforms[$0.source.code.lowercased()] != nil
+                }
+            } else {
+                platformFilteredAlts = unexcludedAlts
+            }
+            attachedAlts = platformFilteredAlts.sorted {
+                MusicAggregator.platformPriority($0.source) > MusicAggregator.platformPriority($1.source)
+            }
+        } else {
+            attachedAlts = []
+        }
         var matchedCrossPlatformCount = attachedAlts.count
 
         // Phase A: Healthy (non-cooling) sources — Primary -> Attached Alts -> Dynamic Alts
-        if !excludedTrackIds.contains(track.id) {
+        if !excludedTrackIds.contains(track.id) && (!strictSourceLock || hasReadyForTrackPlatform) {
             attemptedTrackIds.insert(track.id)
             if let resolved = await tryResolveTracks(
                 tracks: [track],
                 preferredQuality: preferredQuality,
                 sources: readySources,
                 switchedPlatform: false,
-                preferredSourceId: preferredSourceId,
+                preferredSourceId: effectivePreferredId,
+                strictSourceLock: strictSourceLock,
                 prunedPlatformsBox: prunedPlatformsBox,
                 prunedTracksBox: prunedTracksBox,
                 missCounterBox: missCounterBox,
@@ -1029,7 +1073,8 @@ final class UserApiManager: ObservableObject, @unchecked Sendable {
                     preferredQuality: preferredQuality,
                     sources: readySources,
                     switchedPlatform: true,
-                    preferredSourceId: preferredSourceId,
+                    preferredSourceId: effectivePreferredId,
+                    strictSourceLock: strictSourceLock,
                     prunedPlatformsBox: prunedPlatformsBox,
                     prunedTracksBox: prunedTracksBox,
                     missCounterBox: missCounterBox,
@@ -1060,7 +1105,15 @@ final class UserApiManager: ObservableObject, @unchecked Sendable {
                 )
                 if Task.isCancelled { return .failure(CancellationError()) }
 
-                let dynamicAlts = rawDynamicAlts.filter { !attemptedTrackIds.contains($0.id) }
+                let unexcludedDynamic = rawDynamicAlts.filter { !attemptedTrackIds.contains($0.id) }
+                let dynamicAlts: [Track]
+                if strictSourceLock, let lockedTargetSource {
+                    dynamicAlts = unexcludedDynamic.filter {
+                        lockedTargetSource.supportedPlatforms[$0.source.code.lowercased()] != nil
+                    }
+                } else {
+                    dynamicAlts = unexcludedDynamic
+                }
                 matchedCrossPlatformCount += dynamicAlts.count
                 if !dynamicAlts.isEmpty {
                     var seenPlatforms = Set<MusicSource>()
@@ -1071,7 +1124,8 @@ final class UserApiManager: ObservableObject, @unchecked Sendable {
                         preferredQuality: preferredQuality,
                         sources: readySources,
                         switchedPlatform: true,
-                        preferredSourceId: preferredSourceId,
+                        preferredSourceId: effectivePreferredId,
+                        strictSourceLock: strictSourceLock,
                         prunedPlatformsBox: prunedPlatformsBox,
                         prunedTracksBox: prunedTracksBox,
                         missCounterBox: missCounterBox,
@@ -1086,14 +1140,15 @@ final class UserApiManager: ObservableObject, @unchecked Sendable {
         if Task.isCancelled { return .failure(CancellationError()) }
 
         // Phase B: Cooling sources fallback ONLY after healthy primary & cross-platform alternates are exhausted
-        if Date() < deadline {
+        if Date() < deadline && !strictSourceLock {
             if !excludedTrackIds.contains(track.id),
                let resolved = await tryResolveTracks(
                    tracks: [track],
                    preferredQuality: preferredQuality,
                    sources: readySources,
                    switchedPlatform: false,
-                   preferredSourceId: preferredSourceId,
+                   preferredSourceId: effectivePreferredId,
+                   strictSourceLock: false,
                    prunedPlatformsBox: prunedPlatformsBox,
                    prunedTracksBox: prunedTracksBox,
                    missCounterBox: missCounterBox,
@@ -1112,7 +1167,8 @@ final class UserApiManager: ObservableObject, @unchecked Sendable {
                    preferredQuality: preferredQuality,
                    sources: readySources,
                    switchedPlatform: true,
-                   preferredSourceId: preferredSourceId,
+                   preferredSourceId: effectivePreferredId,
+                   strictSourceLock: false,
                    prunedPlatformsBox: prunedPlatformsBox,
                    prunedTracksBox: prunedTracksBox,
                    missCounterBox: missCounterBox,
@@ -1124,6 +1180,16 @@ final class UserApiManager: ObservableObject, @unchecked Sendable {
         }
 
         if Task.isCancelled { return .failure(CancellationError()) }
+        if strictSourceLock, let lockedTargetSource {
+            if !hasReadyForTrackPlatform && matchedCrossPlatformCount == 0 {
+                return .failure(LxRuntimeError.message(
+                    "「\(lockedTargetSource.name)」暂不支持\(track.source.displayName)，且未匹配到其他可播平台，可点自动换源重试"
+                ))
+            }
+            return .failure(LxRuntimeError.message(
+                "「\(lockedTargetSource.name)」暂不支持或无法解析《\(track.title)》，可点自动换源重试"
+            ))
+        }
         if !hasReadyForTrackPlatform && matchedCrossPlatformCount == 0 {
             return .failure(LxRuntimeError.message(
                 "当前自定义音源不支持\(track.source.displayName)，且暂未在其他平台匹配到《\(track.title)》"
@@ -1156,6 +1222,7 @@ final class UserApiManager: ObservableObject, @unchecked Sendable {
         sources: [UserApiSource],
         switchedPlatform: Bool,
         preferredSourceId: String?,
+        strictSourceLock: Bool = false,
         prunedPlatformsBox: PrunedSetBox,
         prunedTracksBox: PrunedSetBox,
         missCounterBox: MissCounterBox,
@@ -1197,7 +1264,9 @@ final class UserApiManager: ObservableObject, @unchecked Sendable {
                         }
                     }
                 }
-                if otherSources.isEmpty || Task.isCancelled || Date() >= deadline { return nil }
+                if strictSourceLock || otherSources.isEmpty || Task.isCancelled || Date() >= deadline {
+                    return nil
+                }
                 return await tryResolveQualityTiersOrdered(
                     tracks: tracks,
                     qualityChain: qualityChain,
@@ -1211,6 +1280,10 @@ final class UserApiManager: ObservableObject, @unchecked Sendable {
                     deadline: deadline
                 )
             }
+        }
+
+        if strictSourceLock {
+            return nil
         }
 
         return await tryResolveQualityTiersOrdered(

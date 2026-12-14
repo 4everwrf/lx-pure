@@ -3461,6 +3461,90 @@ final class CoreProtocolTests: XCTestCase {
             }
         }
     }
+
+    func testKuwoLyricJsonParsingHandlesDirtyJsonAndSequentialLineIndices() {
+        let provider = KuwoProvider(session: .shared)
+
+        // 1. lrclist with unsorted timestamps, HTML entities, null entries, non-finite/huge/invalid time
+        let dirtyLrclistJson = """
+        {
+          "code": 200,
+          "data": {
+            "lrclist": [
+              null,
+              { "time": "not_a_number", "lineLyric": "invalid" },
+              { "time": "Infinity", "lineLyric": "inf should skip" },
+              { "time": "1e308", "lineLyric": "overflow inf skip" },
+              { "time": "1e20", "lineLyric": "Huge Clamped" },
+              { "time": "5.25", "lineLyric": "Second &amp; Line" },
+              { "time": "1.50", "lineLyric": "First &lt;Line&gt;" },
+              { "time": "-2.0", "lineLyric": "Intro" },
+              { "time": "8.0", "lineLyric": "   " }
+            ]
+          }
+        }
+        """
+        let parsedList = provider.parseKuwoLyricJson(dirtyLrclistJson)
+        XCTAssertEqual(parsedList.lines.count, 4)
+        XCTAssertEqual(parsedList.lines.map(\.timeMs), [0, 1500, 5250, Int64(Double(Int64.max / 2))])
+        XCTAssertEqual(parsedList.lines.map(\.text), ["Intro", "First <Line>", "Second & Line", "Huge Clamped"])
+        XCTAssertEqual(parsedList.lines.map(\.lineIndex), [0, 1, 2, 3])
+        XCTAssertEqual(Set(parsedList.lines.map(\.id)).count, 4)
+
+        // 2. Fallback to data.lrc when data.lrclist is null or empty
+        let lrcFallbackJson = """
+        {
+          "data": {
+            "lrclist": [],
+            "lrc": "[00:02.00]Fallback Line 1\\n[00:06.50]Fallback Line 2"
+          }
+        }
+        """
+        let parsedLrc = provider.parseKuwoLyricJson(lrcFallbackJson)
+        XCTAssertEqual(parsedLrc.lines.count, 2)
+        XCTAssertEqual(parsedLrc.lines[0].text, "Fallback Line 1")
+        XCTAssertEqual(parsedLrc.lines[1].text, "Fallback Line 2")
+
+        // 3. Invalid JSON or data: null safely returns empty
+        XCTAssertTrue(provider.parseKuwoLyricJson("not json").isEmpty)
+        XCTAssertTrue(provider.parseKuwoLyricJson(#"{"data":null}"#).isEmpty)
+    }
+
+    func testNetEaseLyricResponseParsingHandlesCodeAndYrcFallback() {
+        let provider = NetEaseProvider(session: .shared)
+
+        // 1. Non-200 code returns empty safely
+        XCTAssertTrue(provider.parseLyricResponse(#"{"code":-1,"lrc":{"lyric":"[00:01.00]Ignored"}}"#).isEmpty)
+        XCTAssertTrue(provider.parseLyricResponse(#"{"code":404}"#).isEmpty)
+        XCTAssertTrue(provider.parseLyricResponse("not json").isEmpty)
+        XCTAssertTrue(provider.parseLyricResponse(nil).isEmpty)
+
+        // 2. code == 200 with YRC + translation
+        let yrcJson = """
+        {
+          "code": 200,
+          "yrc": { "lyric": "[1200,2000](1200,500,0)Hello (1700,500,0)World" },
+          "ytlrc": { "lyric": "[00:01.20]你好世界" },
+          "lrc": { "lyric": "[00:01.20]Fallback LRC" }
+        }
+        """
+        let yrcParsed = provider.parseLyricResponse(yrcJson)
+        XCTAssertEqual(yrcParsed.lines.count, 1)
+        XCTAssertEqual(yrcParsed.lines[0].text, "Hello World")
+        XCTAssertEqual(yrcParsed.lines[0].translation, "你好世界")
+
+        // 3. Missing code field with LRC + tlyric still parses cleanly
+        let lrcOnlyJson = """
+        {
+          "lrc": { "lyric": "[00:03.00]Line One" },
+          "tlyric": { "lyric": "[00:03.00]第一行" }
+        }
+        """
+        let lrcParsed = provider.parseLyricResponse(lrcOnlyJson)
+        XCTAssertEqual(lrcParsed.lines.count, 1)
+        XCTAssertEqual(lrcParsed.lines[0].text, "Line One")
+        XCTAssertEqual(lrcParsed.lines[0].translation, "第一行")
+    }
 }
 
 private final class SendableBoolLog: @unchecked Sendable {

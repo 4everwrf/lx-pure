@@ -50,6 +50,7 @@ import com.lxpure.music.domain.model.RepeatMode
 import com.lxpure.music.domain.model.Track
 import com.lxpure.music.domain.model.UserApiRuntimeStatus
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -58,6 +59,7 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -137,10 +139,11 @@ private data class PreloadedNextItem(
     val sourceId: String?,
     val resolvedTrackId: String?,
     val resolvedPlatformCode: String? = null,
+    val resolvedTrack: Track? = null,
     val cacheKey: String?
 )
 
-class PlayerController(
+class PlayerController private constructor(
     private val context: Context,
     private val imageLoader: ImageLoader,
     private val networkAdvisor: NetworkQualityAdvisor,
@@ -150,8 +153,40 @@ class PlayerController(
     private val playbackSessionStore: PlaybackSessionStore,
     private val userApiManager: UserApiManager,
     private val musicAggregator: MusicAggregator,
-    private val downloadManager: DownloadManager
+    private val downloadManager: DownloadManager,
+    mainDispatcher: CoroutineDispatcher = Dispatchers.Main.immediate,
+    private val settingsFlowOverride: Flow<AppSettings>? = null,
+    private val qualityDecisionOverride: ((AppSettings) -> EffectiveQualityDecision)? = null,
+    skipInitSideEffects: Boolean = false
 ) {
+    constructor(
+        context: Context,
+        imageLoader: ImageLoader,
+        networkAdvisor: NetworkQualityAdvisor,
+        mediaCacheManager: MediaCacheManager,
+        settingsDataStore: SettingsDataStore,
+        libraryRepository: LibraryRepository,
+        playbackSessionStore: PlaybackSessionStore,
+        userApiManager: UserApiManager,
+        musicAggregator: MusicAggregator,
+        downloadManager: DownloadManager
+    ) : this(
+        context = context,
+        imageLoader = imageLoader,
+        networkAdvisor = networkAdvisor,
+        mediaCacheManager = mediaCacheManager,
+        settingsDataStore = settingsDataStore,
+        libraryRepository = libraryRepository,
+        playbackSessionStore = playbackSessionStore,
+        userApiManager = userApiManager,
+        musicAggregator = musicAggregator,
+        downloadManager = downloadManager,
+        mainDispatcher = Dispatchers.Main.immediate,
+        settingsFlowOverride = null,
+        qualityDecisionOverride = null,
+        skipInitSideEffects = false
+    )
+
     companion object {
         private const val TAG = "PlayerController"
         private const val PRELOAD_WINDOW_MS = 20_000L
@@ -171,9 +206,40 @@ class PlayerController(
             val revPart = sourceRevision?.takeIf { it.isNotBlank() }?.let { "_$it" }.orEmpty()
             return "${trackId}_${resolvedPart}_${sourcePart}${revPart}_${quality.lxType}"
         }
+
+        internal fun createForTesting(
+            context: Context,
+            imageLoader: ImageLoader,
+            networkAdvisor: NetworkQualityAdvisor,
+            mediaCacheManager: MediaCacheManager,
+            settingsDataStore: SettingsDataStore,
+            libraryRepository: LibraryRepository,
+            playbackSessionStore: PlaybackSessionStore,
+            userApiManager: UserApiManager,
+            musicAggregator: MusicAggregator,
+            downloadManager: DownloadManager,
+            mainDispatcher: CoroutineDispatcher,
+            settingsFlow: Flow<AppSettings>,
+            qualityDecisionOverride: ((AppSettings) -> EffectiveQualityDecision)? = null
+        ): PlayerController = PlayerController(
+            context = context,
+            imageLoader = imageLoader,
+            networkAdvisor = networkAdvisor,
+            mediaCacheManager = mediaCacheManager,
+            settingsDataStore = settingsDataStore,
+            libraryRepository = libraryRepository,
+            playbackSessionStore = playbackSessionStore,
+            userApiManager = userApiManager,
+            musicAggregator = musicAggregator,
+            downloadManager = downloadManager,
+            mainDispatcher = mainDispatcher,
+            settingsFlowOverride = settingsFlow,
+            qualityDecisionOverride = qualityDecisionOverride,
+            skipInitSideEffects = true
+        )
     }
 
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val scope = CoroutineScope(SupervisorJob() + mainDispatcher)
 
     @OptIn(ExperimentalCoroutinesApi::class)
     private val sessionPersistDispatcher = Dispatchers.IO.limitedParallelism(1)
@@ -193,6 +259,8 @@ class PlayerController(
     private var mediaController: MediaController? = null
     private val controllerMutex = Mutex()
     private var resolveJob: Job? = null
+    private var manualSwitchJob: Job? = null
+    private var manualSwitchToken = 0L
     private var recoveryDelayJob: Job? = null
     private var bufferingWatchdogJob: Job? = null
     private var bufferingWatchdogKey: Pair<Long, String>? = null
@@ -229,6 +297,8 @@ class PlayerController(
     private var activeStreamSourceId: String? = null
     private var activeResolvedTrackId: String? = null
     private var activeResolvedPlatformCode: String? = null
+    private var activeResolvedTrack: Track? = null
+    private var lockedSourceIdForCurrentTrack: String? = null
     private var activeCacheKey: String? = null
     private var pendingResumePositionMs: Long = 0L
     private var pendingQualityOverride: AudioQuality? = null
@@ -258,17 +328,25 @@ class PlayerController(
     private var cursorPersistJob: Job? = null
 
     init {
-        startProgressTicker()
-        observeSourceConfigChanges()
-        unregisterNetworkObserver = networkAdvisor.observeNetworkAvailable {
-            if (pendingNetworkRecovery != null) {
-                scope.launch {
-                    maybeAutoResumeOnNetworkRestored()
+        if (!skipInitSideEffects) {
+            startProgressTicker()
+            observeSourceConfigChanges()
+            unregisterNetworkObserver = networkAdvisor.observeNetworkAvailable {
+                if (pendingNetworkRecovery != null) {
+                    scope.launch {
+                        maybeAutoResumeOnNetworkRestored()
+                    }
                 }
             }
+            restoreLastSessionAsync()
         }
-        restoreLastSessionAsync()
     }
+
+    private fun settingsFlow(): Flow<AppSettings> = settingsFlowOverride ?: settingsDataStore.settings
+
+    private fun decideEffectiveQuality(settings: AppSettings): EffectiveQualityDecision =
+        qualityDecisionOverride?.invoke(settings)
+            ?: networkAdvisor.decideQuality(settings.preferredQuality, settings.wifiOnlyHighQuality)
 
     private fun observeSourceConfigChanges() {
         scope.launch {
@@ -758,6 +836,7 @@ class PlayerController(
         isErrorRecoverySuppressed = true
         clearPendingNetworkRecovery()
         cancelBufferingWatchdog()
+        cancelManualSwitch(clearLock = false)
         if (isAwaitingMediaLoad || isRecoveringError) {
             playbackRequestId++
             recoveryDelayJob?.cancel()
@@ -768,6 +847,16 @@ class PlayerController(
             clearFgsHandoffGuard(refreshNotification = true)
         } else {
             clearFgsHandoffGuard(refreshNotification = true)
+        }
+    }
+
+    private fun cancelManualSwitch(clearLock: Boolean = false) {
+        manualSwitchToken++
+        manualSwitchJob?.cancel()
+        manualSwitchJob = null
+        if (clearLock) {
+            lockedSourceIdForCurrentTrack = null
+            activeResolvedTrack = null
         }
     }
 
@@ -819,6 +908,7 @@ class PlayerController(
         val future = SettableFuture.create<MediaSession.MediaItemsWithStartPosition>()
         clearPendingNetworkRecovery()
         cancelBufferingWatchdog()
+        cancelManualSwitch(clearLock = false)
         recoveryDelayJob?.cancel()
         resolveJob?.cancel()
         coverJob?.cancel()
@@ -889,12 +979,15 @@ class PlayerController(
                 activeStreamSourceId = null
                 activeResolvedTrackId = null
                 activeResolvedPlatformCode = null
+                activeResolvedTrack = null
                 activeCacheKey = null
                 failedSourcePlatformsForCurrentTrack.clear()
                 failedSourceTracksForCurrentTrack.clear()
                 failedTrackIdsForCurrentTrack.clear()
                 runtimeRetryCount = 0
-                allowAutoSkipForCurrentLoad = true
+                val lockedSourceId = lockedSourceIdForCurrentTrack
+                val strictSourceLock = lockedSourceId != null
+                allowAutoSkipForCurrentLoad = !strictSourceLock
                 preserveExclusionsForCurrentLoad = false
                 val startPos = pendingResumePositionMs.coerceAtLeast(0L)
                 lastRecoveryStartPositionMs = startPos
@@ -930,7 +1023,8 @@ class PlayerController(
                 val preparedResult = resolveTrackToPreparedItemResult(
                     track = track,
                     qualityOverride = qualityOverride,
-                    preferredSourceId = null,
+                    preferredSourceId = lockedSourceId,
+                    strictSourceLock = strictSourceLock,
                     excludedSourceIds = emptySet(),
                     excludedTrackIds = emptySet()
                 )
@@ -955,10 +1049,13 @@ class PlayerController(
                     activeStreamSourceId = prepared.sourceId
                     activeResolvedTrackId = prepared.resolvedTrackId
                     activeResolvedPlatformCode = prepared.resolvedPlatformCode ?: latestTrack.source.code
+                    activeResolvedTrack = prepared.resolvedTrack
                     activeCacheKey = prepared.cacheKey
                     requiresFreshReloadOnPlay = false
                     hasEnteredReadyForActiveMedia = false
                     pendingResumePositionMs = startPos
+
+                    maybeLoadSupplementalLyricsForResolvedTrack(latestTrack, prepared.resolvedTrack)
 
                     mediaController?.takeIf { it.isConnected }?.let { ctrl ->
                         ctrl.repeatMode = if (_state.value.repeatMode == RepeatMode.SINGLE_LOOP) {
@@ -1011,11 +1108,11 @@ class PlayerController(
                         failedIndex = liveIdx,
                         failedTrack = track,
                         preserveExclusions = false,
-                        allowAutoSkip = allowAutoSkipForCurrentLoad && !disableAutoSkipForUnsupportedPlatform,
-                        allowNetworkAutoResume = !disableAutoSkipForUnsupportedPlatform,
+                        allowAutoSkip = allowAutoSkipForCurrentLoad && !disableAutoSkipForUnsupportedPlatform && !strictSourceLock,
+                        allowNetworkAutoResume = !disableAutoSkipForUnsupportedPlatform && !strictSourceLock,
                         resumePositionMs = startPos,
                         fallbackErrorMessage = errorMsg,
-                        preferFallbackErrorOnStop = isUnsupportedPlatformError
+                        preferFallbackErrorOnStop = isUnsupportedPlatformError || strictSourceLock
                     )
                 }
             } catch (ce: CancellationException) {
@@ -1171,6 +1268,14 @@ class PlayerController(
                 if (!playWhenReady && (
                         reason == Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_BECOMING_NOISY ||
                         reason == Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_FOCUS_LOSS ||
+                        reason == Player.PLAY_WHEN_READY_CHANGE_REASON_REMOTE
+                    )
+                ) {
+                    cancelManualSwitch(clearLock = false)
+                }
+                if (!playWhenReady && (
+                        reason == Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_BECOMING_NOISY ||
+                        reason == Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_FOCUS_LOSS ||
                         reason == Player.PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST
                     )
                 ) {
@@ -1294,6 +1399,7 @@ class PlayerController(
                         if (controller.mediaItemCount > 1 && controller.currentMediaItemIndex > 0) {
                             runCatching { controller.removeMediaItems(0, controller.currentMediaItemIndex) }
                         }
+                        cancelManualSwitch(clearLock = true)
                         activeExpectedMediaId = matchedTrack.id
                         isRecoveringError = false
                         isErrorRecoverySuppressed = false
@@ -1543,7 +1649,7 @@ class PlayerController(
             isRecoveringError = true
             isErrorRecoverySuppressed = false
             clearPreloadedNext(removeFromPlayer = true, resetAttemptFlag = false)
-            val preferredSource = activeStreamSourceId
+            val preferredSource = lockedSourceIdForCurrentTrack ?: activeStreamSourceId
             lastRecoveryStartPositionMs = resumePos
             _progress.update { it.copy(positionMs = resumePos) }
             _state.update { it.copy(isBuffering = true, isPlaying = false, positionMs = resumePos) }
@@ -1601,7 +1707,11 @@ class PlayerController(
                 activeResolvedTrackId?.let { failedTrackIdsForCurrentTrack.add(it) }
             }
 
-            val preferredSource = if (plan.preferSameSourceFirst) activeStreamSourceId else null
+            val lockedId = lockedSourceIdForCurrentTrack
+            val lockedLabel = lockedId?.let { id ->
+                userApiManager.sources.value.firstOrNull { it.id == id }?.name
+            } ?: "指定音源"
+            val preferredSource = lockedId ?: if (plan.preferSameSourceFirst) activeStreamSourceId else null
             val targetPos = if (plan.preservePosition) resumePos else 0L
             lastRecoveryStartPositionMs = targetPos
 
@@ -1611,13 +1721,19 @@ class PlayerController(
                 PlaybackErrorKind.TRANSIENT_NETWORK ->
                     emitMessage(if (errorSummary == "音频缓冲超时") "音频缓冲超时，正在自动恢复播放…" else "网络波动，正在自动恢复播放…")
                 PlaybackErrorKind.EXPIRED_OR_DENIED_URL ->
-                    emitMessage(if (plan.excludeCurrentSource) "当前音源不可用，正在自动换源播放…" else "音频链接已刷新，正在无缝续播…")
+                    emitMessage(
+                        when {
+                            !plan.excludeCurrentSource -> "音频链接已刷新，正在无缝续播…"
+                            lockedId != null -> "「$lockedLabel」音频链接异常，正在重新尝试…"
+                            else -> "当前音源不可用，正在自动换源播放…"
+                        }
+                    )
                 PlaybackErrorKind.STREAM_OR_SOURCE_BROKEN ->
                     emitMessage(
-                        if (errorSummary == "音频流提前中断") {
-                            "音频流提前中断，正在自动切换备用音源续播…"
-                        } else {
-                            "音频流异常，正在自动切换备用音源续播…"
+                        when {
+                            lockedId != null -> "「$lockedLabel」音频流异常，正在重新尝试…"
+                            errorSummary == "音频流提前中断" -> "音频流提前中断，正在自动切换备用音源续播…"
+                            else -> "音频流异常，正在自动切换备用音源续播…"
                         }
                     )
             }
@@ -1657,20 +1773,29 @@ class PlayerController(
                 )
             }
         } else {
+            val lockedId = lockedSourceIdForCurrentTrack
+            val lockedLabel = lockedId?.let { id ->
+                userApiManager.sources.value.firstOrNull { it.id == id }?.name
+            } ?: "指定音源"
             val liveIdx = _state.value.queue.indexOfFirst { it.id == curTrack?.id }
-            val terminalMsg = if (errorKind == PlaybackErrorKind.TRANSIENT_NETWORK && !networkAdvisor.isNetworkConnected()) {
-                "网络波动导致播放中断，恢复网络后点击播放可从原位置继续"
-            } else {
-                "当前曲目播放失败，可尝试切换音质或手动下一首"
+            val terminalMsg = when {
+                lockedId != null && curTrack != null ->
+                    "「$lockedLabel」无法播放《${curTrack.title}》，可点自动换源重试"
+                errorKind == PlaybackErrorKind.TRANSIENT_NETWORK && !networkAdvisor.isNetworkConnected() ->
+                    "网络波动导致播放中断，恢复网络后点击播放可从原位置继续"
+                else ->
+                    "当前曲目播放失败，可尝试切换音质或手动下一首"
             }
             if (curTrack != null && liveIdx >= 0) {
                 handleAllSourcesFailed(
                     failedIndex = liveIdx,
                     failedTrack = curTrack,
                     preserveExclusions = preserveExclusionsForCurrentLoad,
-                    allowAutoSkip = allowAutoSkipForCurrentLoad,
+                    allowAutoSkip = allowAutoSkipForCurrentLoad && lockedId == null,
+                    allowNetworkAutoResume = lockedId == null,
                     resumePositionMs = resumePos,
-                    fallbackErrorMessage = terminalMsg
+                    fallbackErrorMessage = terminalMsg,
+                    preferFallbackErrorOnStop = lockedId != null
                 )
             } else {
                 autoSkippedTrackIndices.clear()
@@ -1820,7 +1945,7 @@ class PlayerController(
                 }
                 loadAndPlayIndex(
                     index = liveIdx,
-                    preferredSourceId = null,
+                    preferredSourceId = lockedSourceIdForCurrentTrack,
                     isRuntimeFallbackRetry = false,
                     resumePositionMs = 0L,
                     bypassOfflineCache = true
@@ -1843,6 +1968,10 @@ class PlayerController(
         val canRetryAnotherSource = runtimeRetryCount < PlaybackRecoveryPolicy.MAX_RUNTIME_RETRIES &&
             (!activeStreamSourceId.isNullOrBlank() || runtimeRetryCount == 0)
 
+        val lockedId = lockedSourceIdForCurrentTrack
+        val lockedLabel = lockedId?.let { id ->
+            userApiManager.sources.value.firstOrNull { it.id == id }?.name
+        } ?: "指定音源"
         if (canRetryAnotherSource) {
             runtimeRetryCount++
             // Mark awaiting/recovering BEFORE controller.stop() so PlaybackService keeps FGS alive
@@ -1873,7 +2002,14 @@ class PlayerController(
                     durationMs = curTrack.durationMs
                 )
             }
-            emitMessage("检测到试听片段（${(rawPlayerDurationMs / 1_000L).coerceAtLeast(1L)}s），正在自动切换完整音源…")
+            val previewSec = (rawPlayerDurationMs / 1_000L).coerceAtLeast(1L)
+            emitMessage(
+                if (lockedId != null) {
+                    "检测到试听片段（${previewSec}s），正在尝试「$lockedLabel」其他可用版本…"
+                } else {
+                    "检测到试听片段（${previewSec}s），正在自动切换完整音源…"
+                }
+            )
 
             recoveryDelayJob?.cancel()
             resolveJob?.cancel()
@@ -1895,7 +2031,7 @@ class PlayerController(
                 }
                 loadAndPlayIndex(
                     index = liveIdx,
-                    preferredSourceId = null,
+                    preferredSourceId = lockedSourceIdForCurrentTrack,
                     isRuntimeFallbackRetry = true,
                     resumePositionMs = 0L
                 )
@@ -1917,13 +2053,17 @@ class PlayerController(
             _state.update { it.copy(positionMs = 0L, durationMs = curTrack.durationMs) }
 
             val liveIdx = _state.value.queue.indexOfFirst { it.id == curTrack.id }
-            val exhaustedMsg = "《${curTrack.title}》仅获取到试听片段，暂无完整音源"
+            val exhaustedMsg = if (lockedId != null) {
+                "「$lockedLabel」无法播放《${curTrack.title}》，可点自动换源重试"
+            } else {
+                "《${curTrack.title}》仅获取到试听片段，暂无完整音源"
+            }
             if (liveIdx >= 0) {
                 handleAllSourcesFailed(
                     failedIndex = liveIdx,
                     failedTrack = curTrack,
                     preserveExclusions = preserveExclusionsForCurrentLoad,
-                    allowAutoSkip = allowAutoSkipForCurrentLoad,
+                    allowAutoSkip = allowAutoSkipForCurrentLoad && lockedId == null,
                     allowNetworkAutoResume = false,
                     resumePositionMs = 0L,
                     fallbackErrorMessage = exhaustedMsg,
@@ -1962,6 +2102,7 @@ class PlayerController(
         preloadAttemptedForTrackId = null
         if (validIdx < 0) return
 
+        cancelManualSwitch(clearLock = true)
         activeExpectedMediaId = next.track.id
         isRecoveringError = false
         isErrorRecoverySuppressed = false
@@ -1975,6 +2116,7 @@ class PlayerController(
         activeStreamSourceId = next.sourceId
         activeResolvedTrackId = next.resolvedTrackId
         activeResolvedPlatformCode = next.resolvedPlatformCode ?: next.track.source.code
+        activeResolvedTrack = next.resolvedTrack
         activeCacheKey = next.cacheKey
         pendingResumePositionMs = 0L
         pendingQualityOverride = null
@@ -2010,7 +2152,7 @@ class PlayerController(
         val rawDur = controller.duration
         if (rawDur > 0L && maybeRecoverFromSuspectedPreviewDuration(controller, rawDur)) {
             if (_state.value.currentTrack?.id == next.track.id) {
-                loadLyricsAsync(next.track)
+                loadLyricsAsync(next.track, resolvedTrack = next.resolvedTrack)
                 if (!next.track.coverUrl.isNullOrBlank()) {
                     extractAmbientPaletteAsync(next.track.coverUrl)
                 } else {
@@ -2029,7 +2171,7 @@ class PlayerController(
             _state.update { it.copy(durationMs = dur) }
         }
 
-        loadLyricsAsync(next.track)
+        loadLyricsAsync(next.track, resolvedTrack = next.resolvedTrack)
         if (!next.track.coverUrl.isNullOrBlank()) {
             extractAmbientPaletteAsync(next.track.coverUrl)
         } else {
@@ -2063,6 +2205,7 @@ class PlayerController(
             return
         }
         pendingQualityOverride = null
+        cancelManualSwitch(clearLock = true)
         clearPreloadedNext(removeFromPlayer = true)
         queueNavigator.onQueueReplaced(tracks.size, clamped, _state.value.repeatMode)
         val targetDur = tracks[clamped].durationMs
@@ -2087,6 +2230,7 @@ class PlayerController(
         clearPendingNetworkRecovery()
         autoSkippedTrackIndices.clear()
         pendingQualityOverride = null
+        cancelManualSwitch(clearLock = true)
         clearPreloadedNext(removeFromPlayer = true)
         queueNavigator.onManualSelectIndex(st.queue.size, index, st.repeatMode)
         val targetDur = st.queue[index].durationMs
@@ -2107,6 +2251,7 @@ class PlayerController(
         clearPendingNetworkRecovery()
         autoSkippedTrackIndices.clear()
         pendingQualityOverride = null
+        cancelManualSwitch(clearLock = true)
         clearPreloadedNext(removeFromPlayer = true)
         val snapshot = _state.value
         val existingQueue = snapshot.queue
@@ -2203,6 +2348,7 @@ class PlayerController(
                 queueNavigator.reset()
                 clearPendingNetworkRecovery()
                 cancelBufferingWatchdog()
+                cancelManualSwitch(clearLock = true)
                 recoveryDelayJob?.cancel()
                 resolveJob?.cancel()
                 coverJob?.cancel()
@@ -2258,6 +2404,7 @@ class PlayerController(
             index == cur -> {
                 clearPendingNetworkRecovery()
                 cancelBufferingWatchdog()
+                cancelManualSwitch(clearLock = true)
                 val nextIdx = cur.coerceAtMost(queue.lastIndex)
                 val nextDur = queue[nextIdx].durationMs
                 pendingQualityOverride = null
@@ -2317,6 +2464,7 @@ class PlayerController(
         autoSkippedTrackIndices.clear()
         clearPendingNetworkRecovery()
         cancelBufferingWatchdog()
+        cancelManualSwitch(clearLock = true)
         queueNavigator.reset()
         clearPreloadedNext(removeFromPlayer = false)
         recoveryDelayJob?.cancel()
@@ -2388,6 +2536,7 @@ class PlayerController(
         if (ctrl.isPlaying || (ctrl.playWhenReady && ctrl.playbackState == Player.STATE_BUFFERING)) {
             isErrorRecoverySuppressed = true
             cancelBufferingWatchdog()
+            cancelManualSwitch(clearLock = false)
             // If user pauses a track that was stuck buffering before ever reaching STATE_READY,
             // force a fresh re-resolution on the next Play tap instead of resuming the dead URL.
             if (!ctrl.isPlaying && !hasEnteredReadyForActiveMedia) {
@@ -2470,6 +2619,7 @@ class PlayerController(
         ) {
             queueNavigator.onPromotedPreloadedNext(st.queue.size, readyNext.nextIndex, st.repeatMode)
             clearPreloadedNext(removeFromPlayer = false)
+            cancelManualSwitch(clearLock = true)
             recoveryDelayJob?.cancel()
             resolveJob?.cancel()
             coverJob?.cancel()
@@ -2482,6 +2632,7 @@ class PlayerController(
             activeStreamSourceId = readyNext.sourceId
             activeResolvedTrackId = readyNext.resolvedTrackId
             activeResolvedPlatformCode = readyNext.resolvedPlatformCode ?: readyNext.track.source.code
+            activeResolvedTrack = readyNext.resolvedTrack
             failedSourcePlatformsForCurrentTrack.clear()
             failedSourceTracksForCurrentTrack.clear()
             failedTrackIdsForCurrentTrack.clear()
@@ -2508,7 +2659,7 @@ class PlayerController(
                     isLoadingLyrics = true
                 ).withNavCapabilities()
             }
-            loadLyricsAsync(readyNext.track)
+            loadLyricsAsync(readyNext.track, resolvedTrack = readyNext.resolvedTrack)
             if (!readyNext.track.coverUrl.isNullOrBlank()) {
                 extractAmbientPaletteAsync(readyNext.track.coverUrl)
             } else {
@@ -2539,17 +2690,20 @@ class PlayerController(
             )
         ) {
             is QueueNavigationOutcome.SwitchTo -> {
+                cancelManualSwitch(clearLock = true)
                 pendingQualityOverride = null
                 _state.update { it.copy(currentIndex = outcome.targetIndex).withNavCapabilities() }
                 loadAndPlayIndex(outcome.targetIndex, isAutoAdvance = isAutoAdvance)
             }
             is QueueNavigationOutcome.RestartCurrent -> {
+                cancelManualSwitch(clearLock = false)
                 restartCurrentTrack(forcePlay = isAutoAdvance || outcome.message != null, message = outcome.message)
             }
             is QueueNavigationOutcome.StayAtBoundary -> {
                 emitMessage(outcome.message)
             }
             is QueueNavigationOutcome.StopAtEnd -> {
+                cancelManualSwitch(clearLock = true)
                 stopAtQueueEnd(message = outcome.message)
             }
             QueueNavigationOutcome.NoOp -> Unit
@@ -2573,17 +2727,20 @@ class PlayerController(
             )
         ) {
             is QueueNavigationOutcome.SwitchTo -> {
+                cancelManualSwitch(clearLock = true)
                 pendingQualityOverride = null
                 _state.update { it.copy(currentIndex = outcome.targetIndex).withNavCapabilities() }
                 loadAndPlayIndex(outcome.targetIndex)
             }
             is QueueNavigationOutcome.RestartCurrent -> {
+                cancelManualSwitch(clearLock = false)
                 restartCurrentTrack(forcePlay = outcome.message != null, message = outcome.message)
             }
             is QueueNavigationOutcome.StayAtBoundary -> {
                 emitMessage(outcome.message)
             }
             is QueueNavigationOutcome.StopAtEnd -> {
+                cancelManualSwitch(clearLock = true)
                 stopAtQueueEnd(message = outcome.message)
             }
             QueueNavigationOutcome.NoOp -> Unit
@@ -2656,6 +2813,7 @@ class PlayerController(
     private fun stopAtQueueEnd(message: String?) {
         clearPendingNetworkRecovery()
         cancelBufferingWatchdog()
+        cancelManualSwitch(clearLock = true)
         clearPreloadedNext(removeFromPlayer = true)
         recoveryDelayJob?.cancel()
         resolveJob?.cancel()
@@ -2715,6 +2873,7 @@ class PlayerController(
         val track = snapshot.currentTrack ?: return
         if (idx < 0 || track.isLocal) return
         clearPendingNetworkRecovery()
+        cancelManualSwitch(clearLock = false)
         if (snapshot.activeQualityBadge == "离线" && preferredSourceId == null) {
             emitMessage("已更新偏好音质为 ${quality.label}（当前播放离线文件）")
             return
@@ -2761,30 +2920,120 @@ class PlayerController(
 
     /**
      * Explicitly switches playback of the current track to the user-selected custom source.
+     * Resolves strictly on [sourceId] in the background without interrupting current playback;
+     * only swaps the player item once [sourceId] returns a verified playable stream.
      */
     fun switchSource(sourceId: String) {
         val snapshot = _state.value
         val idx = snapshot.currentIndex
-        val track = snapshot.currentTrack ?: return
+        val targetTrack = snapshot.currentTrack ?: return
         if (idx < 0) return
-        clearPendingNetworkRecovery()
-        if (track.isLocal) {
+        if (targetTrack.isLocal) {
             emitMessage("当前播放本地音频，无需切换在线音源")
             return
         }
+        val switchToken = ++manualSwitchToken
+        manualSwitchJob?.cancel()
         val targetSource = userApiManager.sources.value.firstOrNull { it.id == sourceId }
         val sourceLabel = targetSource?.name ?: "指定音源"
-        userApiManager.clearCooldownsForSource(sourceId)
-        val (curPos, _) = resolveLivePositionAndDuration(snapshot)
-        autoSkippedTrackIndices.clear()
         emitMessage("正在切换至音源：$sourceLabel")
-        loadAndPlayIndex(
-            index = idx,
-            preferredSourceId = sourceId,
-            resumePositionMs = curPos,
-            bypassOfflineCache = true,
-            allowAutoSkipOnFailure = false
-        )
+        userApiManager.clearCooldownsForSource(sourceId)
+        val requestedQualityOverride = pendingQualityOverride
+
+        manualSwitchJob = scope.launch {
+            val settings: AppSettings = settingsFlow().first()
+            val qualityDecision = if (requestedQualityOverride != null) {
+                EffectiveQualityDecision(requestedQualityOverride, downgradedForCellular = false)
+            } else {
+                decideEffectiveQuality(settings)
+            }
+            val streamResult = userApiManager.resolveStream(
+                track = targetTrack,
+                preferredQuality = qualityDecision.quality,
+                allowCrossPlatformFallback = settings.autoFallbackSource,
+                preferredSourceId = sourceId,
+                strictSourceLock = true
+            )
+            if (!isActive || switchToken != manualSwitchToken || _state.value.currentTrack?.id != targetTrack.id) {
+                return@launch
+            }
+            val resolved = streamResult.getOrElse { err ->
+                if (manualSwitchJob === coroutineContext[Job]) {
+                    manualSwitchJob = null
+                }
+                emitMessage(
+                    err.message ?: "「$sourceLabel」暂不支持或无法解析《${targetTrack.title}》，可点自动换源重试"
+                )
+                return@launch
+            }
+
+            val latestState = _state.value
+            val latestTrack = latestState.currentTrack?.takeIf { it.id == targetTrack.id } ?: targetTrack
+            val (livePos, _) = resolveLivePositionAndDuration(latestState)
+
+            resolveJob?.cancel()
+            recoveryDelayJob?.cancel()
+            clearPendingNetworkRecovery()
+            cancelBufferingWatchdog()
+            clearPreloadedNext(removeFromPlayer = true)
+            resolveJob = coroutineContext[Job]
+            if (manualSwitchJob === resolveJob) {
+                manualSwitchJob = null
+            }
+
+            val requestId = ++playbackRequestId
+            isAwaitingMediaLoad = true
+            isRecoveringError = false
+            isErrorRecoverySuppressed = false
+            requiresFreshReloadOnPlay = true
+            hasEnteredReadyForActiveMedia = false
+            activeExpectedMediaId = latestTrack.id
+            activeStreamSourceId = resolved.sourceId
+            activeResolvedTrackId = resolved.resolvedTrack.id
+            activeResolvedPlatformCode = resolved.resolvedTrack.source.code
+            activeResolvedTrack = resolved.resolvedTrack
+            lockedSourceIdForCurrentTrack = sourceId
+            allowAutoSkipForCurrentLoad = false
+            preserveExclusionsForCurrentLoad = false
+            runtimeRetryCount = 0
+            lastRecoveryStartPositionMs = livePos
+            pendingResumePositionMs = livePos
+            pendingQualityOverride = null
+            failedSourcePlatformsForCurrentTrack.clear()
+            failedSourceTracksForCurrentTrack.clear()
+            failedTrackIdsForCurrentTrack.clear()
+            autoSkippedTrackIndices.clear()
+            PlaybackService.silenceForTransition()
+
+            val qualityBadge = if (qualityDecision.downgradedForCellular) {
+                "${resolved.quality.badge} · 省流"
+            } else {
+                resolved.quality.badge
+            }
+            val cacheKey = buildStreamCacheKey(
+                trackId = latestTrack.id,
+                resolvedTrackId = resolved.resolvedTrack.id,
+                sourceId = resolved.sourceId,
+                quality = resolved.quality,
+                sourceRevision = resolved.sourceRevision
+            )
+            if (resolved.switchedPlatform) {
+                emitMessage("已切换至「${resolved.providerName}」(${resolved.resolvedTrack.source.shortLabel})")
+            } else {
+                emitMessage("已切换至音源：${resolved.providerName}")
+            }
+            maybeLoadSupplementalLyricsForResolvedTrack(latestTrack, resolved.resolvedTrack)
+            startPlaybackOnMedia3(
+                requestId = requestId,
+                track = latestTrack,
+                mediaUri = Uri.parse(resolved.url),
+                qualityBadge = qualityBadge,
+                providerName = resolved.providerName,
+                sourceId = resolved.sourceId,
+                cacheKey = cacheKey,
+                startPositionMs = livePos
+            )
+        }
     }
 
     /**
@@ -2801,6 +3050,7 @@ class PlayerController(
             emitMessage("当前播放本地音频，无需换源")
             return
         }
+        cancelManualSwitch(clearLock = true)
         val curSid = activeStreamSourceId ?: snapshot.activeStreamSourceId
         val curPlat = activeResolvedPlatformCode ?: track.source.code
         val curResolvedId = activeResolvedTrackId ?: track.id
@@ -2924,12 +3174,14 @@ class PlayerController(
         track: Track,
         qualityOverride: AudioQuality?,
         preferredSourceId: String?,
+        strictSourceLock: Boolean = false,
         excludedSourceIds: Set<String>,
         excludedTrackIds: Set<String>
     ): PreloadedNextItem? = resolveTrackToPreparedItemResult(
         track = track,
         qualityOverride = qualityOverride,
         preferredSourceId = preferredSourceId,
+        strictSourceLock = strictSourceLock,
         excludedSourceIds = excludedSourceIds,
         excludedTrackIds = excludedTrackIds
     ).getOrNull()
@@ -2958,6 +3210,7 @@ class PlayerController(
         track: Track,
         qualityOverride: AudioQuality?,
         preferredSourceId: String?,
+        strictSourceLock: Boolean = false,
         excludedSourceIds: Set<String>,
         excludedTrackIds: Set<String>
     ): Result<PreloadedNextItem> {
@@ -2995,17 +3248,18 @@ class PlayerController(
                 )
             )
         }
-        val settings: AppSettings = settingsDataStore.settings.first()
+        val settings: AppSettings = settingsFlow().first()
         val qualityDecision = if (qualityOverride != null) {
             EffectiveQualityDecision(qualityOverride, downgradedForCellular = false)
         } else {
-            networkAdvisor.decideQuality(settings.preferredQuality, settings.wifiOnlyHighQuality)
+            decideEffectiveQuality(settings)
         }
         val streamResult = userApiManager.resolveStream(
             track = track,
             preferredQuality = qualityDecision.quality,
             allowCrossPlatformFallback = settings.autoFallbackSource,
             preferredSourceId = preferredSourceId,
+            strictSourceLock = strictSourceLock,
             excludedSourceIds = excludedSourceIds,
             excludedTrackIds = excludedTrackIds
         )
@@ -3040,6 +3294,7 @@ class PlayerController(
                 sourceId = resolved.sourceId,
                 resolvedTrackId = resolved.resolvedTrack.id,
                 resolvedPlatformCode = resolved.resolvedTrack.source.code,
+                resolvedTrack = resolved.resolvedTrack,
                 cacheKey = cacheKey
             )
         )
@@ -3059,6 +3314,7 @@ class PlayerController(
         val track = _state.value.queue.getOrNull(index) ?: return
         clearPendingNetworkRecovery()
         cancelBufferingWatchdog()
+        cancelManualSwitch(clearLock = false)
         recoveryDelayJob?.cancel()
         resolveJob?.cancel()
         coverJob?.cancel()
@@ -3068,6 +3324,16 @@ class PlayerController(
         // out of foreground service status while the next track URL is resolving.
         val previousMediaId = activeExpectedMediaId
         val previousActiveSourceId = activeStreamSourceId
+        if (!isRuntimeFallbackRetry && previousMediaId != null && previousMediaId != track.id) {
+            lockedSourceIdForCurrentTrack = null
+            activeResolvedTrack = null
+        }
+        val effectivePreferredSourceId = preferredSourceId ?: lockedSourceIdForCurrentTrack
+        val strictSourceLock = effectivePreferredSourceId != null &&
+            effectivePreferredSourceId == lockedSourceIdForCurrentTrack
+        val effectiveBypassOfflineCache = bypassOfflineCache || strictSourceLock
+        val effectiveAllowAutoSkipOnFailure = allowAutoSkipOnFailure && !strictSourceLock
+
         val isSameTrack = isRuntimeFallbackRetry ||
             previousMediaId == track.id ||
             (previousMediaId == null && lyricsLoadedForTrackId == track.id)
@@ -3086,7 +3352,7 @@ class PlayerController(
             currentAllowAutoSkip = allowAutoSkipForCurrentLoad,
             isRuntimeFallbackRetry = isRuntimeFallbackRetry,
             preserveExclusions = preserveExclusions,
-            allowAutoSkipOnFailure = allowAutoSkipOnFailure
+            allowAutoSkipOnFailure = effectiveAllowAutoSkipOnFailure
         )
         if (!isRuntimeFallbackRetry) {
             isRecoveringError = false
@@ -3099,6 +3365,7 @@ class PlayerController(
             activeStreamSourceId = null
             activeResolvedTrackId = null
             activeResolvedPlatformCode = null
+            activeResolvedTrack = null
             activeCacheKey = null
             runtimeRetryCount = 0
             lastRecoveryStartPositionMs = resumePositionMs
@@ -3154,7 +3421,7 @@ class PlayerController(
             }
 
             // 2. Offline-first check: downloaded file (bypassed on explicit online source switch or runtime error fallback)
-            if (!isRuntimeFallbackRetry && !bypassOfflineCache) {
+            if (!isRuntimeFallbackRetry && !effectiveBypassOfflineCache) {
                 val cachedPath = downloadManager.getLocalCachedPath(activeTrack.id, activeTrack.durationMs)
                     ?: resolveValidatedCachedFilePath(activeTrack)
                 if (!cachedPath.isNullOrBlank()) {
@@ -3171,18 +3438,19 @@ class PlayerController(
             }
 
             // 3. Resolve online stream via LX QuickJS custom sources (priority-aware + time-bounded)
-            val settings: AppSettings = settingsDataStore.settings.first()
+            val settings: AppSettings = settingsFlow().first()
             val qualityDecision = if (effectiveQualityOverride != null) {
                 EffectiveQualityDecision(effectiveQualityOverride, downgradedForCellular = false)
             } else {
-                networkAdvisor.decideQuality(settings.preferredQuality, settings.wifiOnlyHighQuality)
+                decideEffectiveQuality(settings)
             }
             val targetQuality = qualityDecision.quality
             val streamResult = userApiManager.resolveStream(
                 track = activeTrack,
                 preferredQuality = targetQuality,
                 allowCrossPlatformFallback = settings.autoFallbackSource,
-                preferredSourceId = preferredSourceId,
+                preferredSourceId = effectivePreferredSourceId,
+                strictSourceLock = strictSourceLock,
                 excludedTrackIds = failedTrackIdsForCurrentTrack.toSet(),
                 excludedSourcePlatforms = failedSourcePlatformsForCurrentTrack.toSet(),
                 excludedSourceTracks = failedSourceTracksForCurrentTrack.toSet()
@@ -3196,6 +3464,8 @@ class PlayerController(
                 activeStreamSourceId = resolved.sourceId
                 activeResolvedTrackId = resolved.resolvedTrack.id
                 activeResolvedPlatformCode = resolved.resolvedTrack.source.code
+                activeResolvedTrack = resolved.resolvedTrack
+                maybeLoadSupplementalLyricsForResolvedTrack(latestTrack, resolved.resolvedTrack)
                 val actuallySwitchedSource = resolved.switchedSource ||
                     ((isRuntimeFallbackRetry || preserveExclusions) &&
                         previousActiveSourceId != null &&
@@ -3241,11 +3511,11 @@ class PlayerController(
                     failedIndex = liveIdx,
                     failedTrack = latestTrack,
                     preserveExclusions = preserveExclusions,
-                    allowAutoSkip = allowAutoSkipForCurrentLoad && !disableAutoSkipForUnsupportedPlatform,
-                    allowNetworkAutoResume = !disableAutoSkipForUnsupportedPlatform,
+                    allowAutoSkip = allowAutoSkipForCurrentLoad && !disableAutoSkipForUnsupportedPlatform && !strictSourceLock,
+                    allowNetworkAutoResume = !disableAutoSkipForUnsupportedPlatform && !strictSourceLock,
                     resumePositionMs = resumePositionMs,
                     fallbackErrorMessage = err.message ?: "无法播放《${latestTrack.title}》",
-                    preferFallbackErrorOnStop = isUnsupportedPlatformError
+                    preferFallbackErrorOnStop = isUnsupportedPlatformError || strictSourceLock
                 )
             }
         }
@@ -3521,19 +3791,68 @@ class PlayerController(
         }
     }
 
-    private fun loadLyricsAsync(track: Track) {
+    internal fun maybeLoadSupplementalLyricsForResolvedTrack(track: Track, resolvedTrack: Track?) {
+        if (resolvedTrack != null &&
+            lyricsLoadedForTrackId != track.id &&
+            resolvedTrack.id != track.id &&
+            lyricJob?.isActive != true
+        ) {
+            loadLyricsAsync(track, resolvedTrack = resolvedTrack)
+        }
+    }
+
+    private fun loadLyricsAsync(track: Track, resolvedTrack: Track? = null) {
         lyricJob?.cancel()
-        lyricsLoadedForTrackId = null
+        if (lyricsLoadedForTrackId != track.id) {
+            lyricsLoadedForTrackId = null
+        }
         lyricJob = scope.launch {
-            val result = withContext(Dispatchers.IO) {
-                runCatching { musicAggregator.fetchLyrics(track) }
+            if (_state.value.lyrics.isEmpty) {
+                _state.update { it.copy(isLoadingLyrics = true) }
+            }
+            val parsed = withContext(Dispatchers.IO) {
+                try {
+                    musicAggregator.fetchLyrics(track, resolvedTrack = resolvedTrack)
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Throwable) {
+                    null
+                }
             }
             if (!isActive || _state.value.currentTrack?.id != track.id) return@launch
-            result.onSuccess { parsed ->
+            if (parsed != null && !parsed.isEmpty) {
                 lyricsLoadedForTrackId = track.id
                 _state.update { it.copy(lyrics = parsed, isLoadingLyrics = false) }
-            }.onFailure {
+                return@launch
+            }
+
+            // Scenario B: resolveStream succeeded with a cross-platform track while initial lyric fetch was in flight
+            val latestResolved = activeResolvedTrack
+            if (latestResolved != null &&
+                latestResolved.id != track.id &&
+                latestResolved.id != resolvedTrack?.id
+            ) {
+                val retryParsed = withContext(Dispatchers.IO) {
+                    try {
+                        musicAggregator.fetchLyrics(track, resolvedTrack = latestResolved)
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (_: Throwable) {
+                        null
+                    }
+                }
+                if (!isActive || _state.value.currentTrack?.id != track.id) return@launch
+                if (retryParsed != null && !retryParsed.isEmpty) {
+                    lyricsLoadedForTrackId = track.id
+                    _state.update { it.copy(lyrics = retryParsed, isLoadingLyrics = false) }
+                    return@launch
+                }
+            }
+
+            if (_state.value.lyrics.isEmpty) {
                 _state.update { it.copy(lyrics = ParsedLyrics(), isLoadingLyrics = false) }
+            } else {
+                _state.update { it.copy(isLoadingLyrics = false) }
             }
         }
     }
@@ -3677,4 +3996,40 @@ class PlayerController(
     fun emitMessage(message: String) {
         _events.tryEmit(PlayerUiEvent(message))
     }
+
+    internal fun seedPlaybackStateForTesting(
+        state: PlayerState,
+        lockedSourceId: String? = null,
+        activeSourceId: String? = state.activeStreamSourceId,
+        activeResolvedTrack: Track? = null,
+        lyricsLoadedForTrackId: String? = null
+    ) {
+        _state.value = state
+        _progress.value = PlaybackProgress(positionMs = state.positionMs, durationMs = state.durationMs)
+        this.activeExpectedMediaId = state.currentTrack?.id
+        this.activeStreamSourceId = activeSourceId
+        this.lockedSourceIdForCurrentTrack = lockedSourceId
+        this.activeResolvedTrack = activeResolvedTrack
+        this.activeResolvedTrackId = activeResolvedTrack?.id
+        this.activeResolvedPlatformCode = activeResolvedTrack?.source?.code
+        this.lyricsLoadedForTrackId = lyricsLoadedForTrackId
+    }
+
+    internal fun invokeLoadLyricsForTesting(track: Track, resolvedTrack: Track? = null) {
+        loadLyricsAsync(track, resolvedTrack = resolvedTrack)
+    }
+
+    internal suspend fun awaitManualSwitchForTesting() {
+        manualSwitchJob?.join()
+    }
+
+    internal suspend fun awaitLyricJobForTesting() {
+        lyricJob?.join()
+    }
+
+    internal fun getLockedSourceIdForTesting(): String? = lockedSourceIdForCurrentTrack
+
+    internal fun getLyricsLoadedForTrackIdForTesting(): String? = lyricsLoadedForTrackId
+
+    internal fun getActiveResolvedTrackForTesting(): Track? = activeResolvedTrack
 }

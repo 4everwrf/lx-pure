@@ -252,32 +252,59 @@ final class KuwoProvider: Sendable {
     }
 
     func getLyric(songmid: String) async -> ParsedLyrics {
-        let url = "http://m.kuwo.cn/newh5/singles/songinfoandlrc?musicId=\(songmid)"
-        guard let body = await getString(url),
-              let root = JsonSafe.parseObject(body),
-              let dataObj = JsonSafe.asObject(root["data"]),
-              let lrcList = JsonSafe.asArray(dataObj["lrclist"]) else {
+        let trimmedMid = songmid.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedMid.isEmpty else { return ParsedLyrics() }
+        let encoded = urlEncodeFormComponent(trimmedMid)
+
+        let primaryUrl = "https://www.kuwo.cn/openapi/v1/www/lyric/getlyric?musicId=\(encoded)&httpsStatus=1"
+        if let primaryBody = await getString(primaryUrl, referer: "https://www.kuwo.cn/") {
+            let parsed = parseKuwoLyricJson(primaryBody)
+            if !parsed.isEmpty { return parsed }
+        }
+        if Task.isCancelled { return ParsedLyrics() }
+
+        let fallbackUrl = "https://m.kuwo.cn/newh5/singles/songinfoandlrc?musicId=\(encoded)&httpsStatus=1"
+        if let fallbackBody = await getString(fallbackUrl, referer: "https://m.kuwo.cn/") {
+            return parseKuwoLyricJson(fallbackBody)
+        }
+        return ParsedLyrics()
+    }
+
+    func parseKuwoLyricJson(_ body: String) -> ParsedLyrics {
+        guard let root = JsonSafe.parseObject(body),
+              let dataObj = JsonSafe.asObject(root["data"]) else {
             return ParsedLyrics()
         }
 
-        var rawLines: [(Int64, String)] = []
-        rawLines.reserveCapacity(lrcList.count)
-        for el in lrcList {
-            guard let obj = JsonSafe.asObject(el),
-                  let sec = JsonSafe.asDouble(obj["time"]),
-                  sec.isFinite else { continue }
-            let text = FormatUtils.decodeHtml(JsonSafe.asString(obj["lineLyric"]))
-            if !text.isEmpty {
-                let timeMs = max(Int64((sec * 1000.0).rounded()), 0)
-                rawLines.append((timeMs, text))
+        if let lrcList = JsonSafe.asArray(dataObj["lrclist"]) {
+            var rawLines: [(Int64, String)] = []
+            rawLines.reserveCapacity(lrcList.count)
+            for el in lrcList {
+                guard let obj = JsonSafe.asObject(el),
+                      let sec = JsonSafe.asDouble(obj["time"]) else { continue }
+                let msDouble = (sec * 1000.0).rounded()
+                guard sec.isFinite && msDouble.isFinite else { continue }
+                let text = FormatUtils.decodeHtml(JsonSafe.asString(obj["lineLyric"]))
+                if !text.isEmpty {
+                    let clampedMs = min(max(msDouble, 0.0), Double(Int64.max / 2))
+                    let timeMs = Int64(clampedMs)
+                    rawLines.append((timeMs, text))
+                }
+            }
+            if !rawLines.isEmpty {
+                let sorted = rawLines.sorted { $0.0 < $1.0 }
+                let indexed = sorted.enumerated().map { idx, item in
+                    LyricLine(timeMs: item.0, text: item.1, translation: nil, lineIndex: idx)
+                }
+                return ParsedLyrics(lines: indexed, hasTranslation: false)
             }
         }
-        guard !rawLines.isEmpty else { return ParsedLyrics() }
-        let sorted = rawLines.sorted { $0.0 < $1.0 }
-        let indexed = sorted.enumerated().map { idx, item in
-            LyricLine(timeMs: item.0, text: item.1, translation: nil, lineIndex: idx)
+
+        if let lrcText = JsonSafe.asNonBlankString(dataObj["lrc"]) {
+            let parsed = LrcParser.parse(lrcText)
+            if !parsed.isEmpty { return parsed }
         }
-        return ParsedLyrics(lines: indexed, hasTranslation: false)
+        return ParsedLyrics()
     }
 
     func resolveCover(songmid: String) async -> String? {
@@ -390,10 +417,13 @@ final class KuwoProvider: Sendable {
         return result.isEmpty ? [QualityInfo(type: "128k")] : result
     }
 
-    private func getString(_ urlStr: String) async -> String? {
+    private func getString(_ urlStr: String, referer: String? = nil) async -> String? {
         guard let url = URL(string: urlStr) else { return nil }
         var req = URLRequest(url: url)
         req.setValue("Mozilla/5.0 (Windows NT 10.0; Win64; x64)", forHTTPHeaderField: "User-Agent")
+        if let referer {
+            req.setValue(referer, forHTTPHeaderField: "Referer")
+        }
         guard let (data, resp) = try? await session.data(for: req),
               let httpResp = resp as? HTTPURLResponse,
               (200..<300).contains(httpResp.statusCode) else {

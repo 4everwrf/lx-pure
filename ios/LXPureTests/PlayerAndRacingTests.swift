@@ -3447,4 +3447,834 @@ final class PlayerAndRacingTests: XCTestCase {
         XCTAssertFalse(player.simulateDecodedDurationForTesting(actualDurationMs: 30_000))
         XCTAssertTrue(FileManager.default.fileExists(atPath: userLocalUrl.path))
     }
+
+    // MARK: - Strict Source Lock & Cross-Platform Lyrics Regression Tests
+
+    @MainActor
+    func testStrictSourceLockHonorsTargetSourceOnlyAndEmitsClearChineseErrors() async throws {
+        let allowTxOnB = SendableOnlineFlag(true)
+        MockURLProtocol.configure { req in
+            let url = req.url?.absoluteString ?? ""
+            if url.contains("/source-a-api") {
+                return MockHttpStub(statusCode: 200, body: Data(#"{"url":"https://mock.lock.test/a.mp3"}"#.utf8))
+            }
+            if url.contains("/source-b-api") {
+                if allowTxOnB.isOnline && url.contains("s=tx") && url.contains("q=128k") {
+                    return MockHttpStub(statusCode: 200, body: Data(#"{"url":"https://mock.lock.test/b-tx.mp3"}"#.utf8))
+                }
+                return MockHttpStub(statusCode: 404, body: Data())
+            }
+            if url.contains("/a.mp3") || url.contains("/b-tx.mp3") {
+                return MockHttpStub(
+                    statusCode: 206,
+                    headers: ["Content-Type": "audio/mpeg", "Content-Length": "4096"],
+                    body: Data(repeating: 0x22, count: 128)
+                )
+            }
+            return MockHttpStub(statusCode: 404, body: Data())
+        }
+
+        let env = try await makeTestEnvironment()
+        defer { env.player.clearQueue() }
+
+        let sourceA = try await importAndWaitReady(
+            makeHttpScript(
+                name: "SourceA",
+                requestUrlExpr: "'https://mock.lock.test/source-a-api?s=' + info.musicInfo.source + '&q=' + info.type"
+            ),
+            into: env.userApi
+        )
+        let sourceB = try await importAndWaitReady(
+            makeHttpScript(
+                name: "SourceB",
+                requestUrlExpr: "'https://mock.lock.test/source-b-api?s=' + info.musicInfo.source + '&q=' + info.type"
+            ),
+            into: env.userApi
+        )
+
+        let txAlt = Track(
+            id: "tx_lock_1",
+            title: "锁定测试曲",
+            artist: "测试歌手",
+            source: .tx,
+            songmid: "tx_001",
+            durationMs: 180_000
+        )
+        let wyTrack = Track(
+            id: "wy_lock_1",
+            title: "锁定测试曲",
+            artist: "测试歌手",
+            source: .wy,
+            songmid: "wy_001",
+            durationMs: 180_000,
+            qualities: [QualityInfo(type: "128k"), QualityInfo(type: "320k"), QualityInfo(type: "flac")],
+            alternates: [txAlt]
+        )
+        let sodaTrack = Track(
+            id: "soda_lock_1",
+            title: "汽水锁定曲",
+            artist: "测试歌手",
+            source: .soda,
+            songmid: "soda_001",
+            durationMs: 180_000
+        )
+
+        // 1. Empty or missing source ID fails fast without touching sources
+        let beforeEmptyReqs = MockURLProtocol.requestedURLs.count
+        let emptyIdRes = await env.userApi.resolveStream(
+            track: wyTrack,
+            preferredQuality: .flac,
+            allowCrossPlatformFallback: true,
+            preferredSourceId: "   ",
+            strictSourceLock: true
+        )
+        if case .failure(let err) = emptyIdRes {
+            XCTAssertEqual(err.localizedDescription, "未指定有效音源")
+        } else {
+            XCTFail("Expected empty preferredSourceId under strictSourceLock to fail")
+        }
+        XCTAssertEqual(MockURLProtocol.requestedURLs.count, beforeEmptyReqs)
+
+        let missingIdRes = await env.userApi.resolveStream(
+            track: wyTrack,
+            preferredQuality: .flac,
+            allowCrossPlatformFallback: true,
+            preferredSourceId: "nonexistent_source_id",
+            strictSourceLock: true
+        )
+        if case .failure(let err) = missingIdRes {
+            XCTAssertEqual(err.localizedDescription, "指定音源不存在或已移除")
+        } else {
+            XCTFail("Expected nonexistent preferredSourceId under strictSourceLock to fail")
+        }
+
+        // 2. Disabled target source fails with source name and never touches SourceA
+        await env.userApi.toggleEnabled(id: sourceB.id, enabled: false)
+        let disabledRes = await env.userApi.resolveStream(
+            track: wyTrack,
+            preferredQuality: .flac,
+            allowCrossPlatformFallback: true,
+            preferredSourceId: sourceB.id,
+            strictSourceLock: true
+        )
+        if case .failure(let err) = disabledRes {
+            XCTAssertEqual(err.localizedDescription, "「\(sourceB.name)」当前未就绪或已停用，无法切换")
+        } else {
+            XCTFail("Expected disabled target source under strictSourceLock to fail")
+        }
+        XCTAssertFalse(MockURLProtocol.requestedURLs.contains { $0.contains("/source-a-api") })
+
+        await env.userApi.toggleEnabled(id: sourceB.id, enabled: true)
+        let reReady = await waitUntil(timeoutSeconds: 6.0) {
+            env.userApi.readySourcesSnapshot().contains { $0.id == sourceB.id }
+        }
+        XCTAssertTrue(reReady)
+
+        // 3. Unsupported platform with cross-platform fallback disabled returns exact prompt
+        let unsupportedRes = await env.userApi.resolveStream(
+            track: sodaTrack,
+            preferredQuality: .q320k,
+            allowCrossPlatformFallback: false,
+            preferredSourceId: sourceB.id,
+            strictSourceLock: true
+        )
+        if case .failure(let err) = unsupportedRes {
+            XCTAssertEqual(
+                err.localizedDescription,
+                "「\(sourceB.name)」暂不支持汽水音乐，可开启跨平台兜底或点自动换源重试"
+            )
+        } else {
+            XCTFail("Expected unsupported platform with fallback disabled under strictSourceLock to fail")
+        }
+
+        // 4. Original platform fails all qualities on SourceB -> SourceB cross-platform alternate succeeds (SourceA never called)
+        let crossPlatformWin = try await env.userApi.resolveStream(
+            track: wyTrack,
+            preferredQuality: .flac,
+            allowCrossPlatformFallback: true,
+            preferredSourceId: sourceB.id,
+            strictSourceLock: true
+        ).get()
+        XCTAssertEqual(crossPlatformWin.sourceId, sourceB.id)
+        XCTAssertTrue(crossPlatformWin.switchedPlatform)
+        XCTAssertEqual(crossPlatformWin.resolvedTrack.source, .tx)
+        XCTAssertEqual(crossPlatformWin.url, "https://mock.lock.test/b-tx.mp3")
+        XCTAssertFalse(MockURLProtocol.requestedURLs.contains { $0.contains("/source-a-api") })
+
+        // 5. SourceB fails all platforms/qualities -> fails with source-named prompt and NEVER falls back to SourceA
+        allowTxOnB.isOnline = false
+        let totalFailRes = await env.userApi.resolveStream(
+            track: wyTrack,
+            preferredQuality: .flac,
+            allowCrossPlatformFallback: true,
+            preferredSourceId: sourceB.id,
+            strictSourceLock: true
+        )
+        if case .failure(let err) = totalFailRes {
+            XCTAssertEqual(
+                err.localizedDescription,
+                "「\(sourceB.name)」暂不支持或无法解析《\(wyTrack.title)》，可点自动换源重试"
+            )
+        } else {
+            XCTFail("Expected strictSourceLock to fail instead of falling back to SourceA")
+        }
+        XCTAssertFalse(MockURLProtocol.requestedURLs.contains { $0.contains("/source-a-api") })
+
+        // 6. Default strictSourceLock = false preserves fallback to other ready sources
+        let unlockedFallback = try await env.userApi.resolveStream(
+            track: wyTrack,
+            preferredQuality: .q320k,
+            allowCrossPlatformFallback: false,
+            preferredSourceId: sourceB.id
+        ).get()
+        XCTAssertEqual(unlockedFallback.sourceId, sourceA.id)
+        XCTAssertTrue(unlockedFallback.switchedSource)
+    }
+
+    @MainActor
+    func testManualSwitchSourceFailurePreservesActivePlaybackAndDoesNotCallOtherSources() async throws {
+        let allowSourceBSuccess = SendableOnlineFlag(false)
+        MockURLProtocol.configure { req in
+            let url = req.url?.absoluteString ?? ""
+            if url.contains("/switch-b-api") {
+                if allowSourceBSuccess.isOnline {
+                    return MockHttpStub(
+                        statusCode: 200,
+                        body: Data(#"{"url":"https://mock.switchfail.test/b.mp3"}"#.utf8),
+                        delaySeconds: 0.35
+                    )
+                }
+                return MockHttpStub(statusCode: 404, body: Data())
+            }
+            if url.contains("/b.mp3") {
+                return MockHttpStub(
+                    statusCode: 206,
+                    headers: ["Content-Type": "audio/mpeg", "Content-Length": "4096"],
+                    body: Data(repeating: 0x33, count: 128)
+                )
+            }
+            return MockHttpStub(statusCode: 404, body: Data())
+        }
+
+        let env = try await makeTestEnvironment(autoSkipDelayNs: 20_000_000)
+        let player = env.player
+        defer { player.clearQueue() }
+
+        let sourceA = try await importAndWaitReady(
+            makeHttpScript(name: "ActiveSourceA", requestUrlExpr: "'https://mock.switchfail.test/switch-a-api'"),
+            into: env.userApi
+        )
+        let sourceB = try await importAndWaitReady(
+            makeHttpScript(name: "FailingSourceB", requestUrlExpr: "'https://mock.switchfail.test/switch-b-api'"),
+            into: env.userApi
+        )
+
+        let track0 = makeTrack(10)
+        let track1 = makeTrack(11)
+        let wav80s = Self.makeSilentPcm16MonoWav(sampleRateHz: 8_000, durationSeconds: 80)
+        let cacheDir = env.tempDir.appendingPathComponent("cache", isDirectory: true)
+        let revA = UserApiManager.computeSourceRevision(for: sourceA)
+        let keyA = AudioCacheManager.cacheKey(
+            trackId: track0.id,
+            resolvedTrackId: track0.id,
+            sourceId: sourceA.id,
+            sourceRevision: revA,
+            quality: .q320k
+        )
+        try wav80s.write(to: cacheDir.appendingPathComponent("\(keyA).wav"))
+
+        var uiEvents: [PlayerUiEvent] = []
+        let bag = player.events.sink { uiEvents.append($0) }
+        defer { bag.cancel() }
+
+        player.playTracks([track0, track1], startIndex: 0)
+        let playingOnA = await waitUntilOnMain(timeoutSeconds: 6.0) {
+            player.state.activeStreamSourceId == sourceA.id &&
+                player.state.activeProviderName == sourceA.name &&
+                player.state.activeQualityBadge == "HQ · 缓存" &&
+                player.state.isPlaying
+        }
+        XCTAssertTrue(playingOnA)
+
+        let sourceARequestsBeforeSwitch = MockURLProtocol.requestedURLs.filter {
+            $0.contains("/switch-a-api")
+        }.count
+
+        // 1. Switch to failing SourceB -> active playback on SourceA continues uninterrupted
+        player.switchSource(sourceId: sourceB.id)
+        let receivedFailureToast = await waitUntilOnMain(timeoutSeconds: 6.0) {
+            uiEvents.contains {
+                $0.message == "「\(sourceB.name)」暂不支持或无法解析《\(track0.title)》，可点自动换源重试"
+            }
+        }
+        XCTAssertTrue(receivedFailureToast)
+        XCTAssertEqual(player.state.currentTrack?.id, track0.id)
+        XCTAssertEqual(player.state.currentIndex, 0)
+        XCTAssertEqual(player.state.activeStreamSourceId, sourceA.id)
+        XCTAssertEqual(player.state.activeProviderName, sourceA.name)
+        XCTAssertEqual(player.state.activeQualityBadge, "HQ · 缓存")
+        XCTAssertTrue(player.state.isPlaying)
+        XCTAssertFalse(player.state.isBuffering)
+        XCTAssertEqual(
+            MockURLProtocol.requestedURLs.filter { $0.contains("/switch-a-api") }.count,
+            sourceARequestsBeforeSwitch,
+            "Failed manual switch must never invoke SourceA"
+        )
+
+        // 2. Calling pause() while a delayed switchSource is in-flight cancels it and never auto-resumes
+        allowSourceBSuccess.isOnline = true
+        player.switchSource(sourceId: sourceB.id)
+        try? await Task.sleep(nanoseconds: 40_000_000)
+        player.pause()
+        try? await Task.sleep(nanoseconds: 500_000_000)
+        XCTAssertFalse(player.state.isPlaying)
+        XCTAssertEqual(player.state.activeStreamSourceId, sourceA.id)
+    }
+
+    @MainActor
+    func testManualSwitchSourceLockPersistsAcrossRuntimeRetryAndAutoEnrichesCrossPlatformLyrics() async throws {
+        let allowSourceBWy = SendableOnlineFlag(true)
+        let allowWyLyrics = SendableOnlineFlag(false)
+        let wySearchJson = """
+        {
+          "code": 200,
+          "result": {
+            "songs": [
+              {
+                "id": 778899,
+                "name": "跨平台歌词测试",
+                "ar": [{ "name": "测试歌手" }],
+                "al": { "id": 100, "name": "专辑", "picUrl": "https://p1.music.126.net/c.jpg" },
+                "dt": 180000
+              }
+            ]
+          }
+        }
+        """
+        let wyLyricJson = """
+        {
+          "code": 200,
+          "lrc": { "lyric": "[00:01.00]跨平台补拉歌词成功\\n[00:05.00]第二行歌词" }
+        }
+        """
+
+        MockURLProtocol.configure { req in
+            let url = req.url?.absoluteString ?? ""
+            if url.contains("/lock-a-api") {
+                return MockHttpStub(
+                    statusCode: 200,
+                    body: Data(#"{"url":"https://mock.switchlock.test/a.mp3"}"#.utf8)
+                )
+            }
+            if url.contains("/lock-b-api") {
+                if allowSourceBWy.isOnline && url.contains("s=wy") {
+                    return MockHttpStub(
+                        statusCode: 200,
+                        body: Data(#"{"url":"https://mock.switchlock.test/b-wy.mp3"}"#.utf8)
+                    )
+                }
+                return MockHttpStub(statusCode: 404, body: Data())
+            }
+            if url.contains("/a.mp3") || url.contains("/b-wy.mp3") {
+                return MockHttpStub(
+                    statusCode: 206,
+                    headers: ["Content-Type": "audio/mpeg", "Content-Length": "4096"],
+                    body: Data(repeating: 0x44, count: 128)
+                )
+            }
+            if url.contains("music.163.com/weapi/cloudsearch/get/web") {
+                return MockHttpStub(statusCode: 200, body: Data(wySearchJson.utf8))
+            }
+            if url.contains("interface3.music.163.com/eapi/song/lyric/v1") ||
+                url.contains("music.163.com/api/song/lyric") {
+                if allowWyLyrics.isOnline {
+                    return MockHttpStub(statusCode: 200, body: Data(wyLyricJson.utf8))
+                }
+                return MockHttpStub(statusCode: 404, body: Data())
+            }
+            return MockHttpStub(statusCode: 404, body: Data())
+        }
+
+        let env = try await makeTestEnvironment(autoSkipDelayNs: 20_000_000)
+        let player = env.player
+        defer { player.clearQueue() }
+
+        let sourceA = try await importAndWaitReady(
+            """
+            /**
+             * @name LockSourceA
+             * @version 1.0.0
+             * @author TestSuite
+             */
+            const { EVENT_NAMES, on, send, request } = globalThis.lx
+            on(EVENT_NAMES.request, ({ action }) => {
+              if (action !== 'musicUrl') return Promise.reject(new Error('unsupported'))
+              return new Promise((resolve, reject) => {
+                request('https://mock.switchlock.test/lock-a-api', { method: 'get', timeout: 5000 }, (err, resp, body) => {
+                  if (err) return reject(err)
+                  if (resp && resp.statusCode === 200 && body && body.url) return resolve(body.url)
+                  reject(new Error('failed'))
+                })
+              })
+            })
+            send(EVENT_NAMES.inited, {
+              status: true,
+              sources: {
+                soda: { type: 'music', actions: ['musicUrl'], qualitys: ['128k', '320k'] },
+                wy: { type: 'music', actions: ['musicUrl'], qualitys: ['128k', '320k'] }
+              }
+            })
+            """,
+            into: env.userApi
+        )
+        let sourceB = try await importAndWaitReady(
+            """
+            /**
+             * @name WyOnlySourceB
+             * @version 1.0.0
+             * @author TestSuite
+             */
+            const { EVENT_NAMES, on, send, request } = globalThis.lx
+            on(EVENT_NAMES.request, ({ action, info }) => {
+              if (action !== 'musicUrl') return Promise.reject(new Error('unsupported'))
+              return new Promise((resolve, reject) => {
+                request('https://mock.switchlock.test/lock-b-api?s=' + info.musicInfo.source, { method: 'get', timeout: 5000 }, (err, resp, body) => {
+                  if (err) return reject(err)
+                  if (resp && resp.statusCode === 200 && body && body.url) return resolve(body.url)
+                  reject(new Error('failed'))
+                })
+              })
+            })
+            send(EVENT_NAMES.inited, {
+              status: true,
+              sources: {
+                wy: { type: 'music', actions: ['musicUrl'], qualitys: ['128k', '320k'] }
+              }
+            })
+            """,
+            into: env.userApi
+        )
+
+        let sodaTrack = Track(
+            id: "soda_lyric_9001",
+            title: "跨平台歌词测试",
+            artist: "测试歌手",
+            source: .soda,
+            songmid: "9001",
+            durationMs: 180_000,
+            qualities: [QualityInfo(type: "128k"), QualityInfo(type: "320k")]
+        )
+        let nextTrack = makeTrack(99)
+
+        // Pre-seed cached WAV for SourceA so initial playback has no initial WY lyrics
+        let wav80s = Self.makeSilentPcm16MonoWav(sampleRateHz: 8_000, durationSeconds: 80)
+        let cacheDir = env.tempDir.appendingPathComponent("cache", isDirectory: true)
+        let revA = UserApiManager.computeSourceRevision(for: sourceA)
+        let keyA = AudioCacheManager.cacheKey(
+            trackId: sodaTrack.id,
+            resolvedTrackId: sodaTrack.id,
+            sourceId: sourceA.id,
+            sourceRevision: revA,
+            quality: .q320k
+        )
+        try wav80s.write(to: cacheDir.appendingPathComponent("\(keyA).wav"))
+
+        var uiEvents: [PlayerUiEvent] = []
+        let bag = player.events.sink { uiEvents.append($0) }
+        defer { bag.cancel() }
+
+        env.settingsStore.update { $0.autoFallbackSource = true }
+        player.playTracks([sodaTrack, nextTrack], startIndex: 0)
+        let loadedOnA = await waitUntilOnMain(timeoutSeconds: 6.0) {
+            player.state.activeStreamSourceId == sourceA.id &&
+                player.state.activeQualityBadge == "HQ · 缓存"
+        }
+        XCTAssertTrue(loadedOnA)
+
+        // Initial lyric load finds empty lyrics because allowWyLyrics is false
+        let lyricSettled = await waitUntilOnMain(timeoutSeconds: 4.0) {
+            !player.state.isLoadingLyrics
+        }
+        XCTAssertTrue(lyricSettled)
+        XCTAssertTrue(player.state.lyrics.isEmpty)
+
+        let sourceARequestsBeforeSwitch = MockURLProtocol.requestedURLs.filter {
+            $0.contains("/lock-a-api")
+        }.count
+
+        // 1. Switch to SourceB (supports only .wy) -> succeeds via cross-platform .wy match, locks to SourceB,
+        // and auto-enriches cross-platform lyrics
+        allowWyLyrics.isOnline = true
+        player.switchSource(sourceId: sourceB.id)
+        let switchedToB = await waitUntilOnMain(timeoutSeconds: 8.0) {
+            player.state.activeStreamSourceId == sourceB.id &&
+                player.state.activeProviderName == sourceB.name &&
+                !player.state.lyrics.isEmpty
+        }
+        XCTAssertTrue(switchedToB)
+        XCTAssertEqual(player.state.lyrics.lines.first?.text, "跨平台补拉歌词成功")
+        XCTAssertTrue(uiEvents.contains { $0.message == "已切换至「\(sourceB.name)」(网易)" })
+        XCTAssertEqual(
+            MockURLProtocol.requestedURLs.filter { $0.contains("/lock-a-api") }.count,
+            sourceARequestsBeforeSwitch,
+            "Cross-platform switch to SourceB must not call SourceA"
+        )
+
+        // 2. While locked on SourceB, runtime failure when SourceB fails must stay locked (never call SourceA,
+        // never auto-skip to nextTrack, and never overwrite source-named message with generic stop prompt)
+        uiEvents.removeAll()
+        allowSourceBWy.isOnline = false
+        let dummyErr = NSError(domain: NSURLErrorDomain, code: NSURLErrorCannotOpenFile)
+        player.simulateRuntimeErrorForTesting(error: dummyErr)
+
+        let stoppedWithSourcePrompt = await waitUntilOnMain(timeoutSeconds: 8.0) {
+            !player.state.isPlaying &&
+                !player.state.isBuffering &&
+                uiEvents.contains { $0.message.contains("「\(sourceB.name)」") && $0.message.contains("可点自动换源重试") }
+        }
+        XCTAssertTrue(stoppedWithSourcePrompt)
+        XCTAssertTrue(uiEvents.contains { $0.message == "「\(sourceB.name)」音频流异常，正在重新尝试…" })
+        XCTAssertFalse(uiEvents.contains { $0.message.contains("自动切换备用音源") || $0.message.contains("正在自动换源") })
+        XCTAssertEqual(player.state.currentIndex, 0, "Locked source failure must not auto-skip to next track")
+        XCTAssertFalse(uiEvents.contains { $0.message == "《\(sodaTrack.title)》暂无可用音源，已停止播放" })
+        XCTAssertEqual(
+            MockURLProtocol.requestedURLs.filter { $0.contains("/lock-a-api") }.count,
+            sourceARequestsBeforeSwitch,
+            "Runtime recovery under strict lock must not leak to SourceA"
+        )
+
+        // 3. User tapping switchToAlternateSource() clears the lock and succeeds via SourceA
+        player.switchToAlternateSource()
+        let recoveredViaA = await waitUntilOnMain(timeoutSeconds: 6.0) {
+            player.state.activeStreamSourceId == sourceA.id &&
+                player.state.activeProviderName == sourceA.name
+        }
+        XCTAssertTrue(recoveredViaA)
+    }
+
+    @MainActor
+    func testLockedSourceOfflineFailureNeverArmsNetworkAutoResumeAndLayer2UsesLockedMessage() async throws {
+        let allowSourceBResolve = SendableOnlineFlag(true)
+        MockURLProtocol.configure { req in
+            let url = req.url?.absoluteString ?? ""
+            if url.contains("/offline-lock-a") {
+                return MockHttpStub(
+                    statusCode: 200,
+                    body: Data(#"{"url":"https://mock.offlock.test/a.mp3"}"#.utf8)
+                )
+            }
+            if url.contains("/offline-lock-b") {
+                if allowSourceBResolve.isOnline {
+                    return MockHttpStub(
+                        statusCode: 200,
+                        body: Data(#"{"url":"https://mock.offlock.test/b.mp3"}"#.utf8)
+                    )
+                }
+                return MockHttpStub(
+                    error: NSError(
+                        domain: NSURLErrorDomain,
+                        code: NSURLErrorNotConnectedToInternet,
+                        userInfo: [NSLocalizedDescriptionKey: "网络连接已断开"]
+                    )
+                )
+            }
+            if url.contains("/a.mp3") || url.contains("/b.mp3") {
+                return MockHttpStub(
+                    statusCode: 206,
+                    headers: ["Content-Type": "audio/mpeg", "Content-Length": "4096"],
+                    body: Data(repeating: 0x33, count: 128)
+                )
+            }
+            return MockHttpStub(statusCode: 404, body: Data())
+        }
+
+        let env = try await makeTestEnvironment(isConnected: true, autoSkipDelayNs: 20_000_000)
+        let player = env.player
+        defer { player.clearQueue() }
+
+        let sourceA = try await importAndWaitReady(
+            makeHttpScript(name: "OffLockSourceA", requestUrlExpr: "'https://mock.offlock.test/offline-lock-a'"),
+            into: env.userApi
+        )
+        let sourceB = try await importAndWaitReady(
+            makeHttpScript(name: "OffLockSourceB", requestUrlExpr: "'https://mock.offlock.test/offline-lock-b'"),
+            into: env.userApi
+        )
+
+        let track200s = Track(
+            id: "wy_offlock_200s",
+            title: "离线锁定测试曲",
+            artist: "测试歌手",
+            source: .wy,
+            songmid: "9101",
+            durationMs: 200_000,
+            qualities: [QualityInfo(type: "128k"), QualityInfo(type: "320k")]
+        )
+        let cacheDir = env.tempDir.appendingPathComponent("cache", isDirectory: true)
+        let wav80s = Self.makeSilentPcm16MonoWav(sampleRateHz: 8_000, durationSeconds: 80)
+
+        let revA = UserApiManager.computeSourceRevision(for: sourceA)
+        let keyA = AudioCacheManager.cacheKey(
+            trackId: track200s.id,
+            resolvedTrackId: track200s.id,
+            sourceId: sourceA.id,
+            sourceRevision: revA,
+            quality: .q320k
+        )
+        try wav80s.write(to: cacheDir.appendingPathComponent("\(keyA).wav"))
+
+        let revB = UserApiManager.computeSourceRevision(for: sourceB)
+        let keyB320 = AudioCacheManager.cacheKey(
+            trackId: track200s.id,
+            resolvedTrackId: track200s.id,
+            sourceId: sourceB.id,
+            sourceRevision: revB,
+            quality: .q320k
+        )
+        try wav80s.write(to: cacheDir.appendingPathComponent("\(keyB320).wav"))
+
+        var uiEvents: [PlayerUiEvent] = []
+        let bag = player.events.sink { uiEvents.append($0) }
+        defer { bag.cancel() }
+
+        player.playTracks([track200s], startIndex: 0)
+        let loadedA = await waitUntilOnMain(timeoutSeconds: 6.0) {
+            player.state.activeStreamSourceId == sourceA.id
+        }
+        XCTAssertTrue(loadedA)
+
+        // Lock onto SourceB via switchSource
+        player.switchSource(sourceId: sourceB.id)
+        let switchedToB = await waitUntilOnMain(timeoutSeconds: 6.0) {
+            player.state.activeStreamSourceId == sourceB.id &&
+                player.state.activeProviderName == sourceB.name
+        }
+        XCTAssertTrue(switchedToB)
+
+        // 1. Go offline and trigger changePreferredQuality(.q128k) where SourceB fails ->
+        //    must NEVER arm network auto-resume, must preserve SourceB notice, and never call SourceA
+        uiEvents.removeAll()
+        allowSourceBResolve.isOnline = false
+        env.advisor.simulateConnectivityChangeForTesting(isConnected: false)
+        let aReqsBefore = MockURLProtocol.requestedURLs.filter { $0.contains("/offline-lock-a") }.count
+
+        player.changePreferredQuality(.q128k)
+        let failedOfflineLocked = await waitUntilOnMain(timeoutSeconds: 6.0) {
+            !player.state.isBuffering &&
+                !player.state.isPlaying &&
+                uiEvents.contains { $0.message.contains("「\(sourceB.name)」") && $0.message.contains("可点自动换源重试") }
+        }
+        XCTAssertTrue(failedOfflineLocked)
+        XCTAssertFalse(uiEvents.contains { $0.message == "网络波动导致播放中断，2 分钟内恢复网络将自动续播" })
+
+        // Reconnect network: locked failure must NOT auto-resume
+        allowSourceBResolve.isOnline = true
+        env.advisor.simulateConnectivityChangeForTesting(isConnected: true)
+        try? await Task.sleep(nanoseconds: 150_000_000)
+        XCTAssertFalse(uiEvents.contains { $0.message == "网络已恢复，正在自动续播…" })
+        XCTAssertFalse(player.state.isPlaying)
+        XCTAssertEqual(
+            MockURLProtocol.requestedURLs.filter { $0.contains("/offline-lock-a") }.count,
+            aReqsBefore
+        )
+
+        // 2. Layer 2 preview detection under strict lock emits SourceB-locked message instead of auto-switch toast
+        uiEvents.removeAll()
+        env.settingsStore.update { $0.preferredQuality = .q320k }
+        player.playTracks([track200s], startIndex: 0)
+        let reloadedA = await waitUntilOnMain(timeoutSeconds: 6.0) {
+            player.state.activeStreamSourceId == sourceA.id
+        }
+        XCTAssertTrue(reloadedA)
+        player.switchSource(sourceId: sourceB.id)
+        let switchedToBForPreview = await waitUntilOnMain(timeoutSeconds: 6.0) {
+            player.state.activeStreamSourceId == sourceB.id &&
+                player.state.activeQualityBadge == "HQ · 缓存"
+        }
+        XCTAssertTrue(switchedToBForPreview)
+
+        uiEvents.removeAll()
+        allowSourceBResolve.isOnline = false
+        XCTAssertTrue(player.simulateDecodedDurationForTesting(actualDurationMs: 30_000))
+        let sawLockedPreviewNotice = await waitUntilOnMain(timeoutSeconds: 6.0) {
+            uiEvents.contains {
+                $0.message == "检测到试听片段（30s），正在尝试「\(sourceB.name)」其他可用版本…"
+            } && uiEvents.contains {
+                $0.message.contains("「\(sourceB.name)」") && $0.message.contains("可点自动换源重试")
+            }
+        }
+        XCTAssertTrue(sawLockedPreviewNotice)
+        XCTAssertFalse(uiEvents.contains { $0.message.contains("正在自动切换完整音源") })
+    }
+
+    func testKuwoAndNetEaseLyricsEndpointsAndAggregatorThreeTierFallback() async throws {
+        let kuwoGetLyricJson = """
+        {
+          "status": 200,
+          "data": {
+            "lrclist": [
+              { "time": "2.50", "lineLyric": "酷我主接口歌词" }
+            ]
+          }
+        }
+        """
+        let kuwoH5Json = """
+        {
+          "status": 200,
+          "data": {
+            "lrclist": [
+              { "time": "3.00", "lineLyric": "酷我兜底接口歌词" }
+            ]
+          }
+        }
+        """
+        let wyFallbackJson = """
+        {
+          "code": 200,
+          "lrc": { "lyric": "[00:01.00]网易云兜底接口歌词" }
+        }
+        """
+        let qqSearchJson = """
+        {
+          "code": 0,
+          "music.search.SearchCgiService": {
+            "data": {
+              "body": {
+                "song": {
+                  "list": [
+                    {
+                      "mid": "qq_match_1",
+                      "title": "三层兜底曲",
+                      "singer": [{ "name": "歌手甲", "mid": "s1" }],
+                      "album": { "name": "专辑", "mid": "a1" },
+                      "interval": 200,
+                      "file": { "media_mid": "qq_match_1", "size_128mp3": 3200000 }
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        }
+        """
+        let qqLyricB64 = Data("[00:02.00]QQ搜索兜底歌词".utf8).base64EncodedString()
+        let qqLyricJson = #"{"code":0,"lyric":"\#(qqLyricB64)"}"#
+
+        let modeFlag = SendableOnlineFlag(true) // true = primary kw, false = fallback kw + wy fallback + aggregator tiers
+        let recordedReferers = SendableStringLog()
+        let recordedOrigins = SendableStringLog()
+
+        MockURLProtocol.configure { req in
+            let url = req.url?.absoluteString ?? ""
+            if let ref = req.value(forHTTPHeaderField: "Referer") {
+                recordedReferers.append("\(url)|\(ref)")
+            }
+            if let orig = req.value(forHTTPHeaderField: "Origin") {
+                recordedOrigins.append("\(url)|\(orig)")
+            }
+
+            if url.contains("www.kuwo.cn/openapi/v1/www/lyric/getlyric") {
+                if modeFlag.isOnline && url.contains("musicId=111") {
+                    return MockHttpStub(statusCode: 200, body: Data(kuwoGetLyricJson.utf8))
+                }
+                return MockHttpStub(statusCode: 502, body: Data())
+            }
+            if url.contains("m.kuwo.cn/newh5/singles/songinfoandlrc") {
+                if url.contains("musicId=222") {
+                    return MockHttpStub(statusCode: 200, body: Data(kuwoH5Json.utf8))
+                }
+                return MockHttpStub(statusCode: 404, body: Data())
+            }
+            if url.contains("interface3.music.163.com/eapi/song/lyric/v1") {
+                return MockHttpStub(statusCode: 502, body: Data())
+            }
+            if url.contains("music.163.com/api/song/lyric") {
+                if url.contains("id=wy_hit") || url.contains("id=333") {
+                    return MockHttpStub(statusCode: 200, body: Data(wyFallbackJson.utf8))
+                }
+                return MockHttpStub(statusCode: 200, body: Data(#"{"code":200,"lrc":{"lyric":""}}"#.utf8))
+            }
+            if url.contains("u.y.qq.com/cgi-bin/musics.fcg") {
+                return MockHttpStub(statusCode: 200, body: Data(qqSearchJson.utf8))
+            }
+            if url.contains("c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg") {
+                if url.contains("songmid=qq_match_1") || url.contains("songmid=tx_alt_hit") {
+                    return MockHttpStub(statusCode: 200, body: Data(qqLyricJson.utf8))
+                }
+                return MockHttpStub(statusCode: 404, body: Data())
+            }
+            return MockHttpStub(statusCode: 404, body: Data())
+        }
+
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [MockURLProtocol.self]
+        let session = URLSession(configuration: cfg)
+        let aggregator = MusicAggregator(session: session)
+
+        // 1. Kuwo empty songmid guard
+        let emptyKw = await aggregator.kuwo.getLyric(songmid: "   ")
+        XCTAssertTrue(emptyKw.isEmpty)
+        XCTAssertTrue(MockURLProtocol.requestedURLs.isEmpty)
+
+        // 2. Kuwo primary getlyric endpoint + Referer check
+        let kwPrimary = await aggregator.kuwo.getLyric(songmid: "111")
+        XCTAssertEqual(kwPrimary.lines.first?.text, "酷我主接口歌词")
+        XCTAssertTrue(recordedReferers.values.contains {
+            $0.contains("https://www.kuwo.cn/openapi/v1/www/lyric/getlyric") && $0.hasSuffix("|https://www.kuwo.cn/")
+        })
+
+        // 3. Kuwo fallback to https://m.kuwo.cn/newh5/singles/songinfoandlrc + Referer check
+        modeFlag.isOnline = false
+        let kwFallback = await aggregator.kuwo.getLyric(songmid: "222")
+        XCTAssertEqual(kwFallback.lines.first?.text, "酷我兜底接口歌词")
+        XCTAssertTrue(recordedReferers.values.contains {
+            $0.contains("https://m.kuwo.cn/newh5/singles/songinfoandlrc") && $0.hasSuffix("|https://m.kuwo.cn/")
+        })
+
+        // 4. NetEase empty songmid guard & fallback to https://music.163.com/api/song/lyric
+        let beforeEmptyWy = MockURLProtocol.requestedURLs.count
+        let emptyWy = await aggregator.netEase.getLyric(songmid: "")
+        XCTAssertTrue(emptyWy.isEmpty)
+        XCTAssertEqual(MockURLProtocol.requestedURLs.count, beforeEmptyWy)
+
+        let wyFallback = await aggregator.netEase.getLyric(songmid: "333")
+        XCTAssertEqual(wyFallback.lines.first?.text, "网易云兜底接口歌词")
+        XCTAssertTrue(recordedReferers.values.contains {
+            $0.contains("https://music.163.com/api/song/lyric?id=333") && $0.hasSuffix("|https://music.163.com/")
+        })
+        XCTAssertTrue(recordedOrigins.values.contains {
+            $0.contains("https://music.163.com/api/song/lyric?id=333") && $0.hasSuffix("|https://music.163.com")
+        })
+
+        // 5. MusicAggregator.fetchLyrics Tier 2a (resolvedTrack) without search
+        let beforeResolvedFetch = MockURLProtocol.requestedURLs.count
+        let sodaPrimary = Track(id: "soda_t1", title: "三层兜底曲", artist: "歌手甲", source: .soda, songmid: "s_missing", durationMs: 200_000)
+        let wyResolved = Track(id: "wy_hit", title: "三层兜底曲", artist: "歌手甲", source: .wy, songmid: "wy_hit", durationMs: 200_000)
+        let tier2a = await aggregator.fetchLyrics(for: sodaPrimary, resolvedTrack: wyResolved)
+        XCTAssertEqual(tier2a.lines.first?.text, "网易云兜底接口歌词")
+        let tier2aUrls = MockURLProtocol.requestedURLs.dropFirst(beforeResolvedFetch)
+        XCTAssertFalse(tier2aUrls.contains { $0.contains("search") || $0.contains("musics.fcg") })
+
+        // 6. MusicAggregator.fetchLyrics Tier 2b (track.alternates) without search
+        let beforeAltFetch = MockURLProtocol.requestedURLs.count
+        let txAlt = Track(id: "tx_alt_hit", title: "三层兜底曲", artist: "歌手甲", source: .tx, songmid: "tx_alt_hit", durationMs: 200_000)
+        let kwWithAlt = Track(
+            id: "kw_miss",
+            title: "三层兜底曲",
+            artist: "歌手甲",
+            source: .kw,
+            songmid: "kw_miss",
+            durationMs: 200_000,
+            alternates: [txAlt]
+        )
+        let tier2b = await aggregator.fetchLyrics(for: kwWithAlt, resolvedTrack: nil)
+        XCTAssertEqual(tier2b.lines.first?.text, "QQ搜索兜底歌词")
+        let tier2bUrls = MockURLProtocol.requestedURLs.dropFirst(beforeAltFetch)
+        XCTAssertFalse(tier2bUrls.contains { $0.contains("search") || $0.contains("musics.fcg") })
+
+        // 7. MusicAggregator.fetchLyrics Tier 3 (concurrent NetEase & QQ search fallback)
+        let noAltTrack = Track(id: "kw_miss_2", title: "三层兜底曲", artist: "歌手甲", source: .kw, songmid: "kw_miss_2", durationMs: 200_000)
+        let tier3 = await aggregator.fetchLyrics(for: noAltTrack, resolvedTrack: nil)
+        XCTAssertEqual(tier3.lines.first?.text, "QQ搜索兜底歌词")
+    }
 }

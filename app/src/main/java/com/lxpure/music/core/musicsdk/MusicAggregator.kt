@@ -237,30 +237,79 @@ class MusicAggregator(httpClient: OkHttpClient) {
         return getPlaylistDetail(detected, text)
     }
 
-    suspend fun fetchLyrics(track: Track): ParsedLyrics {
-        val direct = when (track.source) {
-            MusicSource.WY -> netEase.getLyric(track.songmid)
-            MusicSource.TX -> qq.getLyric(track.songmid)
-            MusicSource.KW -> kuwo.getLyric(track.songmid)
-            MusicSource.KG -> kugou.getLyric(track)
-            MusicSource.SODA -> qishui.getLyric(track.songmid)
-            else -> ParsedLyrics()
+    suspend fun fetchLyrics(track: Track, resolvedTrack: Track? = null): ParsedLyrics {
+        val attemptedKeys = HashSet<String>()
+
+        suspend fun fetchDirect(target: Track): ParsedLyrics {
+            if (target.isLocal || target.source == MusicSource.MG) {
+                return ParsedLyrics()
+            }
+            val directIdentifier = target.songmid.trim().ifEmpty {
+                if (target.source == MusicSource.KG) target.hash?.trim().orEmpty() else ""
+            }
+            if (directIdentifier.isEmpty()) {
+                return ParsedLyrics()
+            }
+            val key = "${target.source.code}:$directIdentifier"
+            if (!attemptedKeys.add(key)) return ParsedLyrics()
+            return when (target.source) {
+                MusicSource.WY -> netEase.getLyric(target.songmid)
+                MusicSource.TX -> qq.getLyric(target.songmid)
+                MusicSource.KW -> kuwo.getLyric(target.songmid)
+                MusicSource.KG -> kugou.getLyric(target)
+                MusicSource.SODA -> qishui.getLyric(target.songmid)
+                else -> ParsedLyrics()
+            }
         }
+
+        // Step 1: Original track direct fetch
+        val direct = fetchDirect(track)
         if (!direct.isEmpty) return direct
 
-        // Fallback lyric lookup via NetEase search (guarded by title/artist/duration match)
+        // Step 2: Cross-platform resolvedTrack & track.alternates (deduplicated)
+        val crossPlatformCandidates = listOfNotNull(resolvedTrack) + track.alternates
+        for (candidate in crossPlatformCandidates) {
+            val parsed = fetchDirect(candidate)
+            if (!parsed.isEmpty) return parsed
+        }
+
+        // Step 3: Concurrent NetEase & QQ Music search fallback (bounded top 2 per platform)
+        if (track.title.isBlank()) return ParsedLyrics()
         val primaryArtist = ArtistParser.extractArtists(track).firstOrNull().orEmpty()
         val query = "${track.title} $primaryArtist".trim()
         if (query.isEmpty()) return ParsedLyrics()
 
-        val candidates = suspendRunCatching {
-            netEase.search(query, 1, 5)
-        }.getOrDefault(emptyList())
-        val matched = candidates.firstOrNull { cand ->
-            !(track.source == MusicSource.WY && cand.songmid == track.songmid) &&
+        val (wyCandidates, txCandidates) = coroutineScope {
+            val wyDeferred = async {
+                suspendRunCatching { netEase.search(query, 1, 5) }.getOrDefault(emptyList())
+            }
+            val txDeferred = async {
+                suspendRunCatching { qq.search(query, 1, 5) }.getOrDefault(emptyList())
+            }
+            wyDeferred.await() to txDeferred.await()
+        }
+
+        val wyMatched = wyCandidates.filter { cand ->
+            cand.songmid.isNotBlank() &&
+                "${cand.source.code}:${cand.songmid}" !in attemptedKeys &&
                 isTrackMatch(track, cand, maxDurationDiffMs = 10_000L)
-        } ?: return ParsedLyrics()
-        return netEase.getLyric(matched.songmid)
+        }.take(2)
+        for (cand in wyMatched) {
+            val parsed = fetchDirect(cand)
+            if (!parsed.isEmpty) return parsed
+        }
+
+        val txMatched = txCandidates.filter { cand ->
+            cand.songmid.isNotBlank() &&
+                "${cand.source.code}:${cand.songmid}" !in attemptedKeys &&
+                isTrackMatch(track, cand, maxDurationDiffMs = 10_000L)
+        }.take(2)
+        for (cand in txMatched) {
+            val parsed = fetchDirect(cand)
+            if (!parsed.isEmpty) return parsed
+        }
+
+        return ParsedLyrics()
     }
 
     suspend fun resolveCoverIfNeeded(track: Track): String? {

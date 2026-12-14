@@ -3692,7 +3692,8 @@ final class PlayerAndRacingTests: XCTestCase {
             player.state.activeStreamSourceId == sourceA.id &&
                 player.state.activeProviderName == sourceA.name &&
                 player.state.activeQualityBadge == "HQ · 缓存" &&
-                player.state.isPlaying
+                player.state.isPlaying &&
+                !player.state.isBuffering
         }
         XCTAssertTrue(playingOnA)
 
@@ -3723,8 +3724,12 @@ final class PlayerAndRacingTests: XCTestCase {
 
         // 2. Calling pause() while a delayed switchSource is in-flight cancels it and never auto-resumes
         allowSourceBSuccess.isOnline = true
+        let bCountBeforePauseTest = MockURLProtocol.requestedURLs.filter { $0.contains("/switch-b-api") }.count
         player.switchSource(sourceId: sourceB.id)
-        try? await Task.sleep(nanoseconds: 40_000_000)
+        let bRequestStarted = await waitUntil(timeoutSeconds: 2.0) {
+            MockURLProtocol.requestedURLs.filter { $0.contains("/switch-b-api") }.count > bCountBeforePauseTest
+        }
+        XCTAssertTrue(bRequestStarted)
         player.pause()
         try? await Task.sleep(nanoseconds: 500_000_000)
         XCTAssertFalse(player.state.isPlaying)

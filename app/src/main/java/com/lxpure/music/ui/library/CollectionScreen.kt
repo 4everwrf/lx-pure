@@ -1,5 +1,6 @@
 package com.lxpure.music.ui.library
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -10,19 +11,26 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -31,9 +39,11 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -41,7 +51,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -66,6 +82,9 @@ fun CollectionDetailScreen(
     showScanAction: Boolean = false,
     showClearAction: Boolean = false,
     showDeletePlaylistAction: Boolean = false,
+    enableTrackSearch: Boolean = false,
+    searchScopeKey: String = "",
+    allowBackToExitSearch: Boolean = true,
     emptyHint: String = "暂无歌曲",
     onBack: () -> Unit,
     onPlayAll: () -> Unit,
@@ -76,6 +95,45 @@ fun CollectionDetailScreen(
     onDeletePlaylist: (() -> Unit)? = null
 ) {
     val lxColors = LocalLxColors.current
+    val focusManager = LocalFocusManager.current
+    val keyboardController = LocalSoftwareKeyboardController.current
+    val searchFocusRequester = remember { FocusRequester() }
+
+    var isSearchActive by remember(searchScopeKey) { mutableStateOf(false) }
+    var searchQuery by remember(searchScopeKey) { mutableStateOf("") }
+
+    val normalizedQuery = remember(searchQuery) {
+        PlaylistTrackSearchHelper.normalizeQuery(searchQuery)
+    }
+    val displayedTracks = remember(tracks, enableTrackSearch, normalizedQuery) {
+        if (enableTrackSearch) {
+            PlaylistTrackSearchHelper.filterTracks(tracks, normalizedQuery)
+        } else {
+            tracks.mapIndexed { idx, track -> IndexedPlaylistTrack(originalIndex = idx, track = track) }
+        }
+    }
+
+    fun exitSearch() {
+        searchQuery = ""
+        isSearchActive = false
+        focusManager.clearFocus(force = true)
+        keyboardController?.hide()
+    }
+
+    LaunchedEffect(tracks.isEmpty()) {
+        if (tracks.isEmpty()) {
+            isSearchActive = false
+            searchQuery = ""
+            if (enableTrackSearch) {
+                focusManager.clearFocus(force = true)
+                keyboardController?.hide()
+            }
+        }
+    }
+
+    BackHandler(enabled = enableTrackSearch && isSearchActive && allowBackToExitSearch) {
+        exitSearch()
+    }
 
     Column(
         modifier = Modifier
@@ -120,6 +178,23 @@ fun CollectionDetailScreen(
                     Icon(Icons.Rounded.DeleteOutline, contentDescription = "清空", tint = lxColors.textSecondary)
                 }
             }
+            if (enableTrackSearch && tracks.isNotEmpty()) {
+                IconButton(
+                    onClick = {
+                        if (isSearchActive) {
+                            exitSearch()
+                        } else {
+                            isSearchActive = true
+                        }
+                    }
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Search,
+                        contentDescription = "搜索歌单内歌曲",
+                        tint = if (isSearchActive) lxColors.accent else lxColors.textPrimary
+                    )
+                }
+            }
             var showDeleteConfirm by remember { mutableStateOf(false) }
             var isDeleting by remember { mutableStateOf(false) }
             if (showDeletePlaylistAction && onDeletePlaylist != null) {
@@ -155,6 +230,90 @@ fun CollectionDetailScreen(
             }
         }
 
+        if (enableTrackSearch && isSearchActive && tracks.isNotEmpty()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 18.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(18.dp),
+                    color = lxColors.surfaceElevated,
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 11.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Search,
+                            contentDescription = null,
+                            tint = lxColors.textTertiary,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Spacer(Modifier.width(10.dp))
+                        Box(modifier = Modifier.weight(1f)) {
+                            if (searchQuery.isEmpty()) {
+                                Text(
+                                    text = "搜索歌单内歌曲、歌手或专辑",
+                                    style = MaterialTheme.typography.bodyLarge,
+                                    color = lxColors.textTertiary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            BasicTextField(
+                                value = searchQuery,
+                                onValueChange = { searchQuery = it },
+                                singleLine = true,
+                                textStyle = MaterialTheme.typography.bodyLarge.copy(color = lxColors.textPrimary),
+                                cursorBrush = SolidColor(lxColors.accent),
+                                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                                keyboardActions = KeyboardActions(
+                                    onSearch = {
+                                        focusManager.clearFocus(force = true)
+                                        keyboardController?.hide()
+                                    }
+                                ),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .focusRequester(searchFocusRequester)
+                            )
+                        }
+                        if (searchQuery.isNotEmpty()) {
+                            Spacer(Modifier.width(6.dp))
+                            Icon(
+                                imageVector = Icons.Rounded.Close,
+                                contentDescription = "清除",
+                                tint = lxColors.textTertiary,
+                                modifier = Modifier
+                                    .size(20.dp)
+                                    .clickable { searchQuery = "" }
+                            )
+                        }
+                    }
+                }
+                TextButton(
+                    onClick = { exitSearch() },
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp)
+                ) {
+                    Text(
+                        text = "取消",
+                        style = MaterialTheme.typography.bodyLarge,
+                        color = lxColors.accent
+                    )
+                }
+            }
+            LaunchedEffect(Unit) {
+                searchFocusRequester.requestFocus()
+                keyboardController?.show()
+            }
+        }
+
         if (tracks.isEmpty()) {
             Box(
                 modifier = Modifier
@@ -181,33 +340,47 @@ fun CollectionDetailScreen(
             }
         } else {
             val listState = rememberLazyListState()
-            val currentTrackIndex = remember(tracks, currentTrackId) {
-                currentTrackId?.let { id -> tracks.indexOfFirst { it.id == id } } ?: -1
+            LaunchedEffect(normalizedQuery) {
+                listState.scrollToItem(0)
+            }
+            val displayedCurrentTrackIndex = remember(displayedTracks, currentTrackId) {
+                currentTrackId?.let { id -> displayedTracks.indexOfFirst { it.track.id == id } } ?: -1
             }
             val extraDockClearance = when {
-                tracks.size < 15 -> 0.dp
-                currentTrackIndex >= 0 -> 114.dp
+                displayedTracks.size < 15 -> 0.dp
+                displayedCurrentTrackIndex >= 0 -> 114.dp
                 else -> 74.dp
             }
             Box(
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxWidth()
+                    .then(if (enableTrackSearch && isSearchActive) Modifier.imePadding() else Modifier)
             ) {
-                LazyColumn(
-                    state = listState,
-                    modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(bottom = bottomPadding + extraDockClearance)
-                ) {
-                    item {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 18.dp, vertical = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically
+                if (displayedTracks.isEmpty()) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(horizontal = 32.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
+                            Text(
+                                text = "未找到匹配的歌曲",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = lxColors.textPrimary
+                            )
+                            Text(
+                                text = "可尝试更换歌名、歌手或专辑关键词",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = lxColors.textSecondary
+                            )
+                            Spacer(Modifier.height(6.dp))
                             Button(
-                                onClick = onPlayAll,
+                                onClick = { searchQuery = "" },
                                 shape = RoundedCornerShape(50),
                                 colors = ButtonDefaults.buttonColors(
                                     containerColor = lxColors.accent,
@@ -215,32 +388,76 @@ fun CollectionDetailScreen(
                                 ),
                                 contentPadding = PaddingValues(horizontal = 20.dp, vertical = 10.dp)
                             ) {
-                                Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(20.dp))
-                                Spacer(Modifier.width(6.dp))
-                                Text("播放全部 (${tracks.size})")
+                                Text("清空搜索")
                             }
                         }
                     }
+                } else {
+                    LazyColumn(
+                        state = listState,
+                        modifier = Modifier.fillMaxSize(),
+                        contentPadding = PaddingValues(bottom = bottomPadding + extraDockClearance)
+                    ) {
+                        item {
+                            if (normalizedQuery.isEmpty()) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 18.dp, vertical = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Button(
+                                        onClick = onPlayAll,
+                                        shape = RoundedCornerShape(50),
+                                        colors = ButtonDefaults.buttonColors(
+                                            containerColor = lxColors.accent,
+                                            contentColor = MaterialTheme.colorScheme.onPrimary
+                                        ),
+                                        contentPadding = PaddingValues(horizontal = 20.dp, vertical = 10.dp)
+                                    ) {
+                                        Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(20.dp))
+                                        Spacer(Modifier.width(6.dp))
+                                        Text("播放全部 (${tracks.size})")
+                                    }
+                                }
+                            } else {
+                                Text(
+                                    text = "找到 ${displayedTracks.size} 首匹配歌曲 · 点击播放将保留完整歌单队列",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = lxColors.textSecondary,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 18.dp, vertical = 10.dp)
+                                )
+                            }
+                        }
 
-                    itemsIndexed(tracks, key = { idx, t -> "${t.id}_$idx" }) { index, track ->
-                        TrackListItem(
-                            track = track,
-                            isCurrent = track.id == currentTrackId,
-                            isPlaying = isPlaying && track.id == currentTrackId,
-                            onClick = { onPlayTrackAt(index) },
-                            onMoreClick = { onTrackMore(track) }
-                        )
+                        items(displayedTracks, key = { "${it.track.id}_${it.originalIndex}" }) { item ->
+                            TrackListItem(
+                                track = item.track,
+                                isCurrent = item.track.id == currentTrackId,
+                                isPlaying = isPlaying && item.track.id == currentTrackId,
+                                onClick = {
+                                    if (isSearchActive) {
+                                        focusManager.clearFocus(force = true)
+                                        keyboardController?.hide()
+                                    }
+                                    onPlayTrackAt(item.originalIndex)
+                                },
+                                onMoreClick = { onTrackMore(item.track) }
+                            )
+                        }
                     }
-                }
 
-                TrackListFastScroller(
-                    listState = listState,
-                    trackCount = tracks.size,
-                    headerItemCount = 1,
-                    currentTrackIndex = currentTrackIndex,
-                    bottomPadding = bottomPadding,
-                    modifier = Modifier.fillMaxSize()
-                )
+                    TrackListFastScroller(
+                        listState = listState,
+                        trackCount = displayedTracks.size,
+                        headerItemCount = 1,
+                        currentTrackIndex = displayedCurrentTrackIndex,
+                        bottomPadding = bottomPadding,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                }
             }
         }
     }

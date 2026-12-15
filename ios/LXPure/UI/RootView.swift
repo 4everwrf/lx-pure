@@ -1060,6 +1060,8 @@ private struct UserPlaylistDetailHost: View {
             canClearHistory: false,
             canDeleteTracks: playlist != nil,
             bottomInset: bottomInset,
+            enableTrackSearch: true,
+            searchScopeKey: "playlist_\(playlistId)",
             onPlayTracks: { tracks, idx in
                 onPlayTracks(tracks, idx, playlistName)
             },

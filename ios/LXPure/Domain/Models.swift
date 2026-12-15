@@ -578,10 +578,12 @@ struct AppSettings: Codable, Equatable, Sendable {
     var fluidAmbientBackground: Bool = true
     var showTranslationLyrics: Bool = true
     var wifiOnlyHighQuality: Bool = true
+    var disableAutoPlayOnLaunch: Bool = true
 
     enum CodingKeys: String, CodingKey {
         case preferredQuality, autoFallbackSource, themeMode
         case fluidAmbientBackground, showTranslationLyrics, wifiOnlyHighQuality
+        case disableAutoPlayOnLaunch
     }
 
     init(
@@ -590,7 +592,8 @@ struct AppSettings: Codable, Equatable, Sendable {
         themeMode: ThemeMode = .dark,
         fluidAmbientBackground: Bool = true,
         showTranslationLyrics: Bool = true,
-        wifiOnlyHighQuality: Bool = true
+        wifiOnlyHighQuality: Bool = true,
+        disableAutoPlayOnLaunch: Bool = true
     ) {
         self.preferredQuality = preferredQuality
         self.autoFallbackSource = autoFallbackSource
@@ -598,6 +601,7 @@ struct AppSettings: Codable, Equatable, Sendable {
         self.fluidAmbientBackground = fluidAmbientBackground
         self.showTranslationLyrics = showTranslationLyrics
         self.wifiOnlyHighQuality = wifiOnlyHighQuality
+        self.disableAutoPlayOnLaunch = disableAutoPlayOnLaunch
     }
 
     init(from decoder: Decoder) throws {
@@ -617,6 +621,7 @@ struct AppSettings: Codable, Equatable, Sendable {
         self.fluidAmbientBackground = (try? c.decodeIfPresent(Bool.self, forKey: .fluidAmbientBackground)) ?? true
         self.showTranslationLyrics = (try? c.decodeIfPresent(Bool.self, forKey: .showTranslationLyrics)) ?? true
         self.wifiOnlyHighQuality = (try? c.decodeIfPresent(Bool.self, forKey: .wifiOnlyHighQuality)) ?? true
+        self.disableAutoPlayOnLaunch = (try? c.decodeIfPresent(Bool.self, forKey: .disableAutoPlayOnLaunch)) ?? true
     }
 }
 

@@ -1084,6 +1084,7 @@ final class CoreProtocolTests: XCTestCase {
         XCTAssertEqual(decodedSettings?.autoFallbackSource, false)
         XCTAssertEqual(decodedSettings?.themeMode, .light)
         XCTAssertEqual(decodedSettings?.wifiOnlyHighQuality, true)
+        XCTAssertEqual(decodedSettings?.disableAutoPlayOnLaunch, true)
 
         // 2. DownloadManager MIME filter, filename sanitization, and LocalMusicManager subdirectory path distinctness
         XCTAssertTrue(DownloadManager.isDisallowedAudioContentType("text/html; charset=utf-8"))
@@ -3544,6 +3545,37 @@ final class CoreProtocolTests: XCTestCase {
         XCTAssertEqual(lrcParsed.lines.count, 1)
         XCTAssertEqual(lrcParsed.lines[0].text, "Line One")
         XCTAssertEqual(lrcParsed.lines[0].translation, "第一行")
+    }
+
+    @MainActor
+    func testAppSettingsDisableAutoPlayOnLaunchDefaultAndPersistenceRoundTrip() throws {
+        XCTAssertTrue(AppSettings().disableAutoPlayOnLaunch)
+
+        let suiteName = "com.lxpure.settings.tests.\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suiteName) else {
+            XCTFail("Expected isolated UserDefaults suite")
+            return
+        }
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        // Legacy payload missing `disableAutoPlayOnLaunch` must decode to `true`
+        let legacyJson = #"{"preferredQuality":"320k","autoFallbackSource":false,"themeMode":"light","fluidAmbientBackground":false,"showTranslationLyrics":false,"wifiOnlyHighQuality":false}"#
+        defaults.set(Data(legacyJson.utf8), forKey: "com.lxpure.settings.v1")
+
+        let legacyLoaded = SettingsStore(defaults: defaults)
+        XCTAssertTrue(legacyLoaded.settings.disableAutoPlayOnLaunch)
+        XCTAssertEqual(legacyLoaded.settings.preferredQuality, .q320k)
+        XCTAssertFalse(legacyLoaded.settings.autoFallbackSource)
+        XCTAssertFalse(legacyLoaded.settings.wifiOnlyHighQuality)
+
+        // Round-trip false -> true persistence
+        legacyLoaded.update { $0.disableAutoPlayOnLaunch = false }
+        let reloadedFalse = SettingsStore(defaults: defaults)
+        XCTAssertFalse(reloadedFalse.settings.disableAutoPlayOnLaunch)
+
+        reloadedFalse.update { $0.disableAutoPlayOnLaunch = true }
+        let reloadedTrue = SettingsStore(defaults: defaults)
+        XCTAssertTrue(reloadedTrue.settings.disableAutoPlayOnLaunch)
     }
 }
 

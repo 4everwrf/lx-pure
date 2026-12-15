@@ -129,6 +129,16 @@ data class PlayerState(
     val activeLyricIndex: Int get() = lyrics.activeIndexAt(positionMs)
 }
 
+internal data class PlaybackStartDispatchForTesting(
+    val track: Track,
+    val mediaUri: String,
+    val qualityBadge: String,
+    val providerName: String,
+    val sourceId: String?,
+    val cacheKey: String?,
+    val startPositionMs: Long
+)
+
 private data class PreloadedNextItem(
     val forTrackId: String,
     val nextIndex: Int,
@@ -157,7 +167,8 @@ class PlayerController private constructor(
     mainDispatcher: CoroutineDispatcher = Dispatchers.Main.immediate,
     private val settingsFlowOverride: Flow<AppSettings>? = null,
     private val qualityDecisionOverride: ((AppSettings) -> EffectiveQualityDecision)? = null,
-    skipInitSideEffects: Boolean = false
+    private val skipInitSideEffects: Boolean = false,
+    private val onStartPlaybackForTesting: ((PlaybackStartDispatchForTesting) -> Unit)? = null
 ) {
     constructor(
         context: Context,
@@ -184,7 +195,8 @@ class PlayerController private constructor(
         mainDispatcher = Dispatchers.Main.immediate,
         settingsFlowOverride = null,
         qualityDecisionOverride = null,
-        skipInitSideEffects = false
+        skipInitSideEffects = false,
+        onStartPlaybackForTesting = null
     )
 
     companion object {
@@ -220,7 +232,8 @@ class PlayerController private constructor(
             downloadManager: DownloadManager,
             mainDispatcher: CoroutineDispatcher,
             settingsFlow: Flow<AppSettings>,
-            qualityDecisionOverride: ((AppSettings) -> EffectiveQualityDecision)? = null
+            qualityDecisionOverride: ((AppSettings) -> EffectiveQualityDecision)? = null,
+            onStartPlaybackForTesting: ((PlaybackStartDispatchForTesting) -> Unit)? = null
         ): PlayerController = PlayerController(
             context = context,
             imageLoader = imageLoader,
@@ -235,7 +248,8 @@ class PlayerController private constructor(
             mainDispatcher = mainDispatcher,
             settingsFlowOverride = settingsFlow,
             qualityDecisionOverride = qualityDecisionOverride,
-            skipInitSideEffects = true
+            skipInitSideEffects = true,
+            onStartPlaybackForTesting = onStartPlaybackForTesting
         )
     }
 
@@ -316,7 +330,14 @@ class PlayerController private constructor(
     private var preloadedNext: PreloadedNextItem? = null
 
     // Session persistence & cold-start restoration guards
+    @Volatile
     private var hasUserInitiatedPlayback = false
+    @Volatile
+    private var hasHandledLaunchAutoPlay = false
+    @Volatile
+    private var isUiLaunchedForAutoPlay = false
+    private var restoreSessionJob: Job? = null
+    private var launchAutoPlayJob: Job? = null
     private var lyricsLoadedForTrackId: String? = null
     private var lastCursorPersistRealtimeMs = 0L
     private val queuePersistGeneration = AtomicLong(0L)
@@ -341,6 +362,9 @@ class PlayerController private constructor(
             restoreLastSessionAsync()
         }
     }
+
+    private fun elapsedRealtimeMs(): Long =
+        if (skipInitSideEffects) System.nanoTime() / 1_000_000L else SystemClock.elapsedRealtime()
 
     private fun settingsFlow(): Flow<AppSettings> = settingsFlowOverride ?: settingsDataStore.settings
 
@@ -371,52 +395,113 @@ class PlayerController private constructor(
         }
     }
 
-    private fun restoreLastSessionAsync() {
-        scope.launch {
+    fun markUiLaunchedForAutoPlay() {
+        isUiLaunchedForAutoPlay = true
+        if (hasHandledLaunchAutoPlay || hasUserInitiatedPlayback) return
+        if (launchAutoPlayJob?.isActive == true) return
+        if (isAwaitingMediaLoad || isRecoveringError) return
+        val snapshot = _state.value
+        if (snapshot.isPlaying || snapshot.isBuffering || snapshot.currentTrack == null) return
+
+        launchAutoPlayJob = scope.launch {
+            if (hasHandledLaunchAutoPlay || hasUserInitiatedPlayback) return@launch
+            if (isAwaitingMediaLoad || isRecoveringError) return@launch
+            val preSettingsState = _state.value
+            if (preSettingsState.isPlaying || preSettingsState.isBuffering || preSettingsState.currentTrack == null) {
+                return@launch
+            }
+            val settings = settingsFlow().first()
+            if (hasHandledLaunchAutoPlay || hasUserInitiatedPlayback) return@launch
+            if (isAwaitingMediaLoad || isRecoveringError) return@launch
+            val current = _state.value
+            if (current.isPlaying || current.isBuffering || current.currentIndex !in current.queue.indices) {
+                return@launch
+            }
+            hasHandledLaunchAutoPlay = true
+            if (!settings.disableAutoPlayOnLaunch) {
+                loadAndPlayIndex(current.currentIndex, resumePositionMs = pendingResumePositionMs)
+            }
+        }
+    }
+
+    private fun restoreLastSessionAsync(): Job {
+        val job = scope.launch {
             val restored = withContext(Dispatchers.IO) {
                 playbackSessionStore.loadSession()
             }
-            if (restored != null && !hasUserInitiatedPlayback && _state.value.queue.isEmpty()) {
-                val track = restored.queue.getOrNull(restored.currentIndex)
-                if (track != null) {
-                    pendingResumePositionMs = restored.positionMs
-                    lastRecoveryStartPositionMs = restored.positionMs
-                    lastPersistedQueueSize = restored.queue.size
-                    lastPersistedSliceStart = 0
-                    lastPersistedSliceCount = restored.queue.size
-                    queueNavigator.onQueueReplaced(restored.queue.size, restored.currentIndex, restored.repeatMode)
-                    _progress.value = PlaybackProgress(
-                        positionMs = restored.positionMs,
-                        durationMs = restored.durationMs
-                    )
-                    _state.value = PlayerState(
-                        queue = restored.queue,
-                        currentIndex = restored.currentIndex,
-                        queueSource = restored.queueSource,
-                        isPlaying = false,
-                        isBuffering = false,
-                        positionMs = restored.positionMs,
-                        durationMs = restored.durationMs,
-                        repeatMode = restored.repeatMode,
-                        activeQualityBadge = restored.activeQualityBadge,
-                        activeProviderName = restored.activeProviderName,
-                        lyrics = ParsedLyrics(),
-                        isLoadingLyrics = true
-                    ).withNavCapabilities()
+            val settings = settingsFlow().first()
 
-                    loadLyricsAsync(track)
-                    if (!track.coverUrl.isNullOrBlank()) {
-                        extractAmbientPaletteAsync(track.coverUrl)
-                    } else {
-                        resolveCoverAsync(restored.currentIndex, track)
-                    }
+            val currentState = _state.value
+            if (hasHandledLaunchAutoPlay ||
+                hasUserInitiatedPlayback ||
+                currentState.queue.isNotEmpty() ||
+                isAwaitingMediaLoad ||
+                isRecoveringError ||
+                currentState.isPlaying ||
+                currentState.isBuffering
+            ) {
+                if (!skipInitSideEffects && mediaController?.isConnected != true) {
+                    ensureController(emitError = false)
+                }
+                return@launch
+            }
+
+            val track = restored?.queue?.getOrNull(restored.currentIndex)
+            if (restored == null || track == null) {
+                hasHandledLaunchAutoPlay = true
+                if (!skipInitSideEffects && mediaController?.isConnected != true) {
+                    ensureController(emitError = false)
+                }
+                return@launch
+            }
+
+            pendingResumePositionMs = restored.positionMs
+            lastRecoveryStartPositionMs = restored.positionMs
+            lastPersistedQueueSize = restored.queue.size
+            lastPersistedSliceStart = 0
+            lastPersistedSliceCount = restored.queue.size
+            queueNavigator.onQueueReplaced(restored.queue.size, restored.currentIndex, restored.repeatMode)
+            _progress.value = PlaybackProgress(
+                positionMs = restored.positionMs,
+                durationMs = restored.durationMs
+            )
+            _state.value = PlayerState(
+                queue = restored.queue,
+                currentIndex = restored.currentIndex,
+                queueSource = restored.queueSource,
+                isPlaying = false,
+                isBuffering = false,
+                positionMs = restored.positionMs,
+                durationMs = restored.durationMs,
+                repeatMode = restored.repeatMode,
+                activeQualityBadge = restored.activeQualityBadge,
+                activeProviderName = restored.activeProviderName,
+                lyrics = ParsedLyrics(),
+                isLoadingLyrics = true
+            ).withNavCapabilities()
+
+            if (isUiLaunchedForAutoPlay) {
+                hasHandledLaunchAutoPlay = true
+                if (!settings.disableAutoPlayOnLaunch) {
+                    loadAndPlayIndex(restored.currentIndex, resumePositionMs = restored.positionMs)
+                    return@launch
                 }
             }
+
+            loadLyricsAsync(track)
+            if (!track.coverUrl.isNullOrBlank()) {
+                extractAmbientPaletteAsync(track.coverUrl)
+            } else {
+                resolveCoverAsync(restored.currentIndex, track)
+            }
+
             // Pre-warm MediaController asynchronously so first Play avoids Service binding delay
-            if (mediaController?.isConnected != true) {
+            if (!skipInitSideEffects && mediaController?.isConnected != true) {
                 ensureController(emitError = false)
             }
         }
+        restoreSessionJob = job
+        return job
     }
 
     private fun resolveLivePositionAndDuration(snapshot: PlayerState): Pair<Long, Long> {
@@ -453,7 +538,7 @@ class PlayerController private constructor(
     private fun persistQueueAndCursorAsync() {
         val snapshot = _state.value
         val (pos, dur) = resolveLivePositionAndDuration(snapshot)
-        lastCursorPersistRealtimeMs = SystemClock.elapsedRealtime()
+        lastCursorPersistRealtimeMs = elapsedRealtimeMs()
         if (snapshot.queue.size > PlaybackSessionStore.MAX_PERSISTED_QUEUE_SIZE) {
             val maxSize = PlaybackSessionStore.MAX_PERSISTED_QUEUE_SIZE
             val clampedIdx = snapshot.currentIndex.coerceIn(0, snapshot.queue.lastIndex)
@@ -492,7 +577,7 @@ class PlayerController private constructor(
     ) {
         val snapshot = _state.value
         val track = snapshot.currentTrack ?: return
-        val now = SystemClock.elapsedRealtime()
+        val now = elapsedRealtimeMs()
         if (!force && now - lastCursorPersistRealtimeMs < CURSOR_PERSIST_INTERVAL_MS) return
         if (snapshot.queue.size > PlaybackSessionStore.MAX_PERSISTED_QUEUE_SIZE) {
             val outsideSlice = lastPersistedQueueSize != snapshot.queue.size ||
@@ -546,7 +631,7 @@ class PlayerController private constructor(
         val track = snapshot.currentTrack ?: return
         val (pos, dur) = resolveLivePositionAndDuration(snapshot)
         pendingResumePositionMs = pos
-        lastCursorPersistRealtimeMs = SystemClock.elapsedRealtime()
+        lastCursorPersistRealtimeMs = elapsedRealtimeMs()
         cursorPersistGeneration.incrementAndGet()
         cursorPersistJob?.cancel()
         val persistedIdx = computeRelativePersistedIndex(snapshot.queue.size, snapshot.currentIndex)
@@ -573,11 +658,11 @@ class PlayerController private constructor(
      */
     fun isAwaitingPlaybackStart(): Boolean = PlaybackRecoveryPolicy.isFgsHandoffActive(
         handoffUntilMs = fgsHandoffUntilRealtimeMs,
-        nowMs = SystemClock.elapsedRealtime()
+        nowMs = elapsedRealtimeMs()
     )
 
     private fun armFgsHandoffGuard() {
-        val deadline = SystemClock.elapsedRealtime() + PlaybackRecoveryPolicy.FGS_HANDOFF_TIMEOUT_MS
+        val deadline = elapsedRealtimeMs() + PlaybackRecoveryPolicy.FGS_HANDOFF_TIMEOUT_MS
         fgsHandoffUntilRealtimeMs = deadline
         fgsHandoffTimeoutJob?.cancel()
         fgsHandoffTimeoutJob = scope.launch {
@@ -586,7 +671,7 @@ class PlayerController private constructor(
             if (fgsHandoffUntilRealtimeMs == deadline) {
                 fgsHandoffUntilRealtimeMs = 0L
                 fgsHandoffTimeoutJob = null
-                PlaybackService.refreshNotificationIfNeeded()
+                if (!skipInitSideEffects) PlaybackService.refreshNotificationIfNeeded()
             }
         }
     }
@@ -595,7 +680,7 @@ class PlayerController private constructor(
         fgsHandoffUntilRealtimeMs = 0L
         fgsHandoffTimeoutJob?.cancel()
         fgsHandoffTimeoutJob = null
-        if (refreshNotification) {
+        if (refreshNotification && !skipInitSideEffects) {
             PlaybackService.refreshNotificationIfNeeded()
         }
     }
@@ -603,6 +688,7 @@ class PlayerController private constructor(
     private fun armPendingNetworkRecovery(pending: PendingNetworkRecovery) {
         clearPendingNetworkRecovery()
         pendingNetworkRecovery = pending
+        if (skipInitSideEffects) return
         val appContext = context.applicationContext
 
         val noisyReceiver = object : BroadcastReceiver() {
@@ -743,7 +829,7 @@ class PlayerController private constructor(
 
     private fun maybeAutoResumeOnNetworkRestored() {
         val pending = pendingNetworkRecovery ?: return
-        val nowMs = SystemClock.elapsedRealtime()
+        val nowMs = elapsedRealtimeMs()
         if (nowMs < pending.armedAtMs || nowMs - pending.armedAtMs > PlaybackRecoveryPolicy.NETWORK_AUTO_RESUME_WINDOW_MS) {
             clearPendingNetworkRecovery()
             return
@@ -790,6 +876,8 @@ class PlayerController private constructor(
     fun hasQueue(): Boolean = _state.value.queue.isNotEmpty()
 
     fun onExternalPlayRequested() {
+        hasUserInitiatedPlayback = true
+        hasHandledLaunchAutoPlay = true
         isErrorRecoverySuppressed = false
         clearPendingNetworkRecovery()
     }
@@ -802,7 +890,7 @@ class PlayerController private constructor(
             (if (canNext) 4 else 0)
         if (sig != lastPublishedCommandSignature) {
             lastPublishedCommandSignature = sig
-            PlaybackService.refreshAvailableCommands()
+            if (!skipInitSideEffects) PlaybackService.refreshAvailableCommands()
         }
         return copy(
             canSkipPrevious = canPrev,
@@ -868,6 +956,8 @@ class PlayerController private constructor(
             suppressResumptionFailureFallbackPlay = false
             return
         }
+        hasUserInitiatedPlayback = true
+        hasHandledLaunchAutoPlay = true
         clearPendingNetworkRecovery()
         if (isAwaitingMediaLoad) return
         val ctrl = mediaController
@@ -906,6 +996,8 @@ class PlayerController private constructor(
     @androidx.annotation.OptIn(UnstableApi::class)
     fun requestPlaybackResumption(): ListenableFuture<MediaSession.MediaItemsWithStartPosition> {
         val future = SettableFuture.create<MediaSession.MediaItemsWithStartPosition>()
+        hasUserInitiatedPlayback = true
+        hasHandledLaunchAutoPlay = true
         clearPendingNetworkRecovery()
         cancelBufferingWatchdog()
         cancelManualSwitch(clearLock = false)
@@ -1134,6 +1226,7 @@ class PlayerController private constructor(
     }
 
     private suspend fun ensureController(emitError: Boolean = true): MediaController? {
+        if (skipInitSideEffects) return null
         mediaController?.let { if (it.isConnected) return it }
         return controllerMutex.withLock {
             mediaController?.let { existing ->
@@ -1693,7 +1786,7 @@ class PlayerController private constructor(
                 runCatching { controller.stop() }
             } else if (!allowPreloadedNextFastRescue) {
                 // Watchdog-triggered stall: silence stuck player during backoff while preserving FGS
-                PlaybackService.silenceForTransition()
+                if (!skipInitSideEffects) PlaybackService.silenceForTransition()
             }
             if (plan.excludeCurrentSource) {
                 activeStreamSourceId?.let { sid ->
@@ -2191,6 +2284,7 @@ class PlayerController private constructor(
     ) {
         if (tracks.isEmpty()) return
         hasUserInitiatedPlayback = true
+        hasHandledLaunchAutoPlay = true
         clearPendingNetworkRecovery()
         autoSkippedTrackIndices.clear()
         val clamped = startIndex.coerceIn(0, tracks.lastIndex)
@@ -2227,6 +2321,7 @@ class PlayerController private constructor(
         val st = _state.value
         if (index !in st.queue.indices) return
         hasUserInitiatedPlayback = true
+        hasHandledLaunchAutoPlay = true
         clearPendingNetworkRecovery()
         autoSkippedTrackIndices.clear()
         pendingQualityOverride = null
@@ -2248,6 +2343,7 @@ class PlayerController private constructor(
 
     fun playSingle(track: Track, queueSource: PlaybackQueueSource? = null) {
         hasUserInitiatedPlayback = true
+        hasHandledLaunchAutoPlay = true
         clearPendingNetworkRecovery()
         autoSkippedTrackIndices.clear()
         pendingQualityOverride = null
@@ -2303,6 +2399,7 @@ class PlayerController private constructor(
 
     fun playNextInQueue(track: Track) {
         hasUserInitiatedPlayback = true
+        hasHandledLaunchAutoPlay = true
         val snapshot = _state.value
         if (snapshot.queue.isEmpty()) {
             playTracks(listOf(track), 0)
@@ -2336,6 +2433,7 @@ class PlayerController private constructor(
 
     fun removeFromQueue(index: Int) {
         hasUserInitiatedPlayback = true
+        hasHandledLaunchAutoPlay = true
         autoSkippedTrackIndices.clear()
         clearPreloadedNext(removeFromPlayer = true)
         val snapshot = _state.value
@@ -2459,6 +2557,7 @@ class PlayerController private constructor(
 
     fun clearQueue() {
         hasUserInitiatedPlayback = true
+        hasHandledLaunchAutoPlay = true
         allowAutoSkipForCurrentLoad = true
         preserveExclusionsForCurrentLoad = false
         autoSkippedTrackIndices.clear()
@@ -2514,6 +2613,8 @@ class PlayerController private constructor(
     }
 
     fun togglePlayPause() {
+        hasUserInitiatedPlayback = true
+        hasHandledLaunchAutoPlay = true
         clearPendingNetworkRecovery()
         if (isAwaitingMediaLoad || isRecoveringError || isAwaitingPlaybackStart()) {
             val wasAwaitingStart = isAwaitingPlaybackStart()
@@ -2596,6 +2697,7 @@ class PlayerController private constructor(
         val st = _state.value
         if (st.queue.isEmpty()) return
         hasUserInitiatedPlayback = true
+        hasHandledLaunchAutoPlay = true
         clearPendingNetworkRecovery()
         cancelBufferingWatchdog()
         if (!isAutoAdvance) {
@@ -2642,7 +2744,7 @@ class PlayerController private constructor(
             lastRecoveryStartPositionMs = 0L
             pendingResumePositionMs = 0L
             pendingQualityOverride = null
-            PlaybackService.silenceForTransition()
+            if (!skipInitSideEffects) PlaybackService.silenceForTransition()
 
             _progress.update { it.copy(positionMs = 0L, durationMs = readyNext.track.durationMs) }
             _state.update {
@@ -2670,7 +2772,7 @@ class PlayerController private constructor(
                 startPlaybackOnMedia3(
                     requestId = requestId,
                     track = readyNext.track,
-                    mediaUri = preloadedUri,
+                    mediaUriString = preloadedUri.toString(),
                     qualityBadge = readyNext.qualityBadge,
                     providerName = readyNext.providerName,
                     sourceId = readyNext.sourceId,
@@ -2714,6 +2816,7 @@ class PlayerController private constructor(
         val st = _state.value
         if (st.queue.isEmpty()) return
         hasUserInitiatedPlayback = true
+        hasHandledLaunchAutoPlay = true
         clearPendingNetworkRecovery()
         cancelBufferingWatchdog()
         autoSkippedTrackIndices.clear()
@@ -3003,7 +3106,7 @@ class PlayerController private constructor(
             failedSourceTracksForCurrentTrack.clear()
             failedTrackIdsForCurrentTrack.clear()
             autoSkippedTrackIndices.clear()
-            PlaybackService.silenceForTransition()
+            if (!skipInitSideEffects) PlaybackService.silenceForTransition()
 
             val qualityBadge = if (qualityDecision.downgradedForCellular) {
                 "${resolved.quality.badge} · 省流"
@@ -3026,7 +3129,7 @@ class PlayerController private constructor(
             startPlaybackOnMedia3(
                 requestId = requestId,
                 track = latestTrack,
-                mediaUri = Uri.parse(resolved.url),
+                mediaUriString = resolved.url,
                 qualityBadge = qualityBadge,
                 providerName = resolved.providerName,
                 sourceId = resolved.sourceId,
@@ -3083,13 +3186,13 @@ class PlayerController private constructor(
             return
         }
         val totalMs = minutes * 60_000L
-        val deadlineRealtimeMs = SystemClock.elapsedRealtime() + totalMs
+        val deadlineRealtimeMs = elapsedRealtimeMs() + totalMs
         _progress.update { it.copy(sleepTimerRemainingMs = totalMs) }
         _state.update { it.copy(sleepTimerRemainingMs = totalMs) }
         emitMessage("将在 $minutes 分钟后暂停播放")
         sleepTimerJob = scope.launch {
             while (isActive) {
-                val remaining = (deadlineRealtimeMs - SystemClock.elapsedRealtime()).coerceAtLeast(0L)
+                val remaining = (deadlineRealtimeMs - elapsedRealtimeMs()).coerceAtLeast(0L)
                 _progress.update { it.copy(sleepTimerRemainingMs = remaining) }
                 if (remaining <= 0L) break
                 delay(minOf(1_000L, remaining))
@@ -3346,7 +3449,7 @@ class PlayerController private constructor(
         requiresFreshReloadOnPlay = true
         hasEnteredReadyForActiveMedia = false
         activeExpectedMediaId = track.id
-        PlaybackService.silenceForTransition()
+        if (!skipInitSideEffects) PlaybackService.silenceForTransition()
 
         allowAutoSkipForCurrentLoad = PlaybackRecoveryPolicy.resolveAllowAutoSkipForLoad(
             currentAllowAutoSkip = allowAutoSkipForCurrentLoad,
@@ -3412,7 +3515,7 @@ class PlayerController private constructor(
                 startPlaybackOnMedia3(
                     requestId = requestId,
                     track = activeTrack,
-                    mediaUri = Uri.parse(activeTrack.localUri),
+                    mediaUriString = activeTrack.localUri,
                     qualityBadge = "LOCAL",
                     providerName = "本地音频",
                     startPositionMs = pendingResumePositionMs
@@ -3428,7 +3531,8 @@ class PlayerController private constructor(
                     startPlaybackOnMedia3(
                         requestId = requestId,
                         track = activeTrack,
-                        mediaUri = Uri.fromFile(File(cachedPath)),
+                        mediaUriString = cachedPath,
+                        isLocalFile = true,
                         qualityBadge = "离线",
                         providerName = "离线缓存",
                         startPositionMs = pendingResumePositionMs
@@ -3482,7 +3586,7 @@ class PlayerController private constructor(
                 startPlaybackOnMedia3(
                     requestId = requestId,
                     track = latestTrack,
-                    mediaUri = Uri.parse(resolved.url),
+                    mediaUriString = resolved.url,
                     qualityBadge = qualityBadge,
                     providerName = resolved.providerName,
                     sourceId = resolved.sourceId,
@@ -3596,7 +3700,7 @@ class PlayerController private constructor(
                             trackId = failedTrack.id,
                             queueIndex = failedIndex,
                             resumePositionMs = resumePositionMs,
-                            armedAtMs = SystemClock.elapsedRealtime()
+                            armedAtMs = elapsedRealtimeMs()
                         )
                     )
                     "网络波动导致播放中断，2 分钟内恢复网络将自动续播"
@@ -3680,13 +3784,53 @@ class PlayerController private constructor(
     private suspend fun startPlaybackOnMedia3(
         requestId: Long,
         track: Track,
-        mediaUri: Uri,
+        mediaUriString: String,
+        isLocalFile: Boolean = false,
         qualityBadge: String,
         providerName: String,
         sourceId: String? = null,
         cacheKey: String? = null,
         startPositionMs: Long = 0L
     ) {
+        val testCallback = onStartPlaybackForTesting
+        if (testCallback != null) {
+            if (requestId != playbackRequestId || activeExpectedMediaId != track.id) {
+                return
+            }
+            activeExpectedMediaId = track.id
+            activeStreamSourceId = sourceId
+            activeCacheKey = cacheKey
+            requiresFreshReloadOnPlay = false
+            hasEnteredReadyForActiveMedia = true
+            pendingResumePositionMs = startPositionMs
+            isAwaitingMediaLoad = false
+            isRecoveringError = false
+            _progress.update { it.copy(positionMs = startPositionMs) }
+            _state.update {
+                it.copy(
+                    activeQualityBadge = qualityBadge,
+                    activeProviderName = providerName,
+                    activeStreamSourceId = sourceId,
+                    positionMs = startPositionMs,
+                    isPlaying = true,
+                    isBuffering = false
+                )
+            }
+            persistCursorAsync(force = true, livePosOverride = startPositionMs, liveDurOverride = _state.value.durationMs)
+            testCallback(
+                PlaybackStartDispatchForTesting(
+                    track = track,
+                    mediaUri = mediaUriString,
+                    qualityBadge = qualityBadge,
+                    providerName = providerName,
+                    sourceId = sourceId,
+                    cacheKey = cacheKey,
+                    startPositionMs = startPositionMs
+                )
+            )
+            return
+        }
+
         val controller = ensureController() ?: run {
             if (requestId == playbackRequestId) {
                 isAwaitingMediaLoad = false
@@ -3712,6 +3856,7 @@ class PlayerController private constructor(
             }
         }
 
+        val mediaUri = if (isLocalFile) Uri.fromFile(File(mediaUriString)) else Uri.parse(mediaUriString)
         val mediaItem = buildMediaItem(track, mediaUri, cacheKey)
 
         activeExpectedMediaId = track.id
@@ -4026,6 +4171,19 @@ class PlayerController private constructor(
     internal suspend fun awaitLyricJobForTesting() {
         lyricJob?.join()
     }
+
+    internal suspend fun restoreSessionOnLaunchForTesting() {
+        restoreLastSessionAsync().join()
+        launchAutoPlayJob?.join()
+        resolveJob?.join()
+    }
+
+    internal suspend fun awaitLaunchAutoPlayForTesting() {
+        launchAutoPlayJob?.join()
+        resolveJob?.join()
+    }
+
+    internal fun hasHandledLaunchAutoPlayForTesting(): Boolean = hasHandledLaunchAutoPlay
 
     internal fun getLockedSourceIdForTesting(): String? = lockedSourceIdForCurrentTrack
 

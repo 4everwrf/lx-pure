@@ -708,6 +708,9 @@ struct RootView: View {
                     settingsStore.update { $0.wifiOnlyHighQuality = val }
                     playerController.invalidatePreload()
                 },
+                onToggleDisableAutoPlayOnLaunch: { val in
+                    settingsStore.update { $0.disableAutoPlayOnLaunch = val }
+                },
                 onSelectTheme: { mode in settingsStore.update { $0.themeMode = mode } },
                 onToggleFluidAmbient: { val in settingsStore.update { $0.fluidAmbientBackground = val } },
                 onToggleTranslation: { val in settingsStore.update { $0.showTranslationLyrics = val } },

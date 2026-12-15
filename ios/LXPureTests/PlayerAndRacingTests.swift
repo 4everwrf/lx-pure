@@ -4282,4 +4282,404 @@ final class PlayerAndRacingTests: XCTestCase {
         let tier3 = await aggregator.fetchLyrics(for: noAltTrack, resolvedTrack: nil)
         XCTAssertEqual(tier3.lines.first?.text, "QQ搜索兜底歌词")
     }
+
+    // MARK: - Launch Auto-Play Toggle (GitHub Issue #4)
+
+    @MainActor
+    func testLaunchAutoPlayDisabledByDefaultRestoresQueueWithoutPlaybackOrStreamResolution() async throws {
+        MockURLProtocol.configure { req in
+            let url = req.url?.absoluteString ?? ""
+            if url.contains("mock.launchautoplay.test/resolve") {
+                return MockHttpStub(
+                    statusCode: 200,
+                    body: Data(#"{"url":"https://mock.launchautoplay.test/stream.mp3"}"#.utf8)
+                )
+            }
+            if url.contains("mock.launchautoplay.test/stream.mp3") {
+                return MockHttpStub(
+                    statusCode: 206,
+                    headers: ["Content-Type": "audio/mpeg", "Content-Length": "4096"],
+                    body: Data(repeating: 0x11, count: 128)
+                )
+            }
+            return MockHttpStub(statusCode: 404, body: Data())
+        }
+
+        let env = try await makeTestEnvironment(isConnected: true, autoSkipDelayNs: 20_000_000)
+        defer { env.player.clearQueue() }
+        _ = try await importAndWaitReady(
+            makeHttpScript(name: "LaunchDefaultSource", requestUrlExpr: "'https://mock.launchautoplay.test/resolve'"),
+            into: env.userApi
+        )
+        XCTAssertTrue(env.settingsStore.settings.disableAutoPlayOnLaunch)
+
+        let track0 = makeTrack(0)
+        let track1 = makeTrack(1)
+        let sessionStore = PlaybackSessionStore(
+            baseDirectory: env.tempDir.appendingPathComponent("launch_default_session", isDirectory: true)
+        )
+        sessionStore.saveQueueAndCursor(
+            queue: [track0, track1],
+            queueSource: PlaybackQueueSource(type: .favorites, title: "我喜欢的"),
+            currentIndex: 1,
+            positionMs: 42_500,
+            durationMs: 180_000,
+            repeatMode: .sequential,
+            activeQualityBadge: "HQ",
+            activeProviderName: "LaunchDefaultSource",
+            synchronous: true
+        )
+
+        let coldPlayer = PlayerController(
+            networkAdvisor: env.advisor,
+            audioCacheManager: env.audioCache,
+            settingsStore: env.settingsStore,
+            libraryStore: env.libraryStore,
+            playbackSessionStore: sessionStore,
+            userApiManager: env.userApi,
+            musicAggregator: MusicAggregator(session: env.session),
+            downloadManager: DownloadManager(
+                libraryStore: env.libraryStore,
+                session: env.session,
+                userApiManager: env.userApi
+            ),
+            autoSkipDelayNs: 20_000_000
+        )
+        defer { coldPlayer.clearQueue() }
+
+        await coldPlayer.awaitInitialSessionRestoreForTesting()
+        XCTAssertEqual(coldPlayer.state.queue.map(\.id), [track0.id, track1.id])
+        XCTAssertEqual(coldPlayer.state.currentIndex, 1)
+        XCTAssertEqual(coldPlayer.state.positionMs, 42_500)
+        XCTAssertEqual(coldPlayer.progress.positionMs, 42_500)
+        XCTAssertEqual(coldPlayer.state.repeatMode, .sequential)
+        XCTAssertFalse(coldPlayer.state.isPlaying)
+        XCTAssertFalse(coldPlayer.state.isBuffering)
+        XCTAssertTrue(
+            MockURLProtocol.requestedURLs.filter { $0.contains("mock.launchautoplay.test") }.isEmpty,
+            "Default disableAutoPlayOnLaunch=true must not resolve streams or start playback on launch"
+        )
+
+        // Toggling the setting later in the same session must NOT trigger retroactive auto-play
+        env.settingsStore.update { $0.disableAutoPlayOnLaunch = false }
+        try? await Task.sleep(nanoseconds: 120_000_000)
+        XCTAssertFalse(coldPlayer.state.isPlaying)
+        XCTAssertFalse(coldPlayer.state.isBuffering)
+        XCTAssertTrue(
+            MockURLProtocol.requestedURLs.filter { $0.contains("mock.launchautoplay.test") }.isEmpty
+        )
+    }
+
+    @MainActor
+    func testLaunchAutoPlayEnabledResumesOnlineLocalAndHandlesMissingSourceGracefully() async throws {
+        MockURLProtocol.configure { req in
+            let url = req.url?.absoluteString ?? ""
+            if url.contains("mock.launchautoplay.test/resolve") {
+                return MockHttpStub(
+                    statusCode: 200,
+                    body: Data(#"{"url":"https://mock.launchautoplay.test/stream.mp3"}"#.utf8)
+                )
+            }
+            if url.contains("mock.launchautoplay.test/stream.mp3") {
+                return MockHttpStub(
+                    statusCode: 206,
+                    headers: ["Content-Type": "audio/mpeg", "Content-Length": "4096"],
+                    body: Data(repeating: 0x22, count: 128)
+                )
+            }
+            return MockHttpStub(statusCode: 404, body: Data())
+        }
+
+        // 1. Online track resumes automatically from saved positionMs when disableAutoPlayOnLaunch == false
+        let env = try await makeTestEnvironment(isConnected: true, autoSkipDelayNs: 20_000_000)
+        defer { env.player.clearQueue() }
+        let source = try await importAndWaitReady(
+            makeHttpScript(name: "LaunchAutoSource", requestUrlExpr: "'https://mock.launchautoplay.test/resolve'"),
+            into: env.userApi
+        )
+        env.settingsStore.update { $0.disableAutoPlayOnLaunch = false }
+
+        let track0 = makeTrack(0)
+        let track1 = makeTrack(1)
+        let savedOnlinePosMs: Int64 = 25_000
+        let onlineSessionStore = PlaybackSessionStore(
+            baseDirectory: env.tempDir.appendingPathComponent("launch_auto_online", isDirectory: true)
+        )
+        onlineSessionStore.saveQueueAndCursor(
+            queue: [track0, track1],
+            queueSource: nil,
+            currentIndex: 1,
+            positionMs: savedOnlinePosMs,
+            durationMs: 180_000,
+            repeatMode: .listLoop,
+            activeQualityBadge: "HQ",
+            activeProviderName: nil,
+            synchronous: true
+        )
+
+        let autoOnlinePlayer = PlayerController(
+            networkAdvisor: env.advisor,
+            audioCacheManager: env.audioCache,
+            settingsStore: env.settingsStore,
+            libraryStore: env.libraryStore,
+            playbackSessionStore: onlineSessionStore,
+            userApiManager: env.userApi,
+            musicAggregator: MusicAggregator(session: env.session),
+            downloadManager: DownloadManager(
+                libraryStore: env.libraryStore,
+                session: env.session,
+                userApiManager: env.userApi
+            ),
+            autoSkipDelayNs: 20_000_000
+        )
+        defer { autoOnlinePlayer.clearQueue() }
+
+        await autoOnlinePlayer.awaitInitialSessionRestoreForTesting()
+        let startedOnlineAutoPlay = await waitUntilOnMain(timeoutSeconds: 6.0) {
+            autoOnlinePlayer.state.activeStreamSourceId == source.id &&
+                autoOnlinePlayer.state.activeProviderName == source.name
+        }
+        XCTAssertTrue(startedOnlineAutoPlay)
+        XCTAssertEqual(autoOnlinePlayer.state.currentIndex, 1)
+        XCTAssertEqual(autoOnlinePlayer.state.currentTrack?.id, track1.id)
+        XCTAssertEqual(autoOnlinePlayer.state.positionMs, savedOnlinePosMs)
+        XCTAssertEqual(autoOnlinePlayer.progress.positionMs, savedOnlinePosMs)
+        XCTAssertTrue(
+            MockURLProtocol.requestedURLs.contains { $0.contains("mock.launchautoplay.test/resolve") }
+        )
+        autoOnlinePlayer.clearQueue()
+
+        // 2. Local track resumes playback at saved position even while offline
+        let offlineEnv = try await makeTestEnvironment(isConnected: false, autoSkipDelayNs: 20_000_000)
+        defer { offlineEnv.player.clearQueue() }
+        offlineEnv.settingsStore.update { $0.disableAutoPlayOnLaunch = false }
+
+        let localAudioUrl = offlineEnv.tempDir.appendingPathComponent("launch_local_resume.wav")
+        try Self.makeSilentPcm16MonoWav(sampleRateHz: 8_000, durationSeconds: 60).write(to: localAudioUrl)
+        let localTrack = Track(
+            id: "local_launch_1",
+            title: "Local Launch Resume",
+            artist: "Tester",
+            source: .local,
+            songmid: "local_launch_1",
+            durationMs: 60_000,
+            localUri: localAudioUrl.absoluteString
+        )
+        let localSessionStore = PlaybackSessionStore(
+            baseDirectory: offlineEnv.tempDir.appendingPathComponent("launch_auto_local", isDirectory: true)
+        )
+        localSessionStore.saveQueueAndCursor(
+            queue: [localTrack],
+            queueSource: nil,
+            currentIndex: 0,
+            positionMs: 18_000,
+            durationMs: 60_000,
+            repeatMode: .listLoop,
+            activeQualityBadge: "LOCAL",
+            activeProviderName: "本地音乐",
+            synchronous: true
+        )
+
+        let autoLocalPlayer = PlayerController(
+            networkAdvisor: offlineEnv.advisor,
+            audioCacheManager: offlineEnv.audioCache,
+            settingsStore: offlineEnv.settingsStore,
+            libraryStore: offlineEnv.libraryStore,
+            playbackSessionStore: localSessionStore,
+            userApiManager: offlineEnv.userApi,
+            musicAggregator: MusicAggregator(session: offlineEnv.session),
+            downloadManager: DownloadManager(
+                libraryStore: offlineEnv.libraryStore,
+                session: offlineEnv.session,
+                userApiManager: offlineEnv.userApi
+            ),
+            autoSkipDelayNs: 20_000_000
+        )
+        defer { autoLocalPlayer.clearQueue() }
+
+        await autoLocalPlayer.awaitInitialSessionRestoreForTesting()
+        let startedLocalAutoPlay = await waitUntilOnMain(timeoutSeconds: 6.0) {
+            autoLocalPlayer.state.activeQualityBadge == "LOCAL" &&
+                autoLocalPlayer.state.isPlaying &&
+                !autoLocalPlayer.state.isBuffering
+        }
+        XCTAssertTrue(startedLocalAutoPlay)
+        XCTAssertGreaterThanOrEqual(autoLocalPlayer.progress.positionMs, 18_000)
+        XCTAssertLessThan(autoLocalPlayer.progress.positionMs, 30_000)
+        autoLocalPlayer.clearQueue()
+
+        // 3. No ready sources with disableAutoPlayOnLaunch == false fails gracefully (A3)
+        let noSourceEnv = try await makeTestEnvironment(isConnected: true, autoSkipDelayNs: 20_000_000)
+        defer { noSourceEnv.player.clearQueue() }
+        noSourceEnv.settingsStore.update { $0.disableAutoPlayOnLaunch = false }
+        let noSourceSessionStore = PlaybackSessionStore(
+            baseDirectory: noSourceEnv.tempDir.appendingPathComponent("launch_auto_nosource", isDirectory: true)
+        )
+        noSourceSessionStore.saveQueueAndCursor(
+            queue: [track0],
+            queueSource: nil,
+            currentIndex: 0,
+            positionMs: 15_000,
+            durationMs: 180_000,
+            repeatMode: .listLoop,
+            activeQualityBadge: "HQ",
+            activeProviderName: nil,
+            synchronous: true
+        )
+        let failAutoPlayer = PlayerController(
+            networkAdvisor: noSourceEnv.advisor,
+            audioCacheManager: noSourceEnv.audioCache,
+            settingsStore: noSourceEnv.settingsStore,
+            libraryStore: noSourceEnv.libraryStore,
+            playbackSessionStore: noSourceSessionStore,
+            userApiManager: noSourceEnv.userApi,
+            musicAggregator: MusicAggregator(session: noSourceEnv.session),
+            downloadManager: DownloadManager(
+                libraryStore: noSourceEnv.libraryStore,
+                session: noSourceEnv.session,
+                userApiManager: noSourceEnv.userApi
+            ),
+            autoSkipDelayNs: 20_000_000
+        )
+        defer { failAutoPlayer.clearQueue() }
+
+        var uiEvents: [PlayerUiEvent] = []
+        let bag = failAutoPlayer.events.sink { uiEvents.append($0) }
+        defer { bag.cancel() }
+
+        await failAutoPlayer.awaitInitialSessionRestoreForTesting()
+        let handledMissingSource = await waitUntilOnMain(timeoutSeconds: 6.0) {
+            !failAutoPlayer.state.isPlaying &&
+                !failAutoPlayer.state.isBuffering &&
+                uiEvents.contains { $0.openSourceManager && $0.actionLabel == "导入音源" }
+        }
+        XCTAssertTrue(handledMissingSource)
+        XCTAssertEqual(failAutoPlayer.state.currentIndex, 0)
+        XCTAssertEqual(failAutoPlayer.progress.positionMs, 15_000)
+    }
+
+    @MainActor
+    func testLaunchAutoPlayEmptySessionAndUserPlaybackRaceGuards() async throws {
+        MockURLProtocol.configure { req in
+            let url = req.url?.absoluteString ?? ""
+            if url.contains("mock.launchrace.test/resolve") {
+                return MockHttpStub(
+                    statusCode: 200,
+                    body: Data(#"{"url":"https://mock.launchrace.test/stream.mp3"}"#.utf8)
+                )
+            }
+            return MockHttpStub(statusCode: 404, body: Data())
+        }
+
+        let env = try await makeTestEnvironment(isConnected: true, autoSkipDelayNs: 20_000_000)
+        defer { env.player.clearQueue() }
+        _ = try await importAndWaitReady(
+            makeHttpScript(name: "LaunchRaceSource", requestUrlExpr: "'https://mock.launchrace.test/resolve'"),
+            into: env.userApi
+        )
+        env.settingsStore.update { $0.disableAutoPlayOnLaunch = false }
+
+        // 1. Empty saved session with disableAutoPlayOnLaunch == false stays idle cleanly with no errors
+        let emptySessionStore = PlaybackSessionStore(
+            baseDirectory: env.tempDir.appendingPathComponent("launch_empty_session", isDirectory: true)
+        )
+        let emptyPlayer = PlayerController(
+            networkAdvisor: env.advisor,
+            audioCacheManager: env.audioCache,
+            settingsStore: env.settingsStore,
+            libraryStore: env.libraryStore,
+            playbackSessionStore: emptySessionStore,
+            userApiManager: env.userApi,
+            musicAggregator: MusicAggregator(session: env.session),
+            downloadManager: DownloadManager(
+                libraryStore: env.libraryStore,
+                session: env.session,
+                userApiManager: env.userApi
+            ),
+            autoSkipDelayNs: 20_000_000
+        )
+        defer { emptyPlayer.clearQueue() }
+
+        var emptyEvents: [PlayerUiEvent] = []
+        let emptyBag = emptyPlayer.events.sink { emptyEvents.append($0) }
+        defer { emptyBag.cancel() }
+
+        await emptyPlayer.awaitInitialSessionRestoreForTesting()
+        XCTAssertTrue(emptyPlayer.state.queue.isEmpty)
+        XCTAssertNil(emptyPlayer.state.currentTrack)
+        XCTAssertFalse(emptyPlayer.state.isPlaying)
+        XCTAssertFalse(emptyPlayer.state.isBuffering)
+        XCTAssertTrue(emptyEvents.isEmpty)
+        XCTAssertTrue(
+            MockURLProtocol.requestedURLs.filter { $0.contains("mock.launchrace.test") }.isEmpty
+        )
+
+        // 2. User-initiated playTracks() before restore completes suppresses stale launch auto-play
+        let savedTrack = makeTrack(10)
+        let userTrack = makeTrack(99)
+        let raceSessionStore = PlaybackSessionStore(
+            baseDirectory: env.tempDir.appendingPathComponent("launch_race_session", isDirectory: true)
+        )
+        raceSessionStore.saveQueueAndCursor(
+            queue: [savedTrack],
+            queueSource: nil,
+            currentIndex: 0,
+            positionMs: 55_000,
+            durationMs: 180_000,
+            repeatMode: .singleLoop,
+            activeQualityBadge: "HQ",
+            activeProviderName: nil,
+            synchronous: true
+        )
+
+        let racePlayer = PlayerController(
+            networkAdvisor: env.advisor,
+            audioCacheManager: env.audioCache,
+            settingsStore: env.settingsStore,
+            libraryStore: env.libraryStore,
+            playbackSessionStore: raceSessionStore,
+            userApiManager: env.userApi,
+            musicAggregator: MusicAggregator(session: env.session),
+            downloadManager: DownloadManager(
+                libraryStore: env.libraryStore,
+                session: env.session,
+                userApiManager: env.userApi
+            ),
+            autoSkipDelayNs: 20_000_000
+        )
+        defer { racePlayer.clearQueue() }
+
+        racePlayer.playTracks([userTrack], startIndex: 0)
+        await racePlayer.awaitInitialSessionRestoreForTesting()
+
+        XCTAssertEqual(racePlayer.state.queue.map(\.id), [userTrack.id])
+        XCTAssertEqual(racePlayer.state.currentTrack?.id, userTrack.id)
+        XCTAssertEqual(racePlayer.state.repeatMode, .listLoop)
+        XCTAssertEqual(racePlayer.state.positionMs, 0)
+
+        // 3. Remote/manual togglePlayPause() before restore completes also suppresses stale launch auto-play
+        let remoteRacePlayer = PlayerController(
+            networkAdvisor: env.advisor,
+            audioCacheManager: env.audioCache,
+            settingsStore: env.settingsStore,
+            libraryStore: env.libraryStore,
+            playbackSessionStore: raceSessionStore,
+            userApiManager: env.userApi,
+            musicAggregator: MusicAggregator(session: env.session),
+            downloadManager: DownloadManager(
+                libraryStore: env.libraryStore,
+                session: env.session,
+                userApiManager: env.userApi
+            ),
+            autoSkipDelayNs: 20_000_000
+        )
+        defer { remoteRacePlayer.clearQueue() }
+
+        remoteRacePlayer.togglePlayPause()
+        await remoteRacePlayer.awaitInitialSessionRestoreForTesting()
+
+        XCTAssertTrue(remoteRacePlayer.state.queue.isEmpty)
+        XCTAssertFalse(remoteRacePlayer.state.isPlaying)
+        XCTAssertFalse(remoteRacePlayer.state.isBuffering)
+    }
 }

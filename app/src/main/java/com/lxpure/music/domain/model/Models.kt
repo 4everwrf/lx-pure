@@ -306,7 +306,8 @@ data class AppSettings(
     val themeMode: ThemeMode = ThemeMode.DARK,
     val fluidAmbientBackground: Boolean = true,
     val showTranslationLyrics: Boolean = true,
-    val wifiOnlyHighQuality: Boolean = true
+    val wifiOnlyHighQuality: Boolean = true,
+    val disableAutoPlayOnLaunch: Boolean = true
 )
 
 @Serializable

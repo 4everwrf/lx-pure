@@ -11,6 +11,7 @@ struct SettingsView: View {
     let onSelectQuality: (AudioQuality) -> Void
     let onToggleAutoFallback: (Bool) -> Void
     let onToggleCellularDataSaver: (Bool) -> Void
+    let onToggleDisableAutoPlayOnLaunch: (Bool) -> Void
     let onSelectTheme: (ThemeMode) -> Void
     let onToggleFluidAmbient: (Bool) -> Void
     let onToggleTranslation: (Bool) -> Void
@@ -102,6 +103,14 @@ struct SettingsView: View {
                         title: "移动网络智能省流",
                         subtitle: "使用 4G/5G 流量时自动切换 128K，Wi-Fi 下畅享偏好无损",
                         isOn: Binding(get: { settings.wifiOnlyHighQuality }, set: onToggleCellularDataSaver)
+                    )
+
+                    Divider().overlay(lx.hairline)
+
+                    switchRow(
+                        title: "启动时不自动播放",
+                        subtitle: "开启后打开应用仅恢复上次播放队列与进度，关闭则在启动时自动续播上次曲目",
+                        isOn: Binding(get: { settings.disableAutoPlayOnLaunch }, set: onToggleDisableAutoPlayOnLaunch)
                     )
                 }
 

@@ -61,6 +61,7 @@ fun SettingsScreen(
     onSelectQuality: (AudioQuality) -> Unit,
     onToggleAutoFallback: (Boolean) -> Unit,
     onToggleCellularDataSaver: (Boolean) -> Unit,
+    onToggleDisableAutoPlayOnLaunch: (Boolean) -> Unit,
     onSelectTheme: (ThemeMode) -> Unit,
     onToggleFluidAmbient: (Boolean) -> Unit,
     onToggleTranslation: (Boolean) -> Unit,
@@ -178,6 +179,15 @@ fun SettingsScreen(
                         subtitle = "使用 4G/5G 流量时自动切换 128K，Wi-Fi 下畅享偏好无损",
                         checked = settings.wifiOnlyHighQuality,
                         onCheckedChange = onToggleCellularDataSaver
+                    )
+
+                    HorizontalDivider(color = lxColors.hairline)
+
+                    SettingsSwitchRow(
+                        title = "启动时不自动播放",
+                        subtitle = "开启后打开应用仅恢复上次播放队列与进度，关闭则在启动时自动续播上次曲目",
+                        checked = settings.disableAutoPlayOnLaunch,
+                        onCheckedChange = onToggleDisableAutoPlayOnLaunch
                     )
                 }
             }

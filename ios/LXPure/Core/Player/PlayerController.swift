@@ -122,6 +122,7 @@ final class PlayerController: ObservableObject {
     private var sourcesCancellable: AnyCancellable?
     private var networkObserverToken: UUID?
 
+    private var initialRestoreTask: Task<Void, Never>?
     private var resolveTask: Task<Void, Never>?
     private var manualSwitchTask: Task<Void, Never>?
     private var recoveryTask: Task<Void, Never>?
@@ -160,6 +161,7 @@ final class PlayerController: ObservableObject {
     private var isRecoveringError = false
     private var resumeAfterInterruption = false
     private var hasUserInitiatedPlayback = false
+    private var hasHandledLaunchAutoPlay = false
     private var pendingNetworkRecovery: PendingNetworkRecovery?
 
     private var preloadAttemptedForTrackId: String?
@@ -276,12 +278,26 @@ final class PlayerController: ObservableObject {
     }
 
     private func restoreLastSessionAsync() {
-        Task { [weak self] in
+        initialRestoreTask?.cancel()
+        initialRestoreTask = Task { [weak self] in
             guard let self else { return }
-            guard let restored = await self.playbackSessionStore.loadSessionAsync(),
+            let restored = await self.playbackSessionStore.loadSessionAsync()
+            guard !Task.isCancelled else { return }
+            guard !self.hasHandledLaunchAutoPlay,
                   !self.hasUserInitiatedPlayback,
                   self.state.queue.isEmpty,
+                  self.resolveTask == nil,
+                  self.recoveryTask == nil,
+                  !self.isRecoveringError,
+                  !self.wantsPlayback,
+                  !self.state.isPlaying,
+                  !self.state.isBuffering else {
+                return
+            }
+            guard let restored,
+                  !restored.queue.isEmpty,
                   restored.queue.indices.contains(restored.currentIndex) else {
+                self.hasHandledLaunchAutoPlay = true
                 return
             }
             let track = restored.queue[restored.currentIndex]
@@ -325,8 +341,14 @@ final class PlayerController: ObservableObject {
                 )
             )
             self.syncNavigationCapabilities()
-            self.loadMetadataAndVisuals(for: track)
-            self.updateNowPlayingInfo()
+            self.hasHandledLaunchAutoPlay = true
+
+            if !self.settingsStore.settings.disableAutoPlayOnLaunch {
+                self.loadAndPlayCurrent(resetRecoveryState: true, seekToMs: restored.positionMs)
+            } else {
+                self.loadMetadataAndVisuals(for: track)
+                self.updateNowPlayingInfo()
+            }
         }
     }
 
@@ -520,6 +542,7 @@ final class PlayerController: ObservableObject {
         guard !tracks.isEmpty else { return }
         pendingNetworkRecovery = nil
         hasUserInitiatedPlayback = true
+        hasHandledLaunchAutoPlay = true
         let safeIndex = min(max(startIndex, 0), tracks.count - 1)
         if resolveTask != nil &&
             state.currentTrack?.id == tracks[safeIndex].id &&
@@ -550,6 +573,7 @@ final class PlayerController: ObservableObject {
         guard index >= 0 && index < state.queue.count else { return }
         pendingNetworkRecovery = nil
         hasUserInitiatedPlayback = true
+        hasHandledLaunchAutoPlay = true
         cancelManualSwitch()
         resetTrackSourceLock()
         autoSkippedTrackIndices.removeAll()
@@ -572,6 +596,7 @@ final class PlayerController: ObservableObject {
 
     func playNext(_ track: Track) {
         hasUserInitiatedPlayback = true
+        hasHandledLaunchAutoPlay = true
         if state.queue.isEmpty || state.currentIndex < 0 {
             playTracks([track], startIndex: 0)
             return
@@ -608,6 +633,7 @@ final class PlayerController: ObservableObject {
 
     func addToQueue(_ track: Track) {
         hasUserInitiatedPlayback = true
+        hasHandledLaunchAutoPlay = true
         if state.queue.isEmpty {
             playTracks([track], startIndex: 0)
             return
@@ -634,6 +660,7 @@ final class PlayerController: ObservableObject {
 
     func removeFromQueue(at index: Int) {
         hasUserInitiatedPlayback = true
+        hasHandledLaunchAutoPlay = true
         guard index >= 0 && index < state.queue.count else { return }
         pendingNetworkRecovery = nil
         cancelPendingAutoSkipCountdown()
@@ -689,6 +716,7 @@ final class PlayerController: ObservableObject {
 
     func clearQueue() {
         hasUserInitiatedPlayback = true
+        hasHandledLaunchAutoPlay = true
         stopAndReset()
     }
 
@@ -741,6 +769,8 @@ final class PlayerController: ObservableObject {
 
     func togglePlayPause() {
         pendingNetworkRecovery = nil
+        hasUserInitiatedPlayback = true
+        hasHandledLaunchAutoPlay = true
         if state.currentTrack == nil { return }
         // If user taps Play while an auto-skip countdown is pending after a failure (button visibly shows ▶),
         // cancel the countdown and immediately retry playing the current track instead of swallowing the tap.
@@ -840,6 +870,7 @@ final class PlayerController: ObservableObject {
         guard !state.queue.isEmpty else { return }
         pendingNetworkRecovery = nil
         hasUserInitiatedPlayback = true
+        hasHandledLaunchAutoPlay = true
         if !isAutoAdvance { autoSkippedTrackIndices.removeAll() }
 
         // Check preloaded next first only if it matches QueueNavigator's exact peeked next index
@@ -941,6 +972,7 @@ final class PlayerController: ObservableObject {
         guard !state.queue.isEmpty else { return }
         pendingNetworkRecovery = nil
         hasUserInitiatedPlayback = true
+        hasHandledLaunchAutoPlay = true
         let outcome = queueNavigator.navigatePrevious(
             queueSize: state.queue.count,
             currentIndex: state.currentIndex,
@@ -2726,6 +2758,10 @@ final class PlayerController: ObservableObject {
 
     func setRuntimeRetryCountForTesting(_ count: Int) {
         runtimeRetryCount = max(count, 0)
+    }
+
+    func awaitInitialSessionRestoreForTesting() async {
+        await initialRestoreTask?.value
     }
 
     private func handleItemDidPlayToEnd(

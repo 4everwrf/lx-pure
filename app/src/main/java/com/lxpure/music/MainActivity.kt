@@ -142,6 +142,7 @@ class MainActivity : ComponentActivity() {
         )
 
         val container = (application as LxPureApp).container
+        container.playerController.markUiLaunchedForAutoPlay()
         setContent {
             LxPureRoot(container)
         }
@@ -918,6 +919,7 @@ private fun LxPureRoot(container: AppContainer) {
                         onSelectQuality = { q -> scope.launch { container.settingsDataStore.setPreferredQuality(q) } },
                         onToggleAutoFallback = { e -> scope.launch { container.settingsDataStore.setAutoFallback(e) } },
                         onToggleCellularDataSaver = { e -> scope.launch { container.settingsDataStore.setWifiOnlyHighQuality(e) } },
+                        onToggleDisableAutoPlayOnLaunch = { disabled -> scope.launch { container.settingsDataStore.setDisableAutoPlayOnLaunch(disabled) } },
                         onSelectTheme = { t -> scope.launch { container.settingsDataStore.setThemeMode(t) } },
                         onToggleFluidAmbient = { e -> scope.launch { container.settingsDataStore.setFluidAmbient(e) } },
                         onToggleTranslation = { e -> scope.launch { container.settingsDataStore.setShowTranslation(e) } },

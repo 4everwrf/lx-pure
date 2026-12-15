@@ -2,8 +2,10 @@ package com.lxpure.music.data.local
 
 import android.content.Context
 import android.util.Log
+import androidx.datastore.core.DataStore
 import androidx.datastore.core.handlers.ReplaceFileCorruptionHandler
 import androidx.datastore.preferences.core.MutablePreferences
+import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.emptyPreferences
@@ -26,7 +28,11 @@ private val Context.settingsDataStore by preferencesDataStore(
     }
 )
 
-class SettingsDataStore(private val context: Context) {
+class SettingsDataStore internal constructor(
+    private val dataStore: DataStore<Preferences>
+) {
+    constructor(context: Context) : this(context.settingsDataStore)
+
     private object Keys {
         val PREFERRED_QUALITY = stringPreferencesKey("preferred_quality")
         val AUTO_FALLBACK = booleanPreferencesKey("auto_fallback")
@@ -34,12 +40,13 @@ class SettingsDataStore(private val context: Context) {
         val FLUID_AMBIENT = booleanPreferencesKey("fluid_ambient")
         val SHOW_TRANSLATION = booleanPreferencesKey("show_translation")
         val WIFI_ONLY_HQ = booleanPreferencesKey("wifi_only_hq")
+        val DISABLE_AUTO_PLAY_ON_LAUNCH = booleanPreferencesKey("disable_auto_play_on_launch")
     }
 
-    val settings: Flow<AppSettings> = context.settingsDataStore.data
+    val settings: Flow<AppSettings> = dataStore.data
         .catch { err ->
             if (err is IOException) {
-                Log.w("SettingsDataStore", "Failed reading settings; falling back to defaults", err)
+                runCatching { Log.w("SettingsDataStore", "Failed reading settings; falling back to defaults", err) }
                 emit(emptyPreferences())
             } else {
                 throw err
@@ -53,17 +60,18 @@ class SettingsDataStore(private val context: Context) {
                     .getOrDefault(ThemeMode.DARK),
                 fluidAmbientBackground = prefs[Keys.FLUID_AMBIENT] ?: true,
                 showTranslationLyrics = prefs[Keys.SHOW_TRANSLATION] ?: true,
-                wifiOnlyHighQuality = prefs[Keys.WIFI_ONLY_HQ] ?: true
+                wifiOnlyHighQuality = prefs[Keys.WIFI_ONLY_HQ] ?: true,
+                disableAutoPlayOnLaunch = prefs[Keys.DISABLE_AUTO_PLAY_ON_LAUNCH] ?: true
             )
         }
 
     private suspend fun safeEdit(transform: (MutablePreferences) -> Unit) {
         try {
-            context.settingsDataStore.edit(transform)
+            dataStore.edit(transform)
         } catch (ce: CancellationException) {
             throw ce
         } catch (io: IOException) {
-            Log.w("SettingsDataStore", "Failed persisting setting update", io)
+            runCatching { Log.w("SettingsDataStore", "Failed persisting setting update", io) }
         }
     }
 
@@ -89,5 +97,9 @@ class SettingsDataStore(private val context: Context) {
 
     suspend fun setWifiOnlyHighQuality(enabled: Boolean) {
         safeEdit { it[Keys.WIFI_ONLY_HQ] = enabled }
+    }
+
+    suspend fun setDisableAutoPlayOnLaunch(disabled: Boolean) {
+        safeEdit { it[Keys.DISABLE_AUTO_PLAY_ON_LAUNCH] = disabled }
     }
 }

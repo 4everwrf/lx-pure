@@ -62,6 +62,7 @@ private struct PreloadedNextItem {
     let resolvedTrackId: String?
     let resolvedPlatformCode: String?
     let cacheKey: String?
+    let isUnverifiedProbeFallback: Bool
     let createdAt: Date
 }
 
@@ -147,6 +148,7 @@ final class PlayerController: ObservableObject {
     private var activeResolvedTrackId: String?
     private var activeResolvedPlatformCode: String?
     private var activeCacheKey: String?
+    private var activeStreamWasUnverifiedFallback = false
     private var pendingBackgroundCache: PendingBackgroundCache?
     private var pendingResumePositionMs: Int64 = 0
     private var pendingQualityOverride: AudioQuality?
@@ -934,6 +936,7 @@ final class PlayerController: ObservableObject {
                 resolvedTrackId: preloaded.resolvedTrackId,
                 resolvedPlatformCode: preloaded.resolvedPlatformCode,
                 cacheKey: preloaded.cacheKey,
+                isUnverifiedProbeFallback: preloaded.isUnverifiedProbeFallback,
                 seekToMs: 0
             )
             return
@@ -1327,6 +1330,7 @@ final class PlayerController: ObservableObject {
                         resolvedTrackId: resolved.resolvedTrack.id,
                         resolvedPlatformCode: resolved.resolvedTrack.source.code,
                         cacheKey: finalCacheKey,
+                        isUnverifiedProbeFallback: resolved.isUnverifiedProbeFallback,
                         seekToMs: livePosMs
                     )
                 }
@@ -1473,6 +1477,7 @@ final class PlayerController: ObservableObject {
             activeResolvedPlatformCode = nil
             activeResolvedTrack = nil
             activeCacheKey = nil
+            activeStreamWasUnverifiedFallback = false
             runtimeRetryCount = 0
             isRecoveringError = false
             lastRecoveryStartPositionMs = preserveExclusions ? max(seekToMs, 0) : 0
@@ -1483,6 +1488,7 @@ final class PlayerController: ObservableObject {
         activeSeekToken = UUID()
         isSeeking = false
         wantsPlayback = true
+        activateAudioSession()
         pendingResumePositionMs = max(seekToMs, 0)
         pendingInitialSeekMs = seekToMs > 0 ? seekToMs : nil
 
@@ -1682,6 +1688,7 @@ final class PlayerController: ObservableObject {
                         resolvedTrackId: resolved.resolvedTrack.id,
                         resolvedPlatformCode: resolved.resolvedTrack.source.code,
                         cacheKey: finalCacheKey,
+                        isUnverifiedProbeFallback: resolved.isUnverifiedProbeFallback,
                         seekToMs: self.pendingResumePositionMs
                     )
                 }
@@ -1699,10 +1706,11 @@ final class PlayerController: ObservableObject {
                 }
                 let noSource = !self.userApiManager.hasReadySource()
                 let isSourceLocked = self.lockedSourceIdForCurrentTrack != nil && strictSourceLock
+                let isWeakNetworkError = (error as? LxRuntimeError)?.isWeakNetworkTimeout == true
                 let unsupportedWithoutFallback = !noSource &&
                     !settings.autoFallbackSource &&
                     !self.userApiManager.hasReadySourceSupporting(platformCode: track.source.code)
-                let preferFallbackErrorOnStop = isSourceLocked || (!noSource &&
+                let preferFallbackErrorOnStop = isSourceLocked || isWeakNetworkError || (!noSource &&
                     !preserveExclusions &&
                     !self.userApiManager.hasReadySourceSupporting(platformCode: track.source.code))
                 let msg = (preserveExclusions && !noSource)
@@ -1714,7 +1722,8 @@ final class PlayerController: ObservableObject {
                     openSourceManager: noSource,
                     allowAutoSkip: self.allowAutoSkipForCurrentLoad && !unsupportedWithoutFallback && !isSourceLocked,
                     preferFallbackErrorOnStop: preferFallbackErrorOnStop,
-                    allowNetworkAutoResume: !preserveExclusions && !self.preserveExclusionsForCurrentLoad && !unsupportedWithoutFallback && !isSourceLocked
+                    allowNetworkAutoResume: !preserveExclusions && !self.preserveExclusionsForCurrentLoad && !unsupportedWithoutFallback && !isSourceLocked,
+                    isTransientNetworkFailure: isWeakNetworkError
                 )
             }
         }
@@ -1779,6 +1788,7 @@ final class PlayerController: ObservableObject {
         resolvedTrackId: String?,
         resolvedPlatformCode: String?,
         cacheKey: String?,
+        isUnverifiedProbeFallback: Bool = false,
         seekToMs: Int64
     ) {
         // Clear resolveTask before arming bufferingWatchdogTask (loadAndPlayCurrent's defer runs after return)
@@ -1791,6 +1801,7 @@ final class PlayerController: ObservableObject {
         activeResolvedTrackId = resolvedTrackId
         activeResolvedPlatformCode = resolvedPlatformCode ?? track.source.code
         activeCacheKey = cacheKey
+        activeStreamWasUnverifiedFallback = isUnverifiedProbeFallback && isRemote
         let effectiveSeekMs = max(seekToMs, 0)
         pendingResumePositionMs = effectiveSeekMs
         isRecoveringError = false
@@ -1919,7 +1930,8 @@ final class PlayerController: ObservableObject {
         openSourceManager: Bool = false,
         allowAutoSkip: Bool = true,
         preferFallbackErrorOnStop: Bool = false,
-        allowNetworkAutoResume: Bool = true
+        allowNetworkAutoResume: Bool = true,
+        isTransientNetworkFailure: Bool = false
     ) {
         let wasUserPausedOrSuppressed = !wantsPlayback &&
             !state.isPlaying &&
@@ -1946,15 +1958,17 @@ final class PlayerController: ObservableObject {
             !settingsStore.settings.autoFallbackSource &&
             userApiManager.hasReadySource() &&
             !userApiManager.hasReadySourceSupporting(platformCode: track.source.code)
-        let canAttemptAutoSkip = !track.isLocal &&
-            allowAutoSkip &&
-            !isSourceLocked &&
-            !unsupportedWithoutFallback &&
-            networkAdvisor.isNetworkConnected() &&
-            state.queue.indices.contains(state.currentIndex)
+        let canAttemptAutoSkip = PlaybackRecoveryPolicy.shouldAutoSkipOnFailure(
+            isLocalTrack: track.isLocal,
+            allowAutoSkip: allowAutoSkip,
+            isSourceLocked: isSourceLocked,
+            unsupportedWithoutFallback: unsupportedWithoutFallback,
+            isNetworkConnected: networkAdvisor.isNetworkConnected(),
+            isTransientNetworkFailure: isTransientNetworkFailure
+        ) && state.queue.indices.contains(state.currentIndex)
 
         let trimmedMessage = message.trimmingCharacters(in: .whitespacesAndNewlines)
-        let shouldPreferFallback = (preferFallbackErrorOnStop || isSourceLocked || !userApiManager.hasReadySourceSupporting(platformCode: track.source.code)) &&
+        let shouldPreferFallback = (preferFallbackErrorOnStop || isTransientNetworkFailure || isSourceLocked || !userApiManager.hasReadySourceSupporting(platformCode: track.source.code)) &&
             !trimmedMessage.isEmpty &&
             !track.isLocal
         let stopMessage = shouldPreferFallback
@@ -2067,7 +2081,12 @@ final class PlayerController: ObservableObject {
         let wasReady = hasEnteredReadyForActiveMedia
         let httpCode = item.errorLog()?.events.last?.errorStatusCode
         let normalizedCode = (httpCode != nil && httpCode! >= 400) ? httpCode : nil
-        let kind = forcedKind ?? PlaybackRecoveryPolicy.classify(error: error, httpStatusCode: normalizedCode)
+        let rawKind = forcedKind ?? PlaybackRecoveryPolicy.classify(error: error, httpStatusCode: normalizedCode)
+        // If an unverified probe-timeout fallback stream fails before ever becoming ready (e.g., dead
+        // Cloudflare 522 CDN), exclude that source immediately instead of retrying the same dead host.
+        let kind: PlaybackErrorKind = (!wasReady && activeStreamWasUnverifiedFallback)
+            ? .streamOrSourceBroken
+            : rawKind
 
         guard runtimeRetryCount < PlaybackRecoveryPolicy.maxRuntimeRetries else {
             let noSource = !userApiManager.hasReadySource()
@@ -2456,7 +2475,7 @@ final class PlayerController: ObservableObject {
                         playbackURL: localUrl, isRemote: false, prebuiltAsset: asset, quality: nil,
                         qualityBadge: "LOCAL", providerName: "本地音乐",
                         sourceId: nil, resolvedTrack: nextTrack, resolvedTrackId: nextTrack.id, resolvedPlatformCode: nextTrack.source.code,
-                        cacheKey: nil, createdAt: Date()
+                        cacheKey: nil, isUnverifiedProbeFallback: false, createdAt: Date()
                     ))
                     return
                 }
@@ -2473,7 +2492,7 @@ final class PlayerController: ObservableObject {
                     playbackURL: offlineUrl, isRemote: false, prebuiltAsset: asset, quality: nil,
                     qualityBadge: "离线", providerName: "已离线保存",
                     sourceId: nil, resolvedTrack: nextTrack, resolvedTrackId: nextTrack.id, resolvedPlatformCode: nextTrack.source.code,
-                    cacheKey: nil, createdAt: Date()
+                    cacheKey: nil, isUnverifiedProbeFallback: false, createdAt: Date()
                 ))
                 return
             }
@@ -2508,7 +2527,7 @@ final class PlayerController: ObservableObject {
                         qualityBadge: "\(resolved.quality.badge) · 缓存", providerName: resolved.providerName,
                         sourceId: resolved.sourceId, resolvedTrack: resolved.resolvedTrack, resolvedTrackId: resolved.resolvedTrack.id,
                         resolvedPlatformCode: resolved.resolvedTrack.source.code,
-                        cacheKey: key, createdAt: Date()
+                        cacheKey: key, isUnverifiedProbeFallback: false, createdAt: Date()
                     ))
                     return
                 }
@@ -2519,7 +2538,7 @@ final class PlayerController: ObservableObject {
                     qualityBadge: resolved.quality.badge, providerName: resolved.providerName,
                     sourceId: resolved.sourceId, resolvedTrack: resolved.resolvedTrack, resolvedTrackId: resolved.resolvedTrack.id,
                     resolvedPlatformCode: resolved.resolvedTrack.source.code,
-                    cacheKey: key, createdAt: Date()
+                    cacheKey: key, isUnverifiedProbeFallback: resolved.isUnverifiedProbeFallback, createdAt: Date()
                 ))
             }
         }
@@ -2678,12 +2697,7 @@ final class PlayerController: ObservableObject {
         center.playCommand.isEnabled = true
         let playToken = center.playCommand.addTarget { [weak self] _ in
             Task { @MainActor in
-                guard let self else { return }
-                let isActive = self.state.isPlaying || self.state.isBuffering ||
-                    self.isRestartingForPlay || self.resolveTask != nil ||
-                    self.recoveryTask != nil || self.isRecoveringError ||
-                    self.player.timeControlStatus != .paused
-                if !isActive { self.togglePlayPause() }
+                self?.handleRemotePlayCommand()
             }
             return .success
         }
@@ -2727,6 +2741,28 @@ final class PlayerController: ObservableObject {
             return .success
         }
         remoteCommandTargets.append((center.changePlaybackPositionCommand, seekToken))
+    }
+
+    func handleRemotePlayCommand() {
+        let isAutoSkipCountdown = recoveryTask != nil &&
+            resolveTask == nil &&
+            !isRecoveringError &&
+            !state.isPlaying &&
+            !state.isBuffering
+        if isAutoSkipCountdown {
+            togglePlayPause()
+            return
+        }
+        let isActive = state.isPlaying ||
+            state.isBuffering ||
+            isRestartingForPlay ||
+            resolveTask != nil ||
+            recoveryTask != nil ||
+            isRecoveringError ||
+            player.timeControlStatus != .paused
+        if !isActive {
+            togglePlayPause()
+        }
     }
 
     func handleRemotePreviousTrackCommand() {
@@ -3134,6 +3170,11 @@ final class PlayerController: ObservableObject {
         }
     }
 
+    var effectiveNowPlayingPlaybackRate: Double {
+        let isResolvingOrBufferingForPlay = wantsPlayback && (state.isBuffering || resolveTask != nil)
+        return (state.isPlaying && !state.isBuffering) || isResolvingOrBufferingForPlay ? 1.0 : 0.0
+    }
+
     private func updateNowPlayingInfo() {
         guard let track = state.currentTrack else {
             MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
@@ -3146,7 +3187,7 @@ final class PlayerController: ObservableObject {
                 elapsedSec = liveSec
             }
         }
-        let playbackRate = (state.isPlaying && !state.isBuffering) ? 1.0 : 0.0
+        let playbackRate = effectiveNowPlayingPlaybackRate
         var info: [String: Any] = [
             MPMediaItemPropertyTitle: track.title,
             MPMediaItemPropertyArtist: track.artist,
@@ -3196,6 +3237,7 @@ final class PlayerController: ObservableObject {
         activeResolvedTrackId = nil
         activeResolvedPlatformCode = nil
         activeCacheKey = nil
+        activeStreamWasUnverifiedFallback = false
         failedSourcePlatformsForCurrentTrack.removeAll()
         failedSourceTracksForCurrentTrack.removeAll()
         failedTrackIdsForCurrentTrack.removeAll()

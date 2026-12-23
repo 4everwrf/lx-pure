@@ -11,19 +11,22 @@ private struct MockHttpStub: Sendable {
     let body: Data
     let delaySeconds: TimeInterval
     let error: NSError?
+    let streamErrorAfterHeaders: NSError?
 
     init(
         statusCode: Int = 200,
         headers: [String: String] = ["Content-Type": "application/json"],
         body: Data = Data(),
         delaySeconds: TimeInterval = 0,
-        error: NSError? = nil
+        error: NSError? = nil,
+        streamErrorAfterHeaders: NSError? = nil
     ) {
         self.statusCode = statusCode
         self.headers = headers
         self.body = body
         self.delaySeconds = delaySeconds
         self.error = error
+        self.streamErrorAfterHeaders = streamErrorAfterHeaders
     }
 }
 
@@ -103,6 +106,43 @@ private final class SendableClockBox: @unchecked Sendable {
         set {
             lock.lock()
             _nowMs = newValue
+            lock.unlock()
+        }
+    }
+}
+
+private final class SendableIntCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var count: Int = 0
+
+    @discardableResult
+    func increment() -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        count += 1
+        return count
+    }
+
+    var value: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return count
+    }
+}
+
+private final class SendableTimeBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var _time: TimeInterval?
+
+    var time: TimeInterval? {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return _time
+        }
+        set {
+            lock.lock()
+            _time = newValue
             lock.unlock()
         }
     }
@@ -188,7 +228,30 @@ private final class MockURLProtocol: URLProtocol {
             if !stub.body.isEmpty {
                 self.client?.urlProtocol(self, didLoad: stub.body)
             }
-            self.client?.urlProtocolDidFinishLoading(self)
+            if let streamErr = stub.streamErrorAfterHeaders {
+                let failWork = DispatchWorkItem { [weak self] in
+                    guard let self else { return }
+                    self.instanceLock.lock()
+                    let isCancelledNow = self.cancelled
+                    self.scheduledWork = nil
+                    self.instanceLock.unlock()
+                    guard !isCancelledNow else { return }
+                    self.client?.urlProtocol(self, didFailWithError: streamErr)
+                }
+                self.instanceLock.lock()
+                if self.cancelled {
+                    self.instanceLock.unlock()
+                    return
+                }
+                self.scheduledWork = failWork
+                self.instanceLock.unlock()
+                DispatchQueue.global(qos: .userInitiated).asyncAfter(
+                    deadline: .now() + 0.015,
+                    execute: failWork
+                )
+            } else {
+                self.client?.urlProtocolDidFinishLoading(self)
+            }
         }
 
         instanceLock.lock()
@@ -244,7 +307,11 @@ final class PlayerAndRacingTests: XCTestCase {
     private func makeTestEnvironment(
         isConnected: Bool = true,
         isMetered: Bool = false,
-        autoSkipDelayNs: UInt64 = 25_000_000
+        autoSkipDelayNs: UInt64 = 25_000_000,
+        scriptUrlTimeoutSec: Double = UserApiManager.scriptUrlTimeoutSec,
+        phaseBScriptUrlTimeoutSec: Double = UserApiManager.phaseBScriptUrlTimeoutSec,
+        streamProbeTimeoutSec: Double = UserApiManager.streamProbeTimeoutSec,
+        resolveTotalBudgetSec: TimeInterval = UserApiManager.resolveTotalBudgetSec
     ) async throws -> (
         tempDir: URL,
         session: URLSession,
@@ -289,7 +356,11 @@ final class PlayerAndRacingTests: XCTestCase {
             libraryStore: libraryStore,
             session: session,
             aggregator: aggregator,
-            networkAdvisor: advisor
+            networkAdvisor: advisor,
+            scriptUrlTimeoutSec: scriptUrlTimeoutSec,
+            phaseBScriptUrlTimeoutSec: phaseBScriptUrlTimeoutSec,
+            streamProbeTimeoutSec: streamProbeTimeoutSec,
+            resolveTotalBudgetSec: resolveTotalBudgetSec
         )
         let downloadManager = DownloadManager(
             libraryStore: libraryStore,
@@ -4681,5 +4752,1228 @@ final class PlayerAndRacingTests: XCTestCase {
         XCTAssertTrue(remoteRacePlayer.state.queue.isEmpty)
         XCTAssertFalse(remoteRacePlayer.state.isPlaying)
         XCTAssertFalse(remoteRacePlayer.state.isBuffering)
+    }
+
+    // MARK: - Weak-Network Racing, Probe Verdict & Dynamic Island Responsiveness
+
+    func testStreamProbeThreeStateVerdictAndWeakNetworkRacingFallback() async throws {
+        let timedOutErr = NSError(
+            domain: NSURLErrorDomain,
+            code: NSURLErrorTimedOut,
+            userInfo: [NSLocalizedDescriptionKey: "The request timed out."]
+        )
+        let preview30sFlac = Self.makePaddedFlacSample(
+            sampleRateHz: 44_100,
+            totalSamples: 1_323_000,
+            totalLength: 4_096
+        )
+
+        MockURLProtocol.configure { req in
+            let url = req.url?.absoluteString ?? ""
+            let method = req.httpMethod ?? "GET"
+            if url.contains("/probe-playable.mp3") {
+                return MockHttpStub(
+                    statusCode: 206,
+                    headers: ["Content-Type": "audio/mpeg", "Content-Range": "bytes 0-4095/4800000", "Content-Length": "4096"],
+                    body: Data(repeating: 0x11, count: 128)
+                )
+            }
+            if url.contains("/probe-timeout.mp3") {
+                return MockHttpStub(error: timedOutErr)
+            }
+            if url.contains("/probe-head-timeout.mp3") {
+                if method == "GET" {
+                    return MockHttpStub(statusCode: 416, headers: [:], body: Data())
+                }
+                return MockHttpStub(error: timedOutErr)
+            }
+            if url.contains("/probe-body-timeout.flac") {
+                return MockHttpStub(
+                    statusCode: 206,
+                    headers: ["Content-Type": "audio/flac", "Content-Range": "bytes 0-4095/28000000", "Content-Length": "4096"],
+                    body: Data([0x66, 0x4C, 0x61, 0x43]),
+                    streamErrorAfterHeaders: timedOutErr
+                )
+            }
+            if url.contains("/probe-body-timeout-preview") {
+                return MockHttpStub(
+                    statusCode: 206,
+                    headers: ["Content-Type": "audio/mpeg", "Content-Range": "bytes 0-4095/480000", "Content-Length": "4096"],
+                    body: Data([0x00, 0x00, 0x00, 0x18]),
+                    streamErrorAfterHeaders: timedOutErr
+                )
+            }
+            if url.contains("/probe-body-timeout-flac-preview") {
+                return MockHttpStub(
+                    statusCode: 206,
+                    headers: ["Content-Type": "audio/flac", "Content-Range": "bytes 0-4095/3500000", "Content-Length": "4096"],
+                    body: Data(preview30sFlac.prefix(42)),
+                    streamErrorAfterHeaders: timedOutErr
+                )
+            }
+            if url.contains("/probe-403.mp3") {
+                return MockHttpStub(statusCode: 403, headers: ["Content-Type": "text/plain"], body: Data("Forbidden".utf8))
+            }
+            if url.contains("/probe-html.mp3") {
+                return MockHttpStub(statusCode: 200, headers: ["Content-Type": "text/html"], body: Data("<html>denied</html>".utf8))
+            }
+            if url.contains("/probe-tiny200.mp3") {
+                return MockHttpStub(statusCode: 200, headers: ["Content-Type": "audio/mpeg", "Content-Length": "512"], body: Data(repeating: 0x22, count: 512))
+            }
+            if url.contains("/probe-preview30s.flac") {
+                return MockHttpStub(
+                    statusCode: 206,
+                    headers: ["Content-Type": "audio/flac", "Content-Range": "bytes 0-4095/480640", "Content-Length": "4096"],
+                    body: preview30sFlac
+                )
+            }
+            return MockHttpStub(statusCode: 404, body: Data())
+        }
+
+        let env = try await makeTestEnvironment()
+
+        // 1. Direct three-state StreamProbeVerdict assertions
+        let playableVerdict = await env.userApi.probePlayableAudioUrl("https://mock.probe.test/probe-playable.mp3", expectedDurationMs: 180_000)
+        XCTAssertEqual(playableVerdict, .playable)
+
+        let timeoutVerdict = await env.userApi.probePlayableAudioUrl("https://mock.probe.test/probe-timeout.mp3", expectedDurationMs: 180_000)
+        XCTAssertEqual(timeoutVerdict, .timedOut)
+
+        let headTimeoutVerdict = await env.userApi.probePlayableAudioUrl("https://mock.probe.test/probe-head-timeout.mp3", expectedDurationMs: 180_000)
+        XCTAssertEqual(headTimeoutVerdict, .timedOut)
+
+        let bodyTimeoutVerdict = await env.userApi.probePlayableAudioUrl("https://mock.probe.test/probe-body-timeout.flac", expectedDurationMs: 180_000)
+        XCTAssertEqual(bodyTimeoutVerdict, .timedOut)
+
+        let bodyTimeoutPreviewVerdict = await env.userApi.probePlayableAudioUrl("https://mock.probe.test/probe-body-timeout-preview", expectedDurationMs: 180_000)
+        XCTAssertEqual(bodyTimeoutPreviewVerdict, .rejected, "Small-byte preview stalling mid-body must be rejected, never timedOut")
+
+        let bodyTimeoutFlacPreviewVerdict = await env.userApi.probePlayableAudioUrl("https://mock.probe.test/probe-body-timeout-flac-preview", expectedDurationMs: 180_000)
+        XCTAssertEqual(bodyTimeoutFlacPreviewVerdict, .rejected, "30s FLAC STREAMINFO preview stalling mid-body must be rejected, never timedOut")
+
+        let forbiddenVerdict = await env.userApi.probePlayableAudioUrl("https://mock.probe.test/probe-403.mp3", expectedDurationMs: 180_000)
+        XCTAssertEqual(forbiddenVerdict, .rejected)
+
+        let htmlVerdict = await env.userApi.probePlayableAudioUrl("https://mock.probe.test/probe-html.mp3", expectedDurationMs: 180_000)
+        XCTAssertEqual(htmlVerdict, .rejected)
+
+        let tinyVerdict = await env.userApi.probePlayableAudioUrl("https://mock.probe.test/probe-tiny200.mp3", expectedDurationMs: 180_000)
+        XCTAssertEqual(tinyVerdict, .rejected)
+
+        let previewVerdict = await env.userApi.probePlayableAudioUrl("https://mock.probe.test/probe-preview30s.flac", expectedDurationMs: 180_000)
+        XCTAssertEqual(previewVerdict, .rejected)
+
+        // 2. Racing Case A: .playable beats .timedOutFallback without early cancellation
+        let sourceA = try await importAndWaitReady(
+            makeHttpScript(name: "ProbeTimeoutSourceA", requestUrlExpr: "'https://mock.raceprobe.test/src-a'"),
+            into: env.userApi
+        )
+        let sourceB = try await importAndWaitReady(
+            makeHttpScript(name: "ProbePlayableSourceB", requestUrlExpr: "'https://mock.raceprobe.test/src-b'"),
+            into: env.userApi
+        )
+
+        MockURLProtocol.configure { req in
+            let url = req.url?.absoluteString ?? ""
+            if url.contains("/src-a") {
+                return MockHttpStub(statusCode: 200, body: Data(#"{"url":"https://mock.raceprobe.test/a-timeout.mp3"}"#.utf8), delaySeconds: 0.01)
+            }
+            if url.contains("/src-b") {
+                return MockHttpStub(statusCode: 200, body: Data(#"{"url":"https://mock.raceprobe.test/b-ok.mp3"}"#.utf8), delaySeconds: 0.08)
+            }
+            if url.contains("/a-timeout.mp3") {
+                return MockHttpStub(error: timedOutErr)
+            }
+            if url.contains("/b-ok.mp3") {
+                return MockHttpStub(
+                    statusCode: 206,
+                    headers: ["Content-Type": "audio/mpeg", "Content-Range": "bytes 0-4095/4800000", "Content-Length": "4096"],
+                    body: Data(repeating: 0x33, count: 128)
+                )
+            }
+            return MockHttpStub(statusCode: 404, body: Data())
+        }
+
+        let track = makeTrack(101)
+        let playableWin = try await env.userApi.resolveStream(
+            track: track,
+            preferredQuality: .q320k,
+            allowCrossPlatformFallback: false
+        ).get()
+        XCTAssertEqual(playableWin.sourceId, sourceB.id)
+        XCTAssertEqual(playableWin.url, "https://mock.raceprobe.test/b-ok.mp3")
+        XCTAssertFalse(playableWin.isUnverifiedProbeFallback)
+
+        // 3. Racing Case B: .timedOutFallback wins when no .playable candidate arrives
+        env.userApi.clearCooldowns(forSourceId: sourceA.id)
+        env.userApi.clearCooldowns(forSourceId: sourceB.id)
+        MockURLProtocol.configure { req in
+            let url = req.url?.absoluteString ?? ""
+            if url.contains("/src-a") {
+                return MockHttpStub(statusCode: 200, body: Data(#"{"url":"https://mock.raceprobe.test/a-timeout.mp3"}"#.utf8), delaySeconds: 0.01)
+            }
+            if url.contains("/src-b") {
+                return MockHttpStub(statusCode: 200, body: Data(#"{"url":"https://mock.raceprobe.test/b-403.mp3"}"#.utf8), delaySeconds: 0.02)
+            }
+            if url.contains("/a-timeout.mp3") {
+                return MockHttpStub(error: timedOutErr)
+            }
+            if url.contains("/b-403.mp3") {
+                return MockHttpStub(statusCode: 403, headers: ["Content-Type": "text/plain"], body: Data())
+            }
+            return MockHttpStub(statusCode: 404, body: Data())
+        }
+
+        let fallbackWin = try await env.userApi.resolveStream(
+            track: track,
+            preferredQuality: .q320k,
+            allowCrossPlatformFallback: false
+        ).get()
+        XCTAssertEqual(fallbackWin.sourceId, sourceA.id)
+        XCTAssertEqual(fallbackWin.url, "https://mock.raceprobe.test/a-timeout.mp3")
+        XCTAssertTrue(fallbackWin.isUnverifiedProbeFallback)
+
+        // 4. Racing Case C: .rejected (403 / HTML / 30s VIP preview / mid-body-timeout preview) NEVER enters timedOutFallback
+        env.userApi.clearCooldowns(forSourceId: sourceA.id)
+        env.userApi.clearCooldowns(forSourceId: sourceB.id)
+        MockURLProtocol.configure { req in
+            let url = req.url?.absoluteString ?? ""
+            if url.contains("/src-a") {
+                return MockHttpStub(statusCode: 200, body: Data(#"{"url":"https://mock.raceprobe.test/a-preview-body-timeout.flac"}"#.utf8))
+            }
+            if url.contains("/src-b") {
+                return MockHttpStub(statusCode: 200, body: Data(#"{"url":"https://mock.raceprobe.test/b-html.mp3"}"#.utf8))
+            }
+            if url.contains("/a-preview-body-timeout.flac") {
+                return MockHttpStub(
+                    statusCode: 206,
+                    headers: ["Content-Type": "audio/flac", "Content-Range": "bytes 0-4095/3500000", "Content-Length": "4096"],
+                    body: Data(preview30sFlac.prefix(42)),
+                    streamErrorAfterHeaders: timedOutErr
+                )
+            }
+            if url.contains("/b-html.mp3") {
+                return MockHttpStub(statusCode: 200, headers: ["Content-Type": "text/html"], body: Data("<html>blocked</html>".utf8))
+            }
+            return MockHttpStub(statusCode: 404, body: Data())
+        }
+
+        let rejectedRes = await env.userApi.resolveStream(
+            track: track,
+            preferredQuality: .q320k,
+            allowCrossPlatformFallback: false
+        )
+        switch rejectedRes {
+        case .success(let unexpected):
+            XCTFail("Rejected preview/HTML URL must never win racing, got \(unexpected.url)")
+        case .failure(let err):
+            let isWeakTimeout = (err as? LxRuntimeError)?.isWeakNetworkTimeout == true
+            XCTAssertFalse(isWeakTimeout, "Explicit probe rejections must not be classified as weak-network timeout")
+        }
+    }
+
+    func testPhaseATimeoutDoesNotPruneSourceAndPhaseBSerialRetryRecoversBeforeDynamicSearch() async throws {
+        // Part 1: Real Phase A script timeout enters short cooldown without pruning, and Early Phase B
+        // (with longer phaseBScriptUrlTimeoutSec) recovers original track BEFORE dynamic search runs.
+        let attemptCountA = SendableIntCounter()
+        MockURLProtocol.configure { req in
+            let url = req.url?.absoluteString ?? ""
+            if url.contains("/phaseb-src-a") {
+                let n = attemptCountA.increment()
+                let body = Data(#"{"url":"https://mock.phaseb.test/recovered-a.mp3"}"#.utf8)
+                // Attempt 1 (Phase A, 0.35s timeout): 0.85s triggers real LxJsRuntime timeout
+                // Attempt 2 (Phase B, 1.50s timeout): 0.50s exceeds Phase A but succeeds in Phase B
+                let delay: TimeInterval = (n == 1) ? 0.85 : 0.50
+                return MockHttpStub(statusCode: 200, body: body, delaySeconds: delay)
+            }
+            if url.contains("/recovered-a.mp3") {
+                return MockHttpStub(
+                    statusCode: 206,
+                    headers: ["Content-Type": "audio/mpeg", "Content-Range": "bytes 0-4095/4800000", "Content-Length": "4096"],
+                    body: Data(repeating: 0x44, count: 128)
+                )
+            }
+            return MockHttpStub(statusCode: 404, body: Data())
+        }
+
+        let env = try await makeTestEnvironment(
+            scriptUrlTimeoutSec: 0.35,
+            phaseBScriptUrlTimeoutSec: 1.50,
+            streamProbeTimeoutSec: 1.20,
+            resolveTotalBudgetSec: 10.0
+        )
+        let singleTierScriptA = """
+        /**
+         * @name PhaseBRecoverA
+         * @version 1.0.0
+         * @author TestSuite
+         */
+        const { EVENT_NAMES, on, send, request } = globalThis.lx
+        on(EVENT_NAMES.request, ({ action }) => {
+          if (action !== 'musicUrl') return Promise.reject(new Error('unsupported'))
+          return new Promise((resolve, reject) => {
+            request('https://mock.phaseb.test/phaseb-src-a', { method: 'get', timeout: 5000 }, (err, resp, body) => {
+              if (err) return reject(err)
+              if (resp && resp.statusCode === 200 && body && body.url) return resolve(body.url)
+              reject(new Error('failed'))
+            })
+          })
+        })
+        send(EVENT_NAMES.inited, {
+          status: true,
+          sources: { wy: { type: 'music', actions: ['musicUrl'], qualitys: ['128k'] } }
+        })
+        """
+        let sourceA = try await importAndWaitReady(singleTierScriptA, into: env.userApi)
+
+        let track = makeTrack(201)
+        let recovered = try await env.userApi.resolveStream(
+            track: track,
+            preferredQuality: .q128k,
+            allowCrossPlatformFallback: true
+        ).get()
+        XCTAssertEqual(recovered.sourceId, sourceA.id)
+        XCTAssertEqual(recovered.url, "https://mock.phaseb.test/recovered-a.mp3")
+        XCTAssertEqual(attemptCountA.value, 2, "Source A must be retried in Phase B after Phase A timeout")
+        XCTAssertFalse(
+            MockURLProtocol.requestedURLs.contains { url in
+                url.contains("music.163.com") || url.contains("u.y.qq.com") || url.contains("kuwo.cn") || url.contains("kugou.com")
+            },
+            "Early Phase B retry on original track must execute BEFORE spending budget on dynamic cross-platform search"
+        )
+
+        // Part 2: Phase B retries cooling sources serially (waveSize == 1) with zero overlap
+        let timedOutErr = NSError(
+            domain: NSURLErrorDomain,
+            code: NSURLErrorTimedOut,
+            userInfo: [NSLocalizedDescriptionKey: "The request timed out."]
+        )
+        let s0Count = SendableIntCounter()
+        let s1Count = SendableIntCounter()
+        let s0PhaseBStart = SendableTimeBox()
+        let s1PhaseBStart = SendableTimeBox()
+
+        MockURLProtocol.configure { req in
+            let url = req.url?.absoluteString ?? ""
+            if url.contains("/serial-s0") {
+                let n = s0Count.increment()
+                if n == 1 {
+                    return MockHttpStub(error: timedOutErr)
+                }
+                s0PhaseBStart.time = ProcessInfo.processInfo.systemUptime
+                return MockHttpStub(delaySeconds: 0.18, error: timedOutErr)
+            }
+            if url.contains("/serial-s1") {
+                let n = s1Count.increment()
+                if n == 1 {
+                    return MockHttpStub(error: timedOutErr)
+                }
+                s1PhaseBStart.time = ProcessInfo.processInfo.systemUptime
+                return MockHttpStub(statusCode: 200, body: Data(#"{"url":"https://mock.serial.test/s1-ok.mp3"}"#.utf8))
+            }
+            if url.contains("/s1-ok.mp3") {
+                return MockHttpStub(
+                    statusCode: 206,
+                    headers: ["Content-Type": "audio/mpeg", "Content-Range": "bytes 0-4095/4800000", "Content-Length": "4096"],
+                    body: Data(repeating: 0x55, count: 128)
+                )
+            }
+            return MockHttpStub(statusCode: 404, body: Data())
+        }
+
+        let serialEnv = try await makeTestEnvironment(
+            scriptUrlTimeoutSec: 1.0,
+            phaseBScriptUrlTimeoutSec: 2.0,
+            streamProbeTimeoutSec: 1.0,
+            resolveTotalBudgetSec: 10.0
+        )
+        let makeSingleWyScript: (String, String) -> String = { name, url in
+            """
+            /**
+             * @name \(name)
+             * @version 1.0.0
+             * @author TestSuite
+             */
+            const { EVENT_NAMES, on, send, request } = globalThis.lx
+            on(EVENT_NAMES.request, ({ action }) => {
+              if (action !== 'musicUrl') return Promise.reject(new Error('unsupported'))
+              return new Promise((resolve, reject) => {
+                request('\(url)', { method: 'get', timeout: 5000 }, (err, resp, body) => {
+                  if (err) return reject(err)
+                  if (resp && resp.statusCode === 200 && body && body.url) return resolve(body.url)
+                  reject(new Error('failed'))
+                })
+              })
+            })
+            send(EVENT_NAMES.inited, {
+              status: true,
+              sources: { wy: { type: 'music', actions: ['musicUrl'], qualitys: ['128k'] } }
+            })
+            """
+        }
+        _ = try await importAndWaitReady(makeSingleWyScript("SerialPhaseB0", "https://mock.serial.test/serial-s0"), into: serialEnv.userApi)
+        let serialS1 = try await importAndWaitReady(makeSingleWyScript("SerialPhaseB1", "https://mock.serial.test/serial-s1"), into: serialEnv.userApi)
+
+        let serialWin = try await serialEnv.userApi.resolveStream(
+            track: makeTrack(202),
+            preferredQuality: .q128k,
+            allowCrossPlatformFallback: false
+        ).get()
+        XCTAssertEqual(serialWin.sourceId, serialS1.id)
+        XCTAssertEqual(s0Count.value, 2)
+        XCTAssertEqual(s1Count.value, 2)
+        if let t0 = s0PhaseBStart.time, let t1 = s1PhaseBStart.time {
+            XCTAssertGreaterThanOrEqual(t1 - t0, 0.12, "Phase B must execute cooling sources serially (waveSize == 1)")
+        } else {
+            XCTFail("Expected both Phase B timestamps to be recorded")
+        }
+    }
+
+    @MainActor
+    func testAllTimeoutResolveReturnsWeakNetworkTimeoutAndPreventsAutoSkip() async throws {
+        let timedOutErr = NSError(
+            domain: NSURLErrorDomain,
+            code: NSURLErrorTimedOut,
+            userInfo: [NSLocalizedDescriptionKey: "The request timed out."]
+        )
+        let timeoutMode = SendableOnlineFlag(true)
+
+        MockURLProtocol.configure { req in
+            let url = req.url?.absoluteString ?? ""
+            if url.contains("/weak-api") {
+                if timeoutMode.isOnline {
+                    return MockHttpStub(error: timedOutErr)
+                }
+                return MockHttpStub(statusCode: 200, body: Data(#"{"error":"无版权"}"#.utf8))
+            }
+            return MockHttpStub(error: timedOutErr)
+        }
+
+        let env = try await makeTestEnvironment(
+            isConnected: true,
+            autoSkipDelayNs: 20_000_000,
+            scriptUrlTimeoutSec: 1.0,
+            phaseBScriptUrlTimeoutSec: 1.5,
+            streamProbeTimeoutSec: 1.0,
+            resolveTotalBudgetSec: 6.0
+        )
+        let player = env.player
+        defer { player.clearQueue() }
+
+        let singleTierScript = """
+        /**
+         * @name WeakNetSource
+         * @version 1.0.0
+         * @author TestSuite
+         */
+        const { EVENT_NAMES, on, send, request } = globalThis.lx
+        on(EVENT_NAMES.request, ({ action }) => {
+          if (action !== 'musicUrl') return Promise.reject(new Error('unsupported'))
+          return new Promise((resolve, reject) => {
+            request('https://mock.weaknet.test/weak-api', { method: 'get', timeout: 5000 }, (err, resp, body) => {
+              if (err) return reject(err)
+              if (resp && resp.statusCode === 200 && body && body.url) return resolve(body.url)
+              reject(new Error((body && body.error) || 'failed'))
+            })
+          })
+        })
+        send(EVENT_NAMES.inited, {
+          status: true,
+          sources: { wy: { type: 'music', actions: ['musicUrl'], qualitys: ['128k'] } }
+        })
+        """
+        let weakSource = try await importAndWaitReady(singleTierScript, into: env.userApi)
+
+        let tracks = [makeTrack(0), makeTrack(1), makeTrack(2)]
+
+        // 1. Direct resolveStream produces LxRuntimeError.weakNetworkTimeout
+        let directRes = await env.userApi.resolveStream(
+            track: tracks[0],
+            preferredQuality: .q128k,
+            allowCrossPlatformFallback: false
+        )
+        switch directRes {
+        case .success:
+            XCTFail("Expected weak-network timeout failure")
+        case .failure(let error):
+            XCTAssertTrue((error as? LxRuntimeError)?.isWeakNetworkTimeout == true)
+            XCTAssertEqual(error.localizedDescription, "网络信号较弱，解析《Track 0》超时，点击播放重试")
+        }
+
+        // 2. PlayerController must NOT auto-skip on weak-network timeout and must preserve friendly retry prompt
+        env.userApi.clearCooldowns(forSourceId: weakSource.id)
+        var events: [PlayerUiEvent] = []
+        let bag = player.events.sink { events.append($0) }
+        defer { bag.cancel() }
+
+        env.settingsStore.update { $0.autoFallbackSource = false }
+        player.playTracks(tracks, startIndex: 0)
+
+        let sawWeakTimeoutToast = await waitUntilOnMain(timeoutSeconds: 6.0) {
+            !player.state.isBuffering &&
+                events.contains { $0.message == "网络信号较弱，解析《Track 0》超时，点击播放重试" }
+        }
+        XCTAssertTrue(sawWeakTimeoutToast)
+        try? await Task.sleep(nanoseconds: 150_000_000)
+        XCTAssertEqual(player.state.currentIndex, 0, "Weak-network timeout must never auto-skip to next track")
+        XCTAssertFalse(player.state.isPlaying)
+        XCTAssertFalse(player.state.isBuffering)
+        XCTAssertFalse(events.contains { $0.message.contains("已自动跳至下一首") })
+        XCTAssertEqual(player.effectiveNowPlayingPlaybackRate, 0.0)
+
+        // 3. Contrast: explicit copyright/resource miss MUST still auto-skip cleanly
+        env.userApi.clearCooldowns(forSourceId: weakSource.id)
+        events.removeAll()
+        timeoutMode.isOnline = false
+        player.playTracks([tracks[0], tracks[1]], startIndex: 0)
+        let didAutoSkipOnExplicitMiss = await waitUntilOnMain(timeoutSeconds: 8.0) {
+            player.state.currentIndex == 1 &&
+                events.contains { $0.message == "《Track 0》暂无可用音源，已自动跳至下一首" }
+        }
+        XCTAssertTrue(didAutoSkipOnExplicitMiss, "Explicit resource miss must preserve auto-skip behavior")
+    }
+
+    @MainActor
+    func testRemotePlayCommandDuringAutoSkipCountdownCancelsCountdownAndKeepsNowPlayingResponsiveWhileResolving() async throws {
+        let shouldSucceed = SendableOnlineFlag(false)
+        let slowDelay = SendableOnlineFlag(false)
+
+        MockURLProtocol.configure { req in
+            let url = req.url?.absoluteString ?? ""
+            if url.contains("/remote-play-api") {
+                if !shouldSucceed.isOnline {
+                    return MockHttpStub(statusCode: 200, body: Data(#"{"error":"无版权"}"#.utf8))
+                }
+                let delay: TimeInterval = slowDelay.isOnline ? 2.0 : 0.35
+                return MockHttpStub(
+                    statusCode: 200,
+                    body: Data(#"{"url":"https://mock.remoteplay.test/ok.mp3"}"#.utf8),
+                    delaySeconds: delay
+                )
+            }
+            if url.contains("/ok.mp3") {
+                return MockHttpStub(
+                    statusCode: 206,
+                    headers: ["Content-Type": "audio/mpeg", "Content-Range": "bytes 0-4095/4800000", "Content-Length": "4096"],
+                    body: Data(repeating: 0x66, count: 128)
+                )
+            }
+            return MockHttpStub(statusCode: 404, body: Data())
+        }
+
+        // Long 3s auto-skip delay so we deterministically tap remote Play during the pending countdown
+        let env = try await makeTestEnvironment(isConnected: true, autoSkipDelayNs: 3_000_000_000)
+        let player = env.player
+        defer { player.clearQueue() }
+        env.settingsStore.update { $0.autoFallbackSource = false }
+
+        let source = try await importAndWaitReady(
+            makeHttpScript(name: "RemotePlaySource", requestUrlExpr: "'https://mock.remoteplay.test/remote-play-api'"),
+            into: env.userApi
+        )
+
+        var events: [PlayerUiEvent] = []
+        let bag = player.events.sink { events.append($0) }
+        defer { bag.cancel() }
+
+        let tracks = [makeTrack(0), makeTrack(1)]
+        player.playTracks(tracks, startIndex: 0)
+
+        let enteredCountdown = await waitUntilOnMain(timeoutSeconds: 6.0) {
+            !player.state.isBuffering &&
+                !player.state.isPlaying &&
+                events.contains { $0.message == "《Track 0》暂无可用音源，已自动跳至下一首" }
+        }
+        XCTAssertTrue(enteredCountdown)
+        XCTAssertEqual(player.state.currentIndex, 0)
+        XCTAssertEqual(player.effectiveNowPlayingPlaybackRate, 0.0)
+
+        // User taps Play on Dynamic Island / Lock Screen during the auto-skip countdown
+        shouldSucceed.isOnline = true
+        player.handleRemotePlayCommand()
+
+        // Must immediately cancel countdown, start retrying track 0, and keep Now Playing rate == 1.0 while resolving
+        XCTAssertEqual(player.state.currentIndex, 0)
+        XCTAssertTrue(player.state.isBuffering, "handleRemotePlayCommand must NOT swallow tap during auto-skip countdown")
+        XCTAssertEqual(player.effectiveNowPlayingPlaybackRate, 1.0, "Now Playing playback rate must remain 1.0 while resolving for active Dynamic Island responsiveness")
+
+        // A duplicate Play command while already resolving must NOT cancel/pause resolution
+        player.handleRemotePlayCommand()
+        XCTAssertTrue(player.state.isBuffering)
+
+        let retriedSucceeded = await waitUntilOnMain(timeoutSeconds: 6.0) {
+            player.state.activeStreamSourceId == source.id &&
+                player.state.activeProviderName == source.name
+        }
+        XCTAssertTrue(retriedSucceeded)
+        XCTAssertEqual(player.state.currentIndex, 0, "Retried track 0 must stay active without auto-skipping to track 1")
+
+        // Pausing while resolving must immediately drop Now Playing playback rate back to 0.0
+        slowDelay.isOnline = true
+        player.selectQueueIndex(1)
+        XCTAssertEqual(player.state.currentIndex, 1)
+        XCTAssertTrue(player.state.isBuffering)
+        XCTAssertEqual(player.effectiveNowPlayingPlaybackRate, 1.0)
+
+        player.pause()
+        XCTAssertFalse(player.state.isBuffering)
+        XCTAssertFalse(player.state.isPlaying)
+        XCTAssertEqual(player.effectiveNowPlayingPlaybackRate, 0.0, "Pausing during resolve must immediately reset Now Playing playback rate to 0.0")
+    }
+
+    func testWaveTimeoutWatchdogPreventsSlowLosingProbeFromStallingTimedOutFallback() async throws {
+        let timedOutErr = NSError(
+            domain: NSURLErrorDomain,
+            code: NSURLErrorTimedOut,
+            userInfo: [NSLocalizedDescriptionKey: "The request timed out."]
+        )
+
+        MockURLProtocol.configure { req in
+            let url = req.url?.absoluteString ?? ""
+            if url.contains("/wd-src-a") {
+                return MockHttpStub(statusCode: 200, body: Data(#"{"url":"https://mock.watchdog.test/a-timeout.mp3"}"#.utf8), delaySeconds: 0.01)
+            }
+            if url.contains("/wd-src-b") {
+                return MockHttpStub(statusCode: 200, body: Data(#"{"url":"https://mock.watchdog.test/b-hung-probe.mp3"}"#.utf8), delaySeconds: 0.01)
+            }
+            if url.contains("/a-timeout.mp3") {
+                return MockHttpStub(error: timedOutErr)
+            }
+            if url.contains("/b-hung-probe.mp3") {
+                // Deliberately hangs well past waveTimeoutSec (1.0s) and streamProbeTimeoutSec (4.0s)
+                return MockHttpStub(
+                    statusCode: 206,
+                    headers: ["Content-Type": "audio/mpeg", "Content-Range": "bytes 0-4095/4800000", "Content-Length": "4096"],
+                    body: Data(repeating: 0x11, count: 128),
+                    delaySeconds: 6.0
+                )
+            }
+            return MockHttpStub(statusCode: 404, body: Data())
+        }
+
+        // resolveTotalBudgetSec = 1.0s clamps waveTimeoutSec to ~1.0s while streamProbeTimeoutSec = 4.0s
+        // so the raceFirstValid waveTimeout watchdog (not probeSession) deterministically cuts off the hung probe.
+        let env = try await makeTestEnvironment(
+            scriptUrlTimeoutSec: 0.35,
+            phaseBScriptUrlTimeoutSec: 0.80,
+            streamProbeTimeoutSec: 4.0,
+            resolveTotalBudgetSec: 1.0
+        )
+        let sourceA = try await importAndWaitReady(
+            makeHttpScript(name: "WatchdogFallbackA", requestUrlExpr: "'https://mock.watchdog.test/wd-src-a'"),
+            into: env.userApi
+        )
+        _ = try await importAndWaitReady(
+            makeHttpScript(name: "WatchdogHungProbeB", requestUrlExpr: "'https://mock.watchdog.test/wd-src-b'"),
+            into: env.userApi
+        )
+
+        let started = Date()
+        let resolved = try await env.userApi.resolveStream(
+            track: makeTrack(301),
+            preferredQuality: .q320k,
+            allowCrossPlatformFallback: false
+        ).get()
+        let elapsed = Date().timeIntervalSince(started)
+
+        XCTAssertEqual(resolved.sourceId, sourceA.id)
+        XCTAssertEqual(resolved.url, "https://mock.watchdog.test/a-timeout.mp3")
+        XCTAssertTrue(resolved.isUnverifiedProbeFallback)
+        XCTAssertLessThan(elapsed, 2.2, "Wave-timeout watchdog must return timedOutFallback promptly without waiting for hung losing probe")
+
+        let cancelledHungProbe = await waitUntil(timeoutSeconds: 2.0) {
+            MockURLProtocol.cancelledURLs.contains { $0.contains("/b-hung-probe.mp3") }
+        }
+        XCTAssertTrue(cancelledHungProbe, "Wave-timeout watchdog must cancel hung losing probe task")
+    }
+
+    func testPreferredSourceAndStrictSourceLockTimeoutHandlingParity() async throws {
+        let timedOutErr = NSError(
+            domain: NSURLErrorDomain,
+            code: NSURLErrorTimedOut,
+            userInfo: [NSLocalizedDescriptionKey: "The request timed out."]
+        )
+
+        // Part A: preferredSourceId != nil, strictSourceLock = false
+        // Timing out on FLAC must immediately break out of preferredSource's quality chain after 1 attempt
+        // and hand off to healthy backup otherSources without hammering 320k / 128k.
+        let prefTiersLogged = SendableStringLog()
+        MockURLProtocol.configure { req in
+            let url = req.url?.absoluteString ?? ""
+            if url.contains("/pref-slow") {
+                if let range = url.range(of: "t=") {
+                    prefTiersLogged.append(String(url[range.upperBound...]))
+                }
+                return MockHttpStub(error: timedOutErr)
+            }
+            if url.contains("/backup-fast") {
+                return MockHttpStub(statusCode: 200, body: Data(#"{"url":"https://mock.preflock.test/backup-flac.flac"}"#.utf8))
+            }
+            if url.contains("/backup-flac.flac") {
+                return MockHttpStub(
+                    statusCode: 206,
+                    headers: ["Content-Type": "audio/flac", "Content-Range": "bytes 0-4095/28000000", "Content-Length": "4096"],
+                    body: Data(repeating: 0x22, count: 128)
+                )
+            }
+            return MockHttpStub(statusCode: 404, body: Data())
+        }
+
+        let env = try await makeTestEnvironment(
+            scriptUrlTimeoutSec: 1.0,
+            phaseBScriptUrlTimeoutSec: 1.8,
+            streamProbeTimeoutSec: 1.0,
+            resolveTotalBudgetSec: 10.0
+        )
+        let prefSource = try await importAndWaitReady(
+            makeHttpScript(name: "PreferredSlowSource", requestUrlExpr: "'https://mock.preflock.test/pref-slow?t=' + info.type"),
+            into: env.userApi
+        )
+        let backupSource = try await importAndWaitReady(
+            makeHttpScript(name: "BackupFastSource", requestUrlExpr: "'https://mock.preflock.test/backup-fast?t=' + info.type"),
+            into: env.userApi
+        )
+
+        let handoffWin = try await env.userApi.resolveStream(
+            track: makeTrack(401),
+            preferredQuality: .flac,
+            allowCrossPlatformFallback: false,
+            preferredSourceId: prefSource.id,
+            strictSourceLock: false
+        ).get()
+        XCTAssertEqual(handoffWin.sourceId, backupSource.id)
+        XCTAssertTrue(handoffWin.switchedSource)
+        XCTAssertEqual(handoffWin.quality, .flac)
+        XCTAssertEqual(
+            prefTiersLogged.values,
+            ["flac"],
+            "Non-strict preferredSource must break after 1 timeout attempt and hand off immediately to backup sources"
+        )
+
+        // Part B: strictSourceLock = true
+        // Timing out on FLAC must skip intermediate 320k tier and execute at most 1 relaxed phaseBScriptUrlTimeoutSec
+        // retry on 128k, succeeding if that retry responds within the relaxed budget.
+        let lockedTiersLogged = SendableStringLog()
+        MockURLProtocol.configure { req in
+            let url = req.url?.absoluteString ?? ""
+            if url.contains("/strict-locked") {
+                let tier = url.range(of: "t=").map { String(url[$0.upperBound...]) } ?? ""
+                lockedTiersLogged.append(tier)
+                if tier == "flac" {
+                    // Exceeds Phase A 0.35s timeout -> triggers real LxJsRuntime timeout
+                    return MockHttpStub(
+                        statusCode: 200,
+                        body: Data(#"{"url":"https://mock.strictlock.test/never-flac.flac"}"#.utf8),
+                        delaySeconds: 0.85
+                    )
+                }
+                // Exceeds Phase A 0.35s, succeeds within relaxed phaseBScriptUrlTimeoutSec (1.50s)
+                return MockHttpStub(
+                    statusCode: 200,
+                    body: Data(#"{"url":"https://mock.strictlock.test/locked-128k.mp3"}"#.utf8),
+                    delaySeconds: 0.50
+                )
+            }
+            if url.contains("/locked-128k.mp3") {
+                return MockHttpStub(
+                    statusCode: 206,
+                    headers: ["Content-Type": "audio/mpeg", "Content-Range": "bytes 0-4095/4800000", "Content-Length": "4096"],
+                    body: Data(repeating: 0x33, count: 128)
+                )
+            }
+            return MockHttpStub(statusCode: 404, body: Data())
+        }
+
+        let strictEnv = try await makeTestEnvironment(
+            scriptUrlTimeoutSec: 0.35,
+            phaseBScriptUrlTimeoutSec: 1.50,
+            streamProbeTimeoutSec: 1.20,
+            resolveTotalBudgetSec: 10.0
+        )
+        let lockedSource = try await importAndWaitReady(
+            makeHttpScript(name: "StrictLockedSource", requestUrlExpr: "'https://mock.strictlock.test/strict-locked?t=' + info.type"),
+            into: strictEnv.userApi
+        )
+
+        let strictWin = try await strictEnv.userApi.resolveStream(
+            track: makeTrack(402),
+            preferredQuality: .flac,
+            allowCrossPlatformFallback: false,
+            preferredSourceId: lockedSource.id,
+            strictSourceLock: true
+        ).get()
+        XCTAssertEqual(strictWin.sourceId, lockedSource.id)
+        XCTAssertEqual(strictWin.quality, .q128k)
+        XCTAssertEqual(strictWin.url, "https://mock.strictlock.test/locked-128k.mp3")
+        XCTAssertEqual(
+            lockedTiersLogged.values,
+            ["flac", "128k"],
+            "strictSourceLock must skip intermediate 320k tier and perform 1 relaxed retry on 128k"
+        )
+
+        // Part B2: When strictSourceLock relaxed 128k retry also times out, fail cleanly after at most 1 retry
+        let capTiersLogged = SendableStringLog()
+        MockURLProtocol.configure { req in
+            let url = req.url?.absoluteString ?? ""
+            if url.contains("/strict-locked") {
+                let tier = url.range(of: "t=").map { String(url[$0.upperBound...]) } ?? ""
+                capTiersLogged.append(tier)
+                return MockHttpStub(error: timedOutErr)
+            }
+            return MockHttpStub(statusCode: 404, body: Data())
+        }
+        strictEnv.userApi.clearCooldowns(forSourceId: lockedSource.id)
+
+        let strictFail = await strictEnv.userApi.resolveStream(
+            track: makeTrack(403),
+            preferredQuality: .flac,
+            allowCrossPlatformFallback: false,
+            preferredSourceId: lockedSource.id,
+            strictSourceLock: true
+        )
+        if case .success(let unexpected) = strictFail {
+            XCTFail("Expected strictSourceLock failure when both Phase A and relaxed retry time out, got \(unexpected.url)")
+        }
+        XCTAssertEqual(
+            capTiersLogged.values,
+            ["flac", "128k"],
+            "strictSourceLock must execute at most 1 relaxed retry after Phase A timeout"
+        )
+    }
+
+    func testResolveWideTimedOutFallbackDoesNotShortCircuitHealthyWaveOrLowerTier() async throws {
+        let timedOutErr = NSError(
+            domain: NSURLErrorDomain,
+            code: NSURLErrorTimedOut,
+            userInfo: [NSLocalizedDescriptionKey: "The request timed out."]
+        )
+
+        // Subtest A: Multi-wave regression (exact real-device Cloudflare 522 bug)
+        // Metered waveSize = 2: Wave 0 = [P0, P1] both hit probe .timedOut; Wave 1 = [P2] returns .playable.
+        // Wave 0 probe timeouts MUST NOT short-circuit Wave 1!
+        MockURLProtocol.configure { req in
+            let url = req.url?.absoluteString ?? ""
+            if url.contains("/mw-p0") {
+                return MockHttpStub(statusCode: 200, body: Data(#"{"url":"https://mock.multiwave.test/cf522-0.flac"}"#.utf8))
+            }
+            if url.contains("/mw-p1") {
+                return MockHttpStub(statusCode: 200, body: Data(#"{"url":"https://mock.multiwave.test/cf522-1.flac"}"#.utf8))
+            }
+            if url.contains("/mw-p2") {
+                return MockHttpStub(statusCode: 200, body: Data(#"{"url":"https://mock.multiwave.test/healthy-2.flac"}"#.utf8))
+            }
+            if url.contains("/cf522-0.flac") || url.contains("/cf522-1.flac") {
+                return MockHttpStub(error: timedOutErr)
+            }
+            if url.contains("/healthy-2.flac") {
+                return MockHttpStub(
+                    statusCode: 206,
+                    headers: ["Content-Type": "audio/flac", "Content-Range": "bytes 0-4095/28000000", "Content-Length": "4096"],
+                    body: Data(repeating: 0x11, count: 128)
+                )
+            }
+            return MockHttpStub(statusCode: 404, body: Data())
+        }
+
+        let waveEnv = try await makeTestEnvironment(isConnected: true, isMetered: true)
+        _ = try await importAndWaitReady(
+            makeHttpScript(name: "Wave0Blackhole0", requestUrlExpr: "'https://mock.multiwave.test/mw-p0'"),
+            into: waveEnv.userApi
+        )
+        _ = try await importAndWaitReady(
+            makeHttpScript(name: "Wave0Blackhole1", requestUrlExpr: "'https://mock.multiwave.test/mw-p1'"),
+            into: waveEnv.userApi
+        )
+        let wave1Healthy2 = try await importAndWaitReady(
+            makeHttpScript(name: "Wave1Healthy2", requestUrlExpr: "'https://mock.multiwave.test/mw-p2'"),
+            into: waveEnv.userApi
+        )
+
+        let multiWaveWin = try await waveEnv.userApi.resolveStream(
+            track: makeTrack(501),
+            preferredQuality: .flac,
+            allowCrossPlatformFallback: false
+        ).get()
+        XCTAssertEqual(multiWaveWin.sourceId, wave1Healthy2.id, "Wave 0 probe timeouts must not short-circuit Wave 1 healthy source")
+        XCTAssertEqual(multiWaveWin.url, "https://mock.multiwave.test/healthy-2.flac")
+        XCTAssertFalse(multiWaveWin.isUnverifiedProbeFallback)
+        XCTAssertTrue(multiWaveWin.switchedSource)
+
+        // Subtest B: High-tier FLAC probe timeout must cool down that source in Phase A and allow lower-tier 128k .playable to win
+        let flacBlackholeAttempts = SendableIntCounter()
+        MockURLProtocol.configure { req in
+            let url = req.url?.absoluteString ?? ""
+            if url.contains("/lt-flac-blackhole") {
+                flacBlackholeAttempts.increment()
+                return MockHttpStub(statusCode: 200, body: Data(#"{"url":"https://mock.lowertier.test/cf522.flac"}"#.utf8))
+            }
+            if url.contains("/lt-128k-ok") {
+                return MockHttpStub(statusCode: 200, body: Data(#"{"url":"https://mock.lowertier.test/ok-128k.mp3"}"#.utf8))
+            }
+            if url.contains("/cf522.flac") {
+                return MockHttpStub(error: timedOutErr)
+            }
+            if url.contains("/ok-128k.mp3") {
+                return MockHttpStub(
+                    statusCode: 206,
+                    headers: ["Content-Type": "audio/mpeg", "Content-Range": "bytes 0-4095/4800000", "Content-Length": "4096"],
+                    body: Data(repeating: 0x22, count: 128)
+                )
+            }
+            return MockHttpStub(statusCode: 404, body: Data())
+        }
+
+        let tierEnv = try await makeTestEnvironment(isConnected: true, isMetered: false)
+        _ = try await importAndWaitReady(
+            makeHttpScript(name: "FlacBlackholeSource", requestUrlExpr: "'https://mock.lowertier.test/lt-flac-blackhole'"),
+            into: tierEnv.userApi
+        )
+        let only128kScript = """
+        /**
+         * @name Healthy128kSource
+         * @version 1.0.0
+         * @author TestSuite
+         */
+        const { EVENT_NAMES, on, send, request } = globalThis.lx
+        on(EVENT_NAMES.request, ({ action }) => {
+          if (action !== 'musicUrl') return Promise.reject(new Error('unsupported'))
+          return new Promise((resolve, reject) => {
+            request('https://mock.lowertier.test/lt-128k-ok', { method: 'get', timeout: 5000 }, (err, resp, body) => {
+              if (err) return reject(err)
+              if (resp && resp.statusCode === 200 && body && body.url) return resolve(body.url)
+              reject(new Error('failed'))
+            })
+          })
+        })
+        send(EVENT_NAMES.inited, {
+          status: true,
+          sources: { wy: { type: 'music', actions: ['musicUrl'], qualitys: ['128k'] } }
+        })
+        """
+        let healthy128kSource = try await importAndWaitReady(only128kScript, into: tierEnv.userApi)
+
+        let lowerTierWin = try await tierEnv.userApi.resolveStream(
+            track: makeTrack(502),
+            preferredQuality: .flac,
+            allowCrossPlatformFallback: false
+        ).get()
+        XCTAssertEqual(lowerTierWin.sourceId, healthy128kSource.id, "Lower quality tier playable source must beat upper-tier probe timeout")
+        XCTAssertEqual(lowerTierWin.quality, .q128k)
+        XCTAssertFalse(lowerTierWin.isUnverifiedProbeFallback)
+        XCTAssertEqual(flacBlackholeAttempts.value, 1, "Probe-timed-out source must enter 15s cooldown and not be re-probed on 320k/128k in Phase A")
+
+        // Subtest C: When ALL healthy sources across ALL waves return probe .timedOut, resolveStream returns global
+        // timedOutFallback (isUnverifiedProbeFallback == true) right after Phase A without dynamic search stall;
+        // and strictSourceLock with a probe-timeout URL skips redundant 8s 128k script retry.
+        MockURLProtocol.configure { req in
+            let url = req.url?.absoluteString ?? ""
+            if url.contains("/allto-s0") {
+                return MockHttpStub(statusCode: 200, body: Data(#"{"url":"https://mock.allto.test/s0-timeout.flac"}"#.utf8))
+            }
+            if url.contains("/allto-s1") {
+                return MockHttpStub(statusCode: 200, body: Data(#"{"url":"https://mock.allto.test/s1-timeout.flac"}"#.utf8))
+            }
+            if url.contains("/allto-s2") {
+                return MockHttpStub(statusCode: 200, body: Data(#"{"url":"https://mock.allto.test/s2-timeout.flac"}"#.utf8))
+            }
+            if url.contains("mock.allto.test/") {
+                return MockHttpStub(error: timedOutErr)
+            }
+            return MockHttpStub(statusCode: 404, body: Data())
+        }
+
+        let allToEnv = try await makeTestEnvironment(isConnected: true, isMetered: true)
+        let s0 = try await importAndWaitReady(
+            makeHttpScript(name: "AllTimeoutS0", requestUrlExpr: "'https://mock.allto.test/allto-s0?t=' + info.type"),
+            into: allToEnv.userApi
+        )
+        let s1 = try await importAndWaitReady(
+            makeHttpScript(name: "AllTimeoutS1", requestUrlExpr: "'https://mock.allto.test/allto-s1?t=' + info.type"),
+            into: allToEnv.userApi
+        )
+        _ = try await importAndWaitReady(
+            makeHttpScript(name: "AllTimeoutS2", requestUrlExpr: "'https://mock.allto.test/allto-s2?t=' + info.type"),
+            into: allToEnv.userApi
+        )
+
+        let globalFallback = try await allToEnv.userApi.resolveStream(
+            track: makeTrack(503),
+            preferredQuality: .flac,
+            allowCrossPlatformFallback: true
+        ).get()
+        XCTAssertTrue(globalFallback.sourceId == s0.id || globalFallback.sourceId == s1.id)
+        XCTAssertTrue(globalFallback.isUnverifiedProbeFallback)
+        XCTAssertFalse(
+            MockURLProtocol.requestedURLs.contains { url in
+                url.contains("music.163.com") || url.contains("u.y.qq.com") || url.contains("kuwo.cn") || url.contains("kugou.com")
+            },
+            "Global probe-timeout fallback after Phase A must return immediately without stalling on dynamic search"
+        )
+
+        // strictSourceLock probe-timeout verification: script succeeded -> probe timed out -> no redundant 128k retry
+        allToEnv.userApi.clearCooldowns(forSourceId: s0.id)
+        let strictTiers = SendableStringLog()
+        MockURLProtocol.configure { req in
+            let url = req.url?.absoluteString ?? ""
+            if url.contains("/allto-s0") {
+                if let range = url.range(of: "t=") {
+                    strictTiers.append(String(url[range.upperBound...]))
+                }
+                return MockHttpStub(statusCode: 200, body: Data(#"{"url":"https://mock.allto.test/s0-timeout.flac"}"#.utf8))
+            }
+            if url.contains("mock.allto.test/s0-timeout.flac") {
+                return MockHttpStub(error: timedOutErr)
+            }
+            return MockHttpStub(statusCode: 404, body: Data())
+        }
+
+        let strictProbeFallback = try await allToEnv.userApi.resolveStream(
+            track: makeTrack(504),
+            preferredQuality: .flac,
+            allowCrossPlatformFallback: false,
+            preferredSourceId: s0.id,
+            strictSourceLock: true
+        ).get()
+        XCTAssertEqual(strictProbeFallback.sourceId, s0.id)
+        XCTAssertTrue(strictProbeFallback.isUnverifiedProbeFallback)
+        XCTAssertEqual(
+            strictTiers.values,
+            ["flac"],
+            "strictSourceLock must not run a redundant 128k script retry once a probe-timeout fallback URL is already saved"
+        )
+    }
+
+    @MainActor
+    func testPlayerControllerExcludesUnverifiedProbeFallbackImmediatelyOnStartupFailure() async throws {
+        let timedOutErr = NSError(
+            domain: NSURLErrorDomain,
+            code: NSURLErrorTimedOut,
+            userInfo: [NSLocalizedDescriptionKey: "The request timed out."]
+        )
+        let dead522Attempts = SendableIntCounter()
+        let backupAttempts = SendableIntCounter()
+
+        MockURLProtocol.configure { req in
+            let url = req.url?.absoluteString ?? ""
+            if url.contains("/dead522-api") {
+                dead522Attempts.increment()
+                return MockHttpStub(statusCode: 200, body: Data(#"{"url":"https://mock.unverified.test/dead522.mp3"}"#.utf8))
+            }
+            if url.contains("/dead522.mp3") {
+                return MockHttpStub(error: timedOutErr)
+            }
+            if url.contains("/backup-recovery-api") {
+                let n = backupAttempts.increment()
+                if n == 1 {
+                    return MockHttpStub(statusCode: 200, body: Data(#"{"error":"无版权"}"#.utf8))
+                }
+                return MockHttpStub(statusCode: 200, body: Data(#"{"url":"https://mock.unverified.test/backup-ok.mp3"}"#.utf8))
+            }
+            if url.contains("/backup-ok.mp3") {
+                return MockHttpStub(
+                    statusCode: 206,
+                    headers: ["Content-Type": "audio/mpeg", "Content-Range": "bytes 0-4095/4800000", "Content-Length": "4096"],
+                    body: Data(repeating: 0x33, count: 128)
+                )
+            }
+            return MockHttpStub(statusCode: 404, body: Data())
+        }
+
+        let env = try await makeTestEnvironment(isConnected: true, autoSkipDelayNs: 20_000_000)
+        let player = env.player
+        defer { player.clearQueue() }
+        env.settingsStore.update { $0.autoFallbackSource = false }
+
+        let dead522Source = try await importAndWaitReady(
+            makeHttpScript(name: "Dead522Source", requestUrlExpr: "'https://mock.unverified.test/dead522-api'"),
+            into: env.userApi
+        )
+        let backupSource = try await importAndWaitReady(
+            makeHttpScript(name: "HealthyRecoverySource", requestUrlExpr: "'https://mock.unverified.test/backup-recovery-api'"),
+            into: env.userApi
+        )
+
+        var events: [PlayerUiEvent] = []
+        let bag = player.events.sink { events.append($0) }
+        defer { bag.cancel() }
+
+        player.playTracks([makeTrack(601)], startIndex: 0)
+        let loadedDeadFallback = await waitUntilOnMain(timeoutSeconds: 6.0) {
+            player.state.activeStreamSourceId == dead522Source.id &&
+                player.state.activeProviderName == dead522Source.name
+        }
+        XCTAssertTrue(loadedDeadFallback)
+        XCTAssertEqual(dead522Attempts.value, 1)
+
+        // Trigger a transient timeout error BEFORE media ever becomes ready.
+        // Because the active stream is an unverified probe-timeout fallback, PlayerController must override
+        // kind to .streamOrSourceBroken (excludeCurrentSource = true, preferSameSourceFirst = false) and switch
+        // directly to HealthyRecoverySource without retrying Dead522Source.
+        player.simulateRuntimeErrorForTesting(error: timedOutErr)
+
+        let switchedToHealthyBackup = await waitUntilOnMain(timeoutSeconds: 8.0) {
+            events.contains { $0.message == "音频流异常，正在自动切换备用音源续播…" } &&
+                (player.state.activeStreamSourceId == backupSource.id || backupAttempts.value >= 2)
+        }
+        XCTAssertTrue(switchedToHealthyBackup, "Startup failure on unverified probe fallback must exclude dead source and switch to backup")
+        XCTAssertFalse(
+            events.contains { $0.message == "网络波动，正在自动恢复播放…" },
+            "Startup failure on unverified probe fallback must not use same-source transient network retry"
+        )
+        XCTAssertEqual(dead522Attempts.value, 1, "Unverified probe fallback source must NEVER be retried after failing at startup")
+        XCTAssertGreaterThanOrEqual(backupAttempts.value, 2)
+    }
+
+    func testTenSourceSlidingWindowReplayPrunesBrokenAndRecoversOn320kWithoutBarrierStall() async throws {
+        let timedOutErr = NSError(
+            domain: NSURLErrorDomain,
+            code: NSURLErrorTimedOut,
+            userInfo: [NSLocalizedDescriptionKey: "The request timed out."]
+        )
+
+        let s0Calls = SendableStringLog()
+        let s1Calls = SendableStringLog()
+        let s2Calls = SendableStringLog()
+        let s4Calls = SendableStringLog()
+        let s5Calls = SendableStringLog()
+        let s7Calls = SendableStringLog()
+        let s3FlacStart = SendableTimeBox()
+        let s6FlacStart = SendableTimeBox()
+
+        MockURLProtocol.configure { req in
+            let url = req.url?.absoluteString ?? ""
+            let tier = url.range(of: "t=").map { String(url[$0.upperBound...]) } ?? ""
+
+            if url.contains("/r10-s0") {
+                s0Calls.append(tier)
+                return MockHttpStub(statusCode: 200, body: Data(#"{"error":"获取服务器令牌失败"}"#.utf8))
+            }
+            if url.contains("/r10-s1") {
+                s1Calls.append(tier)
+                return MockHttpStub(statusCode: 200, body: Data(#"{"url":"https://mock.replay10.test/cf522-a.flac"}"#.utf8))
+            }
+            if url.contains("/r10-s2") {
+                s2Calls.append(tier)
+                return MockHttpStub(statusCode: 200, body: Data(#"{"url":"https://mock.replay10.test/cf522-b.flac"}"#.utf8))
+            }
+            if url.contains("/r10-s3") {
+                if tier == "flac" && s3FlacStart.time == nil {
+                    s3FlacStart.time = ProcessInfo.processInfo.systemUptime
+                }
+                return MockHttpStub(
+                    statusCode: 200,
+                    body: Data(#"{"url":"https://mock.replay10.test/never-s3.flac"}"#.utf8),
+                    delaySeconds: 0.90
+                )
+            }
+            if url.contains("/r10-s4") {
+                s4Calls.append(tier)
+                return MockHttpStub(statusCode: 200, body: Data(#"{"error":"Chain validation failed"}"#.utf8))
+            }
+            if url.contains("/r10-s5") {
+                s5Calls.append(tier)
+                return MockHttpStub(statusCode: 200, body: Data(#"{"error":"所有音质尝试均失败"}"#.utf8))
+            }
+            if url.contains("/r10-s6") {
+                if tier == "flac" && s6FlacStart.time == nil {
+                    s6FlacStart.time = ProcessInfo.processInfo.systemUptime
+                }
+                return MockHttpStub(
+                    statusCode: 200,
+                    body: Data(#"{"url":"https://mock.replay10.test/never-s6.flac"}"#.utf8),
+                    delaySeconds: 0.90
+                )
+            }
+            if url.contains("/r10-s7") {
+                s7Calls.append(tier)
+                if tier == "flac" {
+                    return MockHttpStub(error: timedOutErr)
+                }
+                return MockHttpStub(
+                    statusCode: 200,
+                    body: Data(#"{"url":"https://mock.replay10.test/winner-320k.mp3"}"#.utf8),
+                    delaySeconds: 0.01
+                )
+            }
+            if url.contains("/r10-s8") {
+                return MockHttpStub(
+                    statusCode: 200,
+                    body: Data(#"{"url":"https://mock.replay10.test/never-s8.flac"}"#.utf8),
+                    delaySeconds: 0.90
+                )
+            }
+            if url.contains("/r10-s9") {
+                return MockHttpStub(statusCode: 200, body: Data(#"{"url":"https://mock.replay10.test/403-s9.mp3"}"#.utf8))
+            }
+            if url.contains("/cf522-a.flac") || url.contains("/cf522-b.flac") {
+                return MockHttpStub(error: timedOutErr)
+            }
+            if url.contains("/403-s9.mp3") {
+                return MockHttpStub(statusCode: 403, headers: ["Content-Type": "text/plain"], body: Data())
+            }
+            if url.contains("/winner-320k.mp3") {
+                return MockHttpStub(
+                    statusCode: 206,
+                    headers: ["Content-Type": "audio/mpeg", "Content-Range": "bytes 0-4095/4800000", "Content-Length": "4096"],
+                    body: Data(repeating: 0x44, count: 128)
+                )
+            }
+            return MockHttpStub(statusCode: 404, body: Data())
+        }
+
+        // Unmetered maxConcurrency = 4; scriptUrlTimeoutSec = 0.45s so rigid 3-wave barriers for S3/S6/S8
+        // would take >= 1.35s, whereas sliding-window backfills freed slots immediately while S3 is still pending.
+        let env = try await makeTestEnvironment(
+            isConnected: true,
+            isMetered: false,
+            scriptUrlTimeoutSec: 0.45,
+            phaseBScriptUrlTimeoutSec: 1.00,
+            streamProbeTimeoutSec: 0.80,
+            resolveTotalBudgetSec: 12.0
+        )
+
+        var importedSources: [UserApiSource] = []
+        for idx in 0..<10 {
+            let src = try await importAndWaitReady(
+                makeHttpScript(
+                    name: "Replay10Source\(idx)",
+                    requestUrlExpr: "'https://mock.replay10.test/r10-s\(idx)?t=' + info.type"
+                ),
+                into: env.userApi
+            )
+            importedSources.append(src)
+        }
+        let s7WinnerSource = importedSources[7]
+
+        let started = Date()
+        let resolved = try await env.userApi.resolveStream(
+            track: makeTrack(701),
+            preferredQuality: .flac,
+            allowCrossPlatformFallback: false
+        ).get()
+        let elapsed = Date().timeIntervalSince(started)
+
+        XCTAssertEqual(resolved.sourceId, s7WinnerSource.id)
+        XCTAssertEqual(resolved.quality, .q320k)
+        XCTAssertEqual(resolved.url, "https://mock.replay10.test/winner-320k.mp3")
+        XCTAssertFalse(resolved.isUnverifiedProbeFallback, "Verified 320k playable stream must beat 522 probe-timeout fallback")
+
+        // Sliding-window verification: S6 must start while S3 is still in-flight (before S3's 0.45s timeout),
+        // and total resolve elapsed time must stay well under rigid 3-wave barrier time (>= 1.35s).
+        if let t3 = s3FlacStart.time, let t6 = s6FlacStart.time {
+            XCTAssertLessThan(t6 - t3, 0.35, "Sliding window must immediately backfill freed slots while slow S3 is still pending")
+        } else {
+            XCTFail("Expected both S3 and S6 FLAC start timestamps to be recorded")
+        }
+        XCTAssertLessThan(elapsed, 1.30, "Sliding-window 10-source resolve must avoid multi-wave barrier stalls")
+
+        // Pruning & cooldown verification: broken/522 sources called ONLY once on flac and 0 times on 320k;
+        // S7's 1st script timeout on flac must NOT cooldown S7 when lower tiers (320k/128k) remain.
+        XCTAssertEqual(s0Calls.values, ["flac"], "Server-token failure must be pruned after flac and called 0 times on 320k")
+        XCTAssertEqual(s1Calls.values, ["flac"], "522 probe-timeout source S1 must cool down after flac and not re-probe on 320k")
+        XCTAssertEqual(s2Calls.values, ["flac"], "522 probe-timeout source S2 must cool down after flac and not re-probe on 320k")
+        XCTAssertEqual(s4Calls.values, ["flac"], "SSL Chain validation failed must be pruned after flac and called 0 times on 320k")
+        XCTAssertEqual(s5Calls.values, ["flac"], "All-qualities-exhausted miss must be pruned after flac and called 0 times on 320k")
+        XCTAssertEqual(s7Calls.values, ["flac", "320k"], "1st script timeout on flac with lower tiers must allow immediate 320k win")
     }
 }

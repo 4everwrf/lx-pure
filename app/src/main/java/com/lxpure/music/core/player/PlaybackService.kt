@@ -1,13 +1,20 @@
 package com.lxpure.music.core.player
 
 import android.app.PendingIntent
+import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.drawable.BitmapDrawable
+import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import androidx.annotation.OptIn
+import androidx.core.graphics.drawable.toBitmap
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.DeviceInfo
+import androidx.media3.common.FlagSet
 import androidx.media3.common.ForwardingPlayer
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
@@ -22,6 +29,7 @@ import androidx.media3.common.Tracks
 import androidx.media3.common.VideoSize
 import androidx.media3.common.text.Cue
 import androidx.media3.common.text.CueGroup
+import androidx.media3.common.util.BitmapLoader
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DataSourceException
 import androidx.media3.datasource.DefaultDataSource
@@ -35,10 +43,31 @@ import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy
 import androidx.media3.exoplayer.upstream.Loader
 import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
+import coil.ImageLoader
+import coil.request.CachePolicy
+import coil.request.ImageRequest
+import coil.request.SuccessResult
+import com.google.common.util.concurrent.ListenableFuture
+import com.google.common.util.concurrent.SettableFuture
 import com.lxpure.music.LxPureApp
 import com.lxpure.music.MainActivity
 import com.lxpure.music.core.userapi.LxQuickJsRuntime
+import com.lxpure.music.domain.model.Track
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 import java.io.FileNotFoundException
+
+internal data class TransitionProjection(
+    val trackId: String,
+    val mediaItem: MediaItem,
+    val metadata: MediaMetadata,
+    val positionMs: Long,
+    val durationMs: Long
+)
 
 class PlaybackService : MediaSessionService() {
     companion object {
@@ -48,10 +77,75 @@ class PlaybackService : MediaSessionService() {
         internal const val MAX_BUFFER_MS = 90_000
         internal const val BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MS = 3_000
         internal const val TARGET_BUFFER_BYTES = 20 * 1024 * 1024
-        private val mainHandler = Handler(Looper.getMainLooper())
+        private val mainHandler: Handler by lazy { Handler(Looper.getMainLooper()) }
 
         @Volatile
         private var activeInstance: PlaybackService? = null
+
+        @Volatile
+        private var pendingTransitionProjection: TransitionProjection? = null
+
+        internal fun buildTransitionProjection(track: Track, positionMs: Long): TransitionProjection {
+            val metadata = MediaMetadata.Builder()
+                .setTitle(track.title)
+                .setArtist(track.artist)
+                .setAlbumTitle(track.album)
+                .apply {
+                    track.coverUrl
+                        ?.takeIf { it.isNotBlank() }
+                        ?.let { raw -> runCatching { Uri.parse(raw) }.getOrNull() }
+                        ?.let { setArtworkUri(it) }
+                }
+                .build()
+            val mediaItem = MediaItem.Builder()
+                .setMediaId(track.id)
+                .setMediaMetadata(metadata)
+                .build()
+            return TransitionProjection(
+                trackId = track.id,
+                mediaItem = mediaItem,
+                metadata = metadata,
+                positionMs = positionMs.coerceAtLeast(0L),
+                durationMs = track.durationMs.coerceAtLeast(0L)
+            )
+        }
+
+        /**
+         * Immediately projects the target [track] onto MediaSession / Dynamic Island / Super Island
+         * in BUFFERING state while its audio URL resolves asynchronously, silencing the old raw
+         * ExoPlayer item without flashing "old song paused".
+         */
+        fun beginTransitionProjection(track: Track, positionMs: Long) {
+            val projection = buildTransitionProjection(track, positionMs)
+            pendingTransitionProjection = projection
+            val runProject = {
+                if (pendingTransitionProjection === projection) {
+                    activeInstance?.applyTransitionProjection(projection)
+                }
+            }
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                runProject()
+            } else {
+                mainHandler.post { runProject() }
+            }
+        }
+
+        /**
+         * Clears any active [TransitionProjection] when an async load is cancelled, paused,
+         * stopped, or fails terminally, optionally broadcasting the real underlying player state
+         * back to MediaSession and system notifications.
+         */
+        fun clearTransitionProjection(refreshSession: Boolean = true) {
+            pendingTransitionProjection = null
+            val runClear = {
+                activeInstance?.clearTransitionProjectionInternal(refreshSession = refreshSession)
+            }
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                runClear()
+            } else {
+                mainHandler.post { runClear() }
+            }
+        }
 
         /**
          * Silently pauses the underlying ExoPlayer during an async track transition
@@ -109,7 +203,100 @@ class PlaybackService : MediaSessionService() {
 
     private var mediaSession: MediaSession? = null
     private var exoPlayerRef: ExoPlayer? = null
+    private var forwardingPlayerRef: PlaybackForwardingPlayer? = null
+    private var wrappedListenersRef: java.util.IdentityHashMap<Player.Listener, Player.Listener>? = null
+    private var bitmapLoaderRef: CoilBitmapLoader? = null
+    private var activeTransitionProjection: TransitionProjection? = null
     private var notifyAvailableCommandsChanged: (() -> Unit)? = null
+
+    @OptIn(UnstableApi::class)
+    private fun broadcastForwardingPlayerState(
+        forwardingPlayer: PlaybackForwardingPlayer,
+        wrappedListeners: java.util.IdentityHashMap<Player.Listener, Player.Listener>,
+        timeline: Timeline,
+        mediaItem: MediaItem?,
+        metadata: MediaMetadata,
+        playbackState: Int,
+        playWhenReady: Boolean,
+        isPlaying: Boolean
+    ) {
+        val listenersSnapshot = synchronized(wrappedListeners) { wrappedListeners.keys.toList() }
+        val events = Player.Events(
+            FlagSet.Builder()
+                .addAll(
+                    Player.EVENT_TIMELINE_CHANGED,
+                    Player.EVENT_MEDIA_ITEM_TRANSITION,
+                    Player.EVENT_MEDIA_METADATA_CHANGED,
+                    Player.EVENT_PLAYBACK_STATE_CHANGED,
+                    Player.EVENT_PLAY_WHEN_READY_CHANGED,
+                    Player.EVENT_IS_PLAYING_CHANGED,
+                    Player.EVENT_IS_LOADING_CHANGED
+                )
+                .build()
+        )
+        val isLoading = forwardingPlayer.isLoading
+        for (listener in listenersSnapshot) {
+            val stillRegistered = synchronized(wrappedListeners) { wrappedListeners.containsKey(listener) }
+            if (!stillRegistered) continue
+            listener.onTimelineChanged(timeline, Player.TIMELINE_CHANGE_REASON_PLAYLIST_CHANGED)
+            listener.onMediaItemTransition(mediaItem, Player.MEDIA_ITEM_TRANSITION_REASON_PLAYLIST_CHANGED)
+            listener.onMediaMetadataChanged(metadata)
+            listener.onPlaybackStateChanged(playbackState)
+            listener.onPlayWhenReadyChanged(playWhenReady, Player.PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST)
+            listener.onIsPlayingChanged(isPlaying)
+            listener.onIsLoadingChanged(isLoading)
+            listener.onEvents(forwardingPlayer, events)
+        }
+    }
+
+    @OptIn(UnstableApi::class)
+    private fun applyTransitionProjection(projection: TransitionProjection) {
+        activeTransitionProjection = projection
+        exoPlayerRef?.let { player ->
+            if (player.playWhenReady) {
+                player.pause()
+            }
+        }
+        val fp = forwardingPlayerRef
+        val listeners = wrappedListenersRef
+        if (fp != null && listeners != null) {
+            broadcastForwardingPlayerState(
+                forwardingPlayer = fp,
+                wrappedListeners = listeners,
+                timeline = fp.currentTimeline,
+                mediaItem = projection.mediaItem,
+                metadata = projection.metadata,
+                playbackState = Player.STATE_BUFFERING,
+                playWhenReady = true,
+                isPlaying = false
+            )
+        }
+        mediaSession?.let { onUpdateNotification(it, isPlaybackOngoing) }
+    }
+
+    @OptIn(UnstableApi::class)
+    private fun clearTransitionProjectionInternal(refreshSession: Boolean) {
+        val hadProjection = activeTransitionProjection != null
+        activeTransitionProjection = null
+        pendingTransitionProjection = null
+        if (hadProjection && refreshSession) {
+            val fp = forwardingPlayerRef
+            val listeners = wrappedListenersRef
+            if (fp != null && listeners != null) {
+                broadcastForwardingPlayerState(
+                    forwardingPlayer = fp,
+                    wrappedListeners = listeners,
+                    timeline = fp.currentTimeline,
+                    mediaItem = fp.currentMediaItem,
+                    metadata = fp.mediaMetadata,
+                    playbackState = fp.playbackState,
+                    playWhenReady = fp.playWhenReady,
+                    isPlaying = fp.isPlaying
+                )
+            }
+            mediaSession?.let { onUpdateNotification(it, false) }
+        }
+    }
 
     @OptIn(UnstableApi::class)
     override fun onCreate() {
@@ -154,9 +341,17 @@ class PlaybackService : MediaSessionService() {
             .build()
         exoPlayerRef = exoPlayer
 
+        val pending = pendingTransitionProjection
+        if (pending != null && app.container.playerController.isTransitioningOrRecovering()) {
+            activeTransitionProjection = pending
+        } else {
+            pendingTransitionProjection = null
+        }
+
         // Bridge system/Bluetooth/Lock-Screen controls directly to our queue controller and intercept
         // ExoPlayer's raw onAvailableCommandsChanged so shrinking 2->1 preloaded items never strips Next.
         val wrappedListeners = java.util.IdentityHashMap<Player.Listener, Player.Listener>()
+        wrappedListenersRef = wrappedListeners
         fun computeForwardingCommands(base: Player.Commands): Player.Commands {
             val pc = app.container.playerController
             val builder = base.buildUpon()
@@ -206,8 +401,30 @@ class PlaybackService : MediaSessionService() {
             onExternalPlay = { app.container.playerController.onExternalPlayRequested() },
             onResumeOrReload = { app.container.playerController.resumeOrReloadCurrent() },
             onNext = { app.container.playerController.next() },
-            onPrevious = { app.container.playerController.previous() }
+            onPrevious = { app.container.playerController.previous() },
+            getTransitionProjection = { activeTransitionProjection },
+            onClearTransitionProjection = {
+                pendingTransitionProjection = null
+                activeTransitionProjection = null
+            },
+            onRefreshAfterProjectionCleared = {
+                val fp = forwardingPlayerRef
+                if (fp != null) {
+                    broadcastForwardingPlayerState(
+                        forwardingPlayer = fp,
+                        wrappedListeners = wrappedListeners,
+                        timeline = fp.currentTimeline,
+                        mediaItem = fp.currentMediaItem,
+                        metadata = fp.mediaMetadata,
+                        playbackState = fp.playbackState,
+                        playWhenReady = fp.playWhenReady,
+                        isPlaying = fp.isPlaying
+                    )
+                }
+                mediaSession?.let { onUpdateNotification(it, false) }
+            }
         )
+        forwardingPlayerRef = forwardingPlayer
         notifyAvailableCommandsChanged = {
             val listenersSnapshot = synchronized(wrappedListeners) { wrappedListeners.keys.toList() }
             val updatedCommands = forwardingPlayer.availableCommands
@@ -219,7 +436,7 @@ class PlaybackService : MediaSessionService() {
             }
             // MediaNotificationManager on API 26-32 does not listen to onAvailableCommandsChanged;
             // explicitly re-trigger notification refresh while playback is active/prepared.
-            if (isPlaybackOngoing || exoPlayer.playbackState != Player.STATE_IDLE) {
+            if (isPlaybackOngoing || exoPlayer.playbackState != Player.STATE_IDLE || activeTransitionProjection != null) {
                 mediaSession?.let { onUpdateNotification(it, false) }
             }
         }
@@ -233,14 +450,18 @@ class PlaybackService : MediaSessionService() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
+        val coilBitmapLoader = CoilBitmapLoader(applicationContext, app.container.imageLoader)
+        bitmapLoaderRef = coilBitmapLoader
+
         mediaSession = MediaSession.Builder(this, forwardingPlayer)
             .setSessionActivity(sessionActivityIntent)
+            .setBitmapLoader(coilBitmapLoader)
             .setCallback(object : MediaSession.Callback {
                 @OptIn(UnstableApi::class)
                 override fun onPlaybackResumption(
                     mediaSession: MediaSession,
                     controller: MediaSession.ControllerInfo
-                ): com.google.common.util.concurrent.ListenableFuture<MediaSession.MediaItemsWithStartPosition> {
+                ): ListenableFuture<MediaSession.MediaItemsWithStartPosition> {
                     return app.container.playerController.requestPlaybackResumption()
                 }
             })
@@ -264,7 +485,11 @@ class PlaybackService : MediaSessionService() {
             canAutoRecoverFromError = controller.canAutoRecoverFromError(),
             isAwaitingPlaybackStart = controller.isAwaitingPlaybackStart()
         )
+        val hasPresentableMedia = !player.currentTimeline.isEmpty && player.playbackState != Player.STATE_IDLE
         if (!startInForegroundRequired && keepForeground) {
+            if (hasPresentableMedia) {
+                super.onUpdateNotification(session, true)
+            }
             return
         }
         super.onUpdateNotification(session, startInForegroundRequired)
@@ -294,7 +519,13 @@ class PlaybackService : MediaSessionService() {
         if (activeInstance === this) {
             activeInstance = null
         }
+        pendingTransitionProjection = null
+        activeTransitionProjection = null
         notifyAvailableCommandsChanged = null
+        forwardingPlayerRef = null
+        wrappedListenersRef = null
+        bitmapLoaderRef?.release()
+        bitmapLoaderRef = null
         exoPlayerRef = null
         mediaSession?.run {
             player.release()
@@ -302,6 +533,125 @@ class PlaybackService : MediaSessionService() {
         }
         mediaSession = null
         super.onDestroy()
+    }
+}
+
+private class ProjectedTimeline(
+    private val projection: TransitionProjection
+) : Timeline() {
+    private val periodUid = "projected_${projection.trackId}"
+    private val durationUs = if (projection.durationMs > 0L) {
+        projection.durationMs * 1_000L
+    } else {
+        C.TIME_UNSET
+    }
+
+    override fun getWindowCount(): Int = 1
+
+    override fun getWindow(
+        windowIndex: Int,
+        window: Window,
+        defaultPositionProjectionUs: Long
+    ): Window = window.set(
+        /* uid = */ Window.SINGLE_WINDOW_UID,
+        /* mediaItem = */ projection.mediaItem,
+        /* manifest = */ null,
+        /* presentationStartTimeMs = */ C.TIME_UNSET,
+        /* windowStartTimeMs = */ C.TIME_UNSET,
+        /* elapsedRealtimeEpochOffsetMs = */ C.TIME_UNSET,
+        /* isSeekable = */ projection.durationMs > 0L,
+        /* isDynamic = */ false,
+        /* liveConfiguration = */ null,
+        /* defaultPositionUs = */ projection.positionMs.coerceAtLeast(0L) * 1_000L,
+        /* durationUs = */ durationUs,
+        /* firstPeriodIndex = */ 0,
+        /* lastPeriodIndex = */ 0,
+        /* positionInFirstPeriodUs = */ 0L
+    )
+
+    override fun getPeriodCount(): Int = 1
+
+    override fun getPeriod(
+        periodIndex: Int,
+        period: Period,
+        setIds: Boolean
+    ): Period = period.set(
+        /* id = */ if (setIds) projection.trackId else null,
+        /* uid = */ if (setIds) periodUid else null,
+        /* windowIndex = */ 0,
+        /* durationUs = */ durationUs,
+        /* positionInWindowUs = */ 0L
+    )
+
+    override fun getIndexOfPeriod(uid: Any): Int =
+        if (uid == periodUid) 0 else C.INDEX_UNSET
+
+    override fun getUidOfPeriod(periodIndex: Int): Any = periodUid
+}
+
+@OptIn(UnstableApi::class)
+internal class CoilBitmapLoader(
+    private val context: Context,
+    private val imageLoader: ImageLoader,
+    private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+) : BitmapLoader {
+
+    override fun supportsMimeType(mimeType: String): Boolean =
+        mimeType.startsWith("image/", ignoreCase = true)
+
+    override fun decodeBitmap(data: ByteArray): ListenableFuture<Bitmap> {
+        val future = SettableFuture.create<Bitmap>()
+        scope.launch {
+            try {
+                val bitmap = BitmapFactory.decodeByteArray(data, 0, data.size)
+                if (bitmap != null) {
+                    future.set(bitmap)
+                } else {
+                    future.setException(IllegalArgumentException("Could not decode image data"))
+                }
+            } catch (t: Throwable) {
+                future.setException(t)
+            }
+        }
+        return future
+    }
+
+    override fun loadBitmap(uri: Uri): ListenableFuture<Bitmap> {
+        val future = SettableFuture.create<Bitmap>()
+        val job = scope.launch {
+            try {
+                val request = ImageRequest.Builder(context)
+                    .data(uri)
+                    .allowHardware(false)
+                    .memoryCachePolicy(CachePolicy.ENABLED)
+                    .diskCachePolicy(CachePolicy.ENABLED)
+                    .size(512)
+                    .build()
+                val result = imageLoader.execute(request)
+                val bitmap = (result as? SuccessResult)
+                    ?.drawable
+                    ?.let { drawable -> (drawable as? BitmapDrawable)?.bitmap ?: drawable.toBitmap() }
+                if (bitmap != null) {
+                    future.set(bitmap)
+                } else {
+                    future.setException(IllegalStateException("Failed to load artwork bitmap: $uri"))
+                }
+            } catch (ce: CancellationException) {
+                future.cancel(false)
+                throw ce
+            } catch (t: Throwable) {
+                future.setException(t)
+            }
+        }
+        future.addListener(
+            { if (future.isCancelled) job.cancel() },
+            { r -> r.run() }
+        )
+        return future
+    }
+
+    fun release() {
+        scope.cancel()
     }
 }
 
@@ -319,7 +669,10 @@ internal class PlaybackForwardingPlayer(
     private val onExternalPlay: () -> Unit = {},
     private val onResumeOrReload: () -> Unit = {},
     private val onNext: () -> Unit,
-    private val onPrevious: () -> Unit
+    private val onPrevious: () -> Unit,
+    private val getTransitionProjection: () -> TransitionProjection? = { null },
+    private val onClearTransitionProjection: () -> Unit = {},
+    private val onRefreshAfterProjectionCleared: () -> Unit = {}
 ) : ForwardingPlayer(basePlayer) {
 
     override fun addListener(listener: Player.Listener) {
@@ -327,6 +680,7 @@ internal class PlaybackForwardingPlayer(
             wrappedListeners.getOrPut(listener) {
                 CommandOverridingPlayerListener(
                     delegate = listener,
+                    isTransitionProjected = { getTransitionProjection() != null },
                     transformCommands = transformCommands
                 )
             }
@@ -340,6 +694,72 @@ internal class PlaybackForwardingPlayer(
         } ?: listener
         super.removeListener(proxy)
     }
+
+    override fun getCurrentMediaItem(): MediaItem? =
+        getTransitionProjection()?.mediaItem ?: super.getCurrentMediaItem()
+
+    override fun getMediaMetadata(): MediaMetadata =
+        getTransitionProjection()?.metadata ?: super.getMediaMetadata()
+
+    override fun getPlaybackState(): Int =
+        if (getTransitionProjection() != null) Player.STATE_BUFFERING else super.getPlaybackState()
+
+    override fun getPlayWhenReady(): Boolean =
+        if (getTransitionProjection() != null) true else super.getPlayWhenReady()
+
+    override fun isPlaying(): Boolean =
+        if (getTransitionProjection() != null) false else super.isPlaying()
+
+    override fun isLoading(): Boolean =
+        if (getTransitionProjection() != null) true else super.isLoading()
+
+    override fun getCurrentPosition(): Long =
+        getTransitionProjection()?.positionMs?.coerceAtLeast(0L) ?: super.getCurrentPosition()
+
+    override fun getContentPosition(): Long =
+        getTransitionProjection()?.positionMs?.coerceAtLeast(0L) ?: super.getContentPosition()
+
+    override fun getBufferedPosition(): Long =
+        getTransitionProjection()?.positionMs?.coerceAtLeast(0L) ?: super.getBufferedPosition()
+
+    override fun getBufferedPercentage(): Int =
+        if (getTransitionProjection() != null) 0 else super.getBufferedPercentage()
+
+    override fun getDuration(): Long {
+        val proj = getTransitionProjection() ?: return super.getDuration()
+        return proj.durationMs.takeIf { it > 0L } ?: C.TIME_UNSET
+    }
+
+    override fun getContentDuration(): Long {
+        val proj = getTransitionProjection() ?: return super.getContentDuration()
+        return proj.durationMs.takeIf { it > 0L } ?: C.TIME_UNSET
+    }
+
+    override fun getCurrentTimeline(): Timeline =
+        getTransitionProjection()?.let { ProjectedTimeline(it) } ?: super.getCurrentTimeline()
+
+    override fun getCurrentMediaItemIndex(): Int =
+        if (getTransitionProjection() != null) 0 else super.getCurrentMediaItemIndex()
+
+    override fun getCurrentPeriodIndex(): Int =
+        if (getTransitionProjection() != null) 0 else super.getCurrentPeriodIndex()
+
+    override fun getMediaItemCount(): Int =
+        if (getTransitionProjection() != null) 1 else super.getMediaItemCount()
+
+    override fun getMediaItemAt(index: Int): MediaItem {
+        val proj = getTransitionProjection()
+        return if (proj != null && index == 0) proj.mediaItem else super.getMediaItemAt(index)
+    }
+
+    override fun getPlayerError(): PlaybackException? =
+        if (getTransitionProjection() != null) null else super.getPlayerError()
+
+    override fun getPlaybackSuppressionReason(): Int =
+        if (getTransitionProjection() != null) Player.PLAYBACK_SUPPRESSION_REASON_NONE else super.getPlaybackSuppressionReason()
+
+    override fun isPlayingAd(): Boolean =
+        if (getTransitionProjection() != null) false else super.isPlayingAd()
 
     override fun getAvailableCommands(): Player.Commands =
         transformCommands(super.getAvailableCommands())
@@ -355,9 +775,71 @@ internal class PlaybackForwardingPlayer(
     override fun hasNextMediaItem(): Boolean = canSkipNext()
     override fun hasPreviousMediaItem(): Boolean = canSkipPrevious()
 
+    override fun setMediaItem(mediaItem: MediaItem) {
+        onClearTransitionProjection()
+        super.setMediaItem(mediaItem)
+    }
+
+    override fun setMediaItem(mediaItem: MediaItem, startPositionMs: Long) {
+        onClearTransitionProjection()
+        super.setMediaItem(mediaItem, startPositionMs)
+    }
+
+    override fun setMediaItem(mediaItem: MediaItem, resetPosition: Boolean) {
+        onClearTransitionProjection()
+        super.setMediaItem(mediaItem, resetPosition)
+    }
+
+    override fun setMediaItems(mediaItems: MutableList<MediaItem>) {
+        onClearTransitionProjection()
+        super.setMediaItems(mediaItems)
+    }
+
+    override fun setMediaItems(mediaItems: MutableList<MediaItem>, resetPosition: Boolean) {
+        onClearTransitionProjection()
+        super.setMediaItems(mediaItems, resetPosition)
+    }
+
+    override fun setMediaItems(
+        mediaItems: MutableList<MediaItem>,
+        startIndex: Int,
+        startPositionMs: Long
+    ) {
+        onClearTransitionProjection()
+        super.setMediaItems(mediaItems, startIndex, startPositionMs)
+    }
+
+    override fun clearMediaItems() {
+        val wasProjected = getTransitionProjection() != null
+        onClearTransitionProjection()
+        super.clearMediaItems()
+        if (wasProjected) {
+            onRefreshAfterProjectionCleared()
+        }
+    }
+
+    override fun stop() {
+        val wasProjected = getTransitionProjection() != null
+        onClearTransitionProjection()
+        super.stop()
+        if (wasProjected) {
+            onRefreshAfterProjectionCleared()
+        }
+    }
+
     override fun prepare() {
         if (shouldDeferPrepareOrSeekToPlay()) return
         super.prepare()
+    }
+
+    override fun seekTo(positionMs: Long) {
+        if (getTransitionProjection() != null) return
+        super.seekTo(positionMs)
+    }
+
+    override fun seekTo(mediaItemIndex: Int, positionMs: Long) {
+        if (getTransitionProjection() != null) return
+        super.seekTo(mediaItemIndex, positionMs)
     }
 
     override fun seekToDefaultPosition() {
@@ -370,8 +852,13 @@ internal class PlaybackForwardingPlayer(
     }
 
     override fun pause() {
+        val wasProjected = getTransitionProjection() != null
+        onClearTransitionProjection()
         onExternalPause()
         super.pause()
+        if (wasProjected) {
+            onRefreshAfterProjectionCleared()
+        }
     }
 
     override fun play() {
@@ -411,34 +898,56 @@ internal class PlaybackForwardingPlayer(
  */
 internal class CommandOverridingPlayerListener(
     private val delegate: Player.Listener,
+    private val isTransitionProjected: () -> Boolean,
     private val transformCommands: (Player.Commands) -> Player.Commands
 ) : Player.Listener {
 
-    override fun onEvents(player: Player, events: Player.Events) =
+    constructor(
+        delegate: Player.Listener,
+        transformCommands: (Player.Commands) -> Player.Commands
+    ) : this(
+        delegate = delegate,
+        isTransitionProjected = { false },
+        transformCommands = transformCommands
+    )
+
+    override fun onEvents(player: Player, events: Player.Events) {
+        if (isTransitionProjected()) return
         delegate.onEvents(player, events)
+    }
 
-    override fun onTimelineChanged(timeline: Timeline, reason: Int) =
+    override fun onTimelineChanged(timeline: Timeline, reason: Int) {
+        if (isTransitionProjected()) return
         delegate.onTimelineChanged(timeline, reason)
+    }
 
-    override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) =
+    override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+        if (isTransitionProjected()) return
         delegate.onMediaItemTransition(mediaItem, reason)
+    }
 
     override fun onTracksChanged(tracks: Tracks) =
         delegate.onTracksChanged(tracks)
 
-    override fun onMediaMetadataChanged(mediaMetadata: MediaMetadata) =
+    override fun onMediaMetadataChanged(mediaMetadata: MediaMetadata) {
+        if (isTransitionProjected()) return
         delegate.onMediaMetadataChanged(mediaMetadata)
+    }
 
     override fun onPlaylistMetadataChanged(mediaMetadata: MediaMetadata) =
         delegate.onPlaylistMetadataChanged(mediaMetadata)
 
-    override fun onIsLoadingChanged(isLoading: Boolean) =
+    override fun onIsLoadingChanged(isLoading: Boolean) {
+        if (isTransitionProjected()) return
         delegate.onIsLoadingChanged(isLoading)
+    }
 
     @Deprecated("Deprecated in Java")
     @Suppress("DEPRECATION")
-    override fun onLoadingChanged(isLoading: Boolean) =
+    override fun onLoadingChanged(isLoading: Boolean) {
+        if (isTransitionProjected()) return
         delegate.onLoadingChanged(isLoading)
+    }
 
     override fun onAvailableCommandsChanged(availableCommands: Player.Commands) =
         delegate.onAvailableCommandsChanged(transformCommands(availableCommands))
@@ -448,20 +957,30 @@ internal class CommandOverridingPlayerListener(
 
     @Deprecated("Deprecated in Java")
     @Suppress("DEPRECATION")
-    override fun onPlayerStateChanged(playWhenReady: Boolean, playbackState: Int) =
+    override fun onPlayerStateChanged(playWhenReady: Boolean, playbackState: Int) {
+        if (isTransitionProjected()) return
         delegate.onPlayerStateChanged(playWhenReady, playbackState)
+    }
 
-    override fun onPlaybackStateChanged(playbackState: Int) =
+    override fun onPlaybackStateChanged(playbackState: Int) {
+        if (isTransitionProjected()) return
         delegate.onPlaybackStateChanged(playbackState)
+    }
 
-    override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) =
+    override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+        if (isTransitionProjected()) return
         delegate.onPlayWhenReadyChanged(playWhenReady, reason)
+    }
 
-    override fun onPlaybackSuppressionReasonChanged(playbackSuppressionReason: Int) =
+    override fun onPlaybackSuppressionReasonChanged(playbackSuppressionReason: Int) {
+        if (isTransitionProjected()) return
         delegate.onPlaybackSuppressionReasonChanged(playbackSuppressionReason)
+    }
 
-    override fun onIsPlayingChanged(isPlaying: Boolean) =
+    override fun onIsPlayingChanged(isPlaying: Boolean) {
+        if (isTransitionProjected()) return
         delegate.onIsPlayingChanged(isPlaying)
+    }
 
     override fun onRepeatModeChanged(repeatMode: Int) =
         delegate.onRepeatModeChanged(repeatMode)
@@ -469,22 +988,31 @@ internal class CommandOverridingPlayerListener(
     override fun onShuffleModeEnabledChanged(shuffleModeEnabled: Boolean) =
         delegate.onShuffleModeEnabledChanged(shuffleModeEnabled)
 
-    override fun onPlayerError(error: PlaybackException) =
+    override fun onPlayerError(error: PlaybackException) {
+        if (isTransitionProjected()) return
         delegate.onPlayerError(error)
+    }
 
-    override fun onPlayerErrorChanged(error: PlaybackException?) =
+    override fun onPlayerErrorChanged(error: PlaybackException?) {
+        if (isTransitionProjected()) return
         delegate.onPlayerErrorChanged(error)
+    }
 
     @Deprecated("Deprecated in Java")
     @Suppress("DEPRECATION")
-    override fun onPositionDiscontinuity(reason: Int) =
+    override fun onPositionDiscontinuity(reason: Int) {
+        if (isTransitionProjected()) return
         delegate.onPositionDiscontinuity(reason)
+    }
 
     override fun onPositionDiscontinuity(
         oldPosition: Player.PositionInfo,
         newPosition: Player.PositionInfo,
         reason: Int
-    ) = delegate.onPositionDiscontinuity(oldPosition, newPosition, reason)
+    ) {
+        if (isTransitionProjected()) return
+        delegate.onPositionDiscontinuity(oldPosition, newPosition, reason)
+    }
 
     override fun onPlaybackParametersChanged(playbackParameters: PlaybackParameters) =
         delegate.onPlaybackParametersChanged(playbackParameters)
@@ -561,7 +1089,10 @@ internal class FastFailLoadErrorHandlingPolicy : DefaultLoadErrorHandlingPolicy(
 
     companion object {
         internal const val MAX_TRANSIENT_RETRIES = 2
-        private val deterministicHttpCodes = setOf(400, 401, 403, 404, 410, 416, 422, 451, 501)
+        private val deterministicHttpCodes = setOf(
+            400, 401, 403, 404, 410, 416, 422, 451, 501,
+            520, 521, 522, 523, 524
+        )
 
         internal fun isNonRetryableLoadException(ex: Throwable?): Boolean {
             var cur = ex

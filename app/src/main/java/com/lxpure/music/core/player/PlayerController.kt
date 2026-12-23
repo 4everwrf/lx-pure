@@ -18,6 +18,7 @@ import android.os.SystemClock
 import android.util.Log
 import androidx.compose.ui.graphics.Color
 import androidx.core.content.ContextCompat
+import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import androidx.media3.common.PlaybackException
@@ -150,7 +151,8 @@ private data class PreloadedNextItem(
     val resolvedTrackId: String?,
     val resolvedPlatformCode: String? = null,
     val resolvedTrack: Track? = null,
-    val cacheKey: String?
+    val cacheKey: String?,
+    val isUnverifiedProbeFallback: Boolean = false
 )
 
 class PlayerController private constructor(
@@ -309,6 +311,7 @@ class PlayerController private constructor(
 
     // Tracks failed sources & playback retries for the currently playing song
     private var activeStreamSourceId: String? = null
+    private var activeStreamWasUnverifiedFallback = false
     private var activeResolvedTrackId: String? = null
     private var activeResolvedPlatformCode: String? = null
     private var activeResolvedTrack: Track? = null
@@ -932,8 +935,10 @@ class PlayerController private constructor(
             isAwaitingMediaLoad = false
             isRecoveringError = false
             _state.update { it.copy(isBuffering = false, isPlaying = false) }
+            if (!skipInitSideEffects) PlaybackService.clearTransitionProjection(refreshSession = true)
             clearFgsHandoffGuard(refreshNotification = true)
         } else {
+            if (!skipInitSideEffects) PlaybackService.clearTransitionProjection(refreshSession = true)
             clearFgsHandoffGuard(refreshNotification = true)
         }
     }
@@ -1069,6 +1074,7 @@ class PlayerController private constructor(
                 hasEnteredReadyForActiveMedia = false
                 activeExpectedMediaId = track.id
                 activeStreamSourceId = null
+                activeStreamWasUnverifiedFallback = false
                 activeResolvedTrackId = null
                 activeResolvedPlatformCode = null
                 activeResolvedTrack = null
@@ -1083,6 +1089,7 @@ class PlayerController private constructor(
                 preserveExclusionsForCurrentLoad = false
                 val startPos = pendingResumePositionMs.coerceAtLeast(0L)
                 lastRecoveryStartPositionMs = startPos
+                if (!skipInitSideEffects) PlaybackService.beginTransitionProjection(track, startPos)
 
                 val reuseLyrics = lyricsLoadedForTrackId == track.id
                 val targetDuration = _progress.value.durationMs.takeIf { it > 0L }
@@ -1139,6 +1146,7 @@ class PlayerController private constructor(
 
                     activeExpectedMediaId = latestTrack.id
                     activeStreamSourceId = prepared.sourceId
+                    activeStreamWasUnverifiedFallback = prepared.isUnverifiedProbeFallback
                     activeResolvedTrackId = prepared.resolvedTrackId
                     activeResolvedPlatformCode = prepared.resolvedPlatformCode ?: latestTrack.source.code
                     activeResolvedTrack = prepared.resolvedTrack
@@ -1185,6 +1193,7 @@ class PlayerController private constructor(
                     val err = preparedResult.exceptionOrNull()
                     val errorMsg = err?.message ?: "无法恢复播放：《${track.title}》"
                     val isUnsupportedPlatformError = err is UserApiManager.UnsupportedSourcePlatformException
+                    val isWeakNetworkError = err is UserApiManager.WeakNetworkResolveException
                     val disableAutoSkipForUnsupportedPlatform =
                         err is UserApiManager.UnsupportedSourcePlatformException && !err.allowCrossPlatformFallback
 
@@ -1204,7 +1213,8 @@ class PlayerController private constructor(
                         allowNetworkAutoResume = !disableAutoSkipForUnsupportedPlatform && !strictSourceLock,
                         resumePositionMs = startPos,
                         fallbackErrorMessage = errorMsg,
-                        preferFallbackErrorOnStop = isUnsupportedPlatformError || strictSourceLock
+                        preferFallbackErrorOnStop = isUnsupportedPlatformError || strictSourceLock || isWeakNetworkError,
+                        isTransientNetworkFailure = isWeakNetworkError
                     )
                 }
             } catch (ce: CancellationException) {
@@ -1217,6 +1227,7 @@ class PlayerController private constructor(
                     isRecoveringError = false
                     requiresFreshReloadOnPlay = true
                     _state.update { it.copy(isBuffering = false, isPlaying = false) }
+                    if (!skipInitSideEffects) PlaybackService.clearTransitionProjection(refreshSession = true)
                     clearFgsHandoffGuard(refreshNotification = true)
                 }
             }
@@ -1462,6 +1473,9 @@ class PlayerController private constructor(
 
             override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
                 if (isAwaitingMediaLoad) return
+                if (handlePreloadedSeekMediaItemTransition(controller, mediaItem, reason)) {
+                    return
+                }
                 val next = preloadedNext
                 if (next != null &&
                     reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO &&
@@ -1500,6 +1514,7 @@ class PlayerController private constructor(
                         clearPendingNetworkRecovery()
                         cancelBufferingWatchdog()
                         activeStreamSourceId = null
+                        activeStreamWasUnverifiedFallback = false
                         activeResolvedTrackId = null
                         activeResolvedPlatformCode = null
                         activeCacheKey = null
@@ -1766,8 +1781,13 @@ class PlayerController private constructor(
         if (curTrack != null && !curTrack.isLocal && runtimeRetryCount < PlaybackRecoveryPolicy.MAX_RUNTIME_RETRIES) {
             val attempt = runtimeRetryCount
             runtimeRetryCount++
+            val effectiveErrorKind = if (!wasReady && activeStreamWasUnverifiedFallback) {
+                PlaybackErrorKind.STREAM_OR_SOURCE_BROKEN
+            } else {
+                errorKind
+            }
             val plan = PlaybackRecoveryPolicy.decideRecovery(
-                kind = errorKind,
+                kind = effectiveErrorKind,
                 retryAttemptIndex = attempt,
                 primaryTrackId = curTrack.id,
                 resolvedTrackId = activeResolvedTrackId,
@@ -1899,6 +1919,7 @@ class PlayerController private constructor(
                 runCatching { controller.stop() }
                 _progress.update { it.copy(positionMs = resumePos) }
                 _state.update { it.copy(isBuffering = false, isPlaying = false, positionMs = resumePos) }
+                if (!skipInitSideEffects) PlaybackService.clearTransitionProjection(refreshSession = true)
                 clearFgsHandoffGuard(refreshNotification = true)
                 emitMessage(terminalMsg)
             }
@@ -2177,11 +2198,74 @@ class PlayerController private constructor(
                         durationMs = curTrack.durationMs
                     )
                 }
+                if (!skipInitSideEffects) PlaybackService.clearTransitionProjection(refreshSession = true)
                 clearFgsHandoffGuard(refreshNotification = true)
                 emitMessage(exhaustedMsg)
             }
             return true
         }
+    }
+
+    /**
+     * Completes state synchronization when a preloaded zero-latency seek settles on the target
+     * track. Crucial when ExoPlayer transitions directly from pre-buffered Song A (STATE_READY,
+     * isPlaying=true) to pre-buffered Song B (still STATE_READY, isPlaying=true), in which case
+     * ExoPlayer does NOT re-emit onPlaybackStateChanged / onIsPlayingChanged.
+     */
+    internal fun handlePreloadedSeekMediaItemTransition(
+        player: Player,
+        mediaItem: MediaItem?,
+        reason: Int
+    ): Boolean {
+        if (isAwaitingMediaLoad) return false
+        if (reason != Player.MEDIA_ITEM_TRANSITION_REASON_SEEK ||
+            mediaItem == null ||
+            mediaItem.mediaId != activeExpectedMediaId
+        ) {
+            return false
+        }
+        if (player.mediaItemCount > 1 && player.currentMediaItemIndex > 0) {
+            runCatching { player.removeMediaItems(0, player.currentMediaItemIndex) }
+        }
+        val rawDur = player.duration
+        if (player is MediaController &&
+            rawDur > 0L &&
+            maybeRecoverFromSuspectedPreviewDuration(player, rawDur)
+        ) {
+            return true
+        }
+        val livePlaying = player.isPlaying
+        val liveState = player.playbackState
+        val liveBuffering = liveState == Player.STATE_BUFFERING && player.playWhenReady && !livePlaying
+        if (liveState == Player.STATE_READY || livePlaying) {
+            hasEnteredReadyForActiveMedia = true
+            isRecoveringError = false
+            clearFgsHandoffGuard(refreshNotification = false)
+            if (livePlaying) {
+                isErrorRecoverySuppressed = false
+                autoSkippedTrackIndices.clear()
+                clearPendingNetworkRecovery()
+                cancelBufferingWatchdog()
+            }
+        }
+        val curPos = player.currentPosition.coerceAtLeast(0L)
+        val dur = rawDur.takeIf { it > 0L }
+            ?: _progress.value.durationMs.takeIf { it > 0L }
+            ?: _state.value.durationMs
+        pendingResumePositionMs = curPos
+        _progress.update { it.copy(positionMs = curPos, durationMs = dur) }
+        _state.update {
+            it.copy(
+                isPlaying = livePlaying,
+                isBuffering = liveBuffering,
+                positionMs = curPos,
+                durationMs = dur
+            )
+        }
+        if (player is MediaController) {
+            syncBufferingWatchdog(player)
+        }
+        return true
     }
 
     private fun promotePreloadedNextTrack(controller: MediaController, next: PreloadedNextItem) {
@@ -2202,11 +2286,14 @@ class PlayerController private constructor(
         requiresFreshReloadOnPlay = false
         clearPendingNetworkRecovery()
         cancelBufferingWatchdog()
-        // Trim the finished track from ExoPlayer so memory stays strictly bounded to 1-2 items
-        if (controller.mediaItemCount > 1 && controller.currentMediaItemIndex > 0) {
+        val playerOnNextTrack = controller.currentMediaItem?.mediaId == next.track.id
+        // Trim the finished track from ExoPlayer only once ExoPlayer is actually positioned on next.track
+        // (when called immediately after an async seekTo(nextPlayerIndex, 0L), onMediaItemTransition(SEEK) trims index 0).
+        if (playerOnNextTrack && controller.mediaItemCount > 1 && controller.currentMediaItemIndex > 0) {
             runCatching { controller.removeMediaItems(0, controller.currentMediaItemIndex) }
         }
         activeStreamSourceId = next.sourceId
+        activeStreamWasUnverifiedFallback = next.isUnverifiedProbeFallback
         activeResolvedTrackId = next.resolvedTrackId
         activeResolvedPlatformCode = next.resolvedPlatformCode ?: next.track.source.code
         activeResolvedTrack = next.resolvedTrack
@@ -2223,9 +2310,13 @@ class PlayerController private constructor(
         failedTrackIdsForCurrentTrack.clear()
 
         queueNavigator.onPromotedPreloadedNext(currentQueue.size, validIdx, _state.value.repeatMode)
-        val curPos = controller.currentPosition.coerceAtLeast(0L)
-        val livePlaying = controller.isPlaying
-        val liveBuffering = controller.playbackState == Player.STATE_BUFFERING && controller.playWhenReady && !livePlaying
+        val curPos = if (playerOnNextTrack) controller.currentPosition.coerceAtLeast(0L) else 0L
+        val livePlaying = if (playerOnNextTrack) controller.isPlaying else false
+        val liveBuffering = if (playerOnNextTrack) {
+            controller.playbackState == Player.STATE_BUFFERING && controller.playWhenReady && !livePlaying
+        } else {
+            true
+        }
         _progress.update { it.copy(positionMs = curPos, durationMs = next.track.durationMs) }
         _state.update {
             it.copy(
@@ -2242,8 +2333,8 @@ class PlayerController private constructor(
             ).withNavCapabilities()
         }
 
-        val rawDur = controller.duration
-        if (rawDur > 0L && maybeRecoverFromSuspectedPreviewDuration(controller, rawDur)) {
+        val rawDur = if (playerOnNextTrack) controller.duration else C.TIME_UNSET
+        if (playerOnNextTrack && rawDur > 0L && maybeRecoverFromSuspectedPreviewDuration(controller, rawDur)) {
             if (_state.value.currentTrack?.id == next.track.id) {
                 loadLyricsAsync(next.track, resolvedTrack = next.resolvedTrack)
                 if (!next.track.coverUrl.isNullOrBlank()) {
@@ -2256,8 +2347,13 @@ class PlayerController private constructor(
             return
         }
 
-        hasEnteredReadyForActiveMedia = true
-        clearFgsHandoffGuard(refreshNotification = false)
+        val readyNow = playerOnNextTrack && (controller.playbackState == Player.STATE_READY || livePlaying)
+        hasEnteredReadyForActiveMedia = readyNow
+        if (readyNow) {
+            clearFgsHandoffGuard(refreshNotification = false)
+        } else {
+            armFgsHandoffGuard()
+        }
         val dur = rawDur.takeIf { it > 0L } ?: next.track.durationMs
         if (dur != next.track.durationMs) {
             _progress.update { it.copy(durationMs = dur) }
@@ -2461,6 +2557,7 @@ class PlayerController private constructor(
                 preserveExclusionsForCurrentLoad = false
                 activeExpectedMediaId = null
                 activeStreamSourceId = null
+                activeStreamWasUnverifiedFallback = false
                 activeResolvedTrackId = null
                 activeResolvedPlatformCode = null
                 activeCacheKey = null
@@ -2491,6 +2588,7 @@ class PlayerController private constructor(
                     ).withNavCapabilities()
                 }
                 persistQueueAndCursorAsync()
+                if (!skipInitSideEffects) PlaybackService.clearTransitionProjection(refreshSession = true)
                 clearFgsHandoffGuard(refreshNotification = true)
             }
             index < cur -> {
@@ -2579,6 +2677,7 @@ class PlayerController private constructor(
         hasEnteredReadyForActiveMedia = false
         activeExpectedMediaId = null
         activeStreamSourceId = null
+        activeStreamWasUnverifiedFallback = false
         activeResolvedTrackId = null
         activeResolvedPlatformCode = null
         activeCacheKey = null
@@ -2609,6 +2708,7 @@ class PlayerController private constructor(
             ).withNavCapabilities()
         }
         persistQueueAndCursorAsync()
+        if (!skipInitSideEffects) PlaybackService.clearTransitionProjection(refreshSession = true)
         clearFgsHandoffGuard(refreshNotification = true)
     }
 
@@ -2719,6 +2819,31 @@ class PlayerController private constructor(
             readyNext.nextIndex in st.queue.indices &&
             st.queue[readyNext.nextIndex].id == readyNext.track.id
         ) {
+            val ctrl = mediaController
+            val nextPlayerIndex = ctrl?.currentMediaItemIndex?.plus(1) ?: -1
+            val hasPreloadedInPlayer = ctrl != null &&
+                ctrl.isConnected &&
+                nextPlayerIndex in 1 until ctrl.mediaItemCount &&
+                ctrl.getMediaItemAt(nextPlayerIndex).mediaId == readyNext.track.id &&
+                ctrl.isCommandAvailable(Player.COMMAND_SEEK_TO_MEDIA_ITEM)
+            if (hasPreloadedInPlayer) {
+                preloadJob?.cancel()
+                preloadJob = null
+                recoveryDelayJob?.cancel()
+                resolveJob?.cancel()
+                coverJob?.cancel()
+                playbackRequestId++
+                isAwaitingMediaLoad = false
+                requiresFreshReloadOnPlay = false
+                activeExpectedMediaId = readyNext.track.id
+                ctrl!!.seekTo(nextPlayerIndex, 0L)
+                if (!ctrl.playWhenReady) {
+                    ctrl.play()
+                }
+                promotePreloadedNextTrack(ctrl, readyNext)
+                return
+            }
+
             queueNavigator.onPromotedPreloadedNext(st.queue.size, readyNext.nextIndex, st.repeatMode)
             clearPreloadedNext(removeFromPlayer = false)
             cancelManualSwitch(clearLock = true)
@@ -2732,6 +2857,7 @@ class PlayerController private constructor(
             hasEnteredReadyForActiveMedia = false
             activeExpectedMediaId = readyNext.track.id
             activeStreamSourceId = readyNext.sourceId
+            activeStreamWasUnverifiedFallback = readyNext.isUnverifiedProbeFallback
             activeResolvedTrackId = readyNext.resolvedTrackId
             activeResolvedPlatformCode = readyNext.resolvedPlatformCode ?: readyNext.track.source.code
             activeResolvedTrack = readyNext.resolvedTrack
@@ -2744,7 +2870,7 @@ class PlayerController private constructor(
             lastRecoveryStartPositionMs = 0L
             pendingResumePositionMs = 0L
             pendingQualityOverride = null
-            if (!skipInitSideEffects) PlaybackService.silenceForTransition()
+            if (!skipInitSideEffects) PlaybackService.beginTransitionProjection(readyNext.track, 0L)
 
             _progress.update { it.copy(positionMs = 0L, durationMs = readyNext.track.durationMs) }
             _state.update {
@@ -2946,6 +3072,7 @@ class PlayerController private constructor(
             ).withNavCapabilities()
         }
         persistCursorAsync(force = true, livePosOverride = 0L, liveDurOverride = curDur)
+        if (!skipInitSideEffects) PlaybackService.clearTransitionProjection(refreshSession = true)
         clearFgsHandoffGuard(refreshNotification = true)
         if (!message.isNullOrBlank()) emitMessage(message)
     }
@@ -3092,6 +3219,7 @@ class PlayerController private constructor(
             hasEnteredReadyForActiveMedia = false
             activeExpectedMediaId = latestTrack.id
             activeStreamSourceId = resolved.sourceId
+            activeStreamWasUnverifiedFallback = resolved.isUnverifiedProbeFallback
             activeResolvedTrackId = resolved.resolvedTrack.id
             activeResolvedPlatformCode = resolved.resolvedTrack.source.code
             activeResolvedTrack = resolved.resolvedTrack
@@ -3398,7 +3526,8 @@ class PlayerController private constructor(
                 resolvedTrackId = resolved.resolvedTrack.id,
                 resolvedPlatformCode = resolved.resolvedTrack.source.code,
                 resolvedTrack = resolved.resolvedTrack,
-                cacheKey = cacheKey
+                cacheKey = cacheKey,
+                isUnverifiedProbeFallback = resolved.isUnverifiedProbeFallback
             )
         )
     }
@@ -3449,7 +3578,7 @@ class PlayerController private constructor(
         requiresFreshReloadOnPlay = true
         hasEnteredReadyForActiveMedia = false
         activeExpectedMediaId = track.id
-        if (!skipInitSideEffects) PlaybackService.silenceForTransition()
+        if (!skipInitSideEffects) PlaybackService.beginTransitionProjection(track, resumePositionMs)
 
         allowAutoSkipForCurrentLoad = PlaybackRecoveryPolicy.resolveAllowAutoSkipForLoad(
             currentAllowAutoSkip = allowAutoSkipForCurrentLoad,
@@ -3466,6 +3595,7 @@ class PlayerController private constructor(
                 failedTrackIdsForCurrentTrack.clear()
             }
             activeStreamSourceId = null
+            activeStreamWasUnverifiedFallback = false
             activeResolvedTrackId = null
             activeResolvedPlatformCode = null
             activeResolvedTrack = null
@@ -3512,6 +3642,7 @@ class PlayerController private constructor(
 
             // 1. Offline-first check: local audio URI
             if (!activeTrack.localUri.isNullOrBlank()) {
+                activeStreamWasUnverifiedFallback = false
                 startPlaybackOnMedia3(
                     requestId = requestId,
                     track = activeTrack,
@@ -3528,6 +3659,7 @@ class PlayerController private constructor(
                 val cachedPath = downloadManager.getLocalCachedPath(activeTrack.id, activeTrack.durationMs)
                     ?: resolveValidatedCachedFilePath(activeTrack)
                 if (!cachedPath.isNullOrBlank()) {
+                    activeStreamWasUnverifiedFallback = false
                     startPlaybackOnMedia3(
                         requestId = requestId,
                         track = activeTrack,
@@ -3566,6 +3698,7 @@ class PlayerController private constructor(
 
             streamResult.onSuccess { resolved ->
                 activeStreamSourceId = resolved.sourceId
+                activeStreamWasUnverifiedFallback = resolved.isUnverifiedProbeFallback
                 activeResolvedTrackId = resolved.resolvedTrack.id
                 activeResolvedPlatformCode = resolved.resolvedTrack.source.code
                 activeResolvedTrack = resolved.resolvedTrack
@@ -3609,6 +3742,7 @@ class PlayerController private constructor(
                 val liveIdx = _state.value.queue.indexOfFirst { it.id == latestTrack.id }
                     .takeIf { it >= 0 } ?: _state.value.currentIndex
                 val isUnsupportedPlatformError = err is UserApiManager.UnsupportedSourcePlatformException
+                val isWeakNetworkError = err is UserApiManager.WeakNetworkResolveException
                 val disableAutoSkipForUnsupportedPlatform =
                     err is UserApiManager.UnsupportedSourcePlatformException && !err.allowCrossPlatformFallback
                 handleAllSourcesFailed(
@@ -3619,7 +3753,8 @@ class PlayerController private constructor(
                     allowNetworkAutoResume = !disableAutoSkipForUnsupportedPlatform && !strictSourceLock,
                     resumePositionMs = resumePositionMs,
                     fallbackErrorMessage = err.message ?: "无法播放《${latestTrack.title}》",
-                    preferFallbackErrorOnStop = isUnsupportedPlatformError || strictSourceLock
+                    preferFallbackErrorOnStop = isUnsupportedPlatformError || strictSourceLock || isWeakNetworkError,
+                    isTransientNetworkFailure = isWeakNetworkError
                 )
             }
         }
@@ -3633,7 +3768,8 @@ class PlayerController private constructor(
         allowNetworkAutoResume: Boolean = true,
         resumePositionMs: Long,
         fallbackErrorMessage: String?,
-        preferFallbackErrorOnStop: Boolean = false
+        preferFallbackErrorOnStop: Boolean = false,
+        isTransientNetworkFailure: Boolean = false
     ) {
         val liveState = _state.value
         val hasReadySource = userApiManager.hasReadySource()
@@ -3651,7 +3787,8 @@ class PlayerController private constructor(
             autoSkippedIndices = autoSkippedTrackIndices,
             queueNavigator = queueNavigator,
             fallbackErrorMessage = fallbackErrorMessage,
-            preferFallbackErrorOnStop = preferFallbackErrorOnStop
+            preferFallbackErrorOnStop = preferFallbackErrorOnStop,
+            isTransientNetworkFailure = isTransientNetworkFailure
         )
         when (decision) {
             is AutoSkipDecision.SkipTo -> {
@@ -3719,6 +3856,7 @@ class PlayerController private constructor(
                         positionMs = resumePositionMs
                     )
                 }
+                if (!skipInitSideEffects) PlaybackService.clearTransitionProjection(refreshSession = true)
                 clearFgsHandoffGuard(refreshNotification = true)
                 _events.tryEmit(
                     PlayerUiEvent(
@@ -3839,6 +3977,7 @@ class PlayerController private constructor(
                 requiresFreshReloadOnPlay = true
                 hasEnteredReadyForActiveMedia = false
                 _state.update { it.copy(isBuffering = false, isPlaying = false) }
+                if (!skipInitSideEffects) PlaybackService.clearTransitionProjection(refreshSession = true)
                 clearFgsHandoffGuard(refreshNotification = true)
             }
             return
@@ -4147,7 +4286,8 @@ class PlayerController private constructor(
         lockedSourceId: String? = null,
         activeSourceId: String? = state.activeStreamSourceId,
         activeResolvedTrack: Track? = null,
-        lyricsLoadedForTrackId: String? = null
+        lyricsLoadedForTrackId: String? = null,
+        hasEnteredReady: Boolean = false
     ) {
         _state.value = state
         _progress.value = PlaybackProgress(positionMs = state.positionMs, durationMs = state.durationMs)
@@ -4158,7 +4298,10 @@ class PlayerController private constructor(
         this.activeResolvedTrackId = activeResolvedTrack?.id
         this.activeResolvedPlatformCode = activeResolvedTrack?.source?.code
         this.lyricsLoadedForTrackId = lyricsLoadedForTrackId
+        this.hasEnteredReadyForActiveMedia = hasEnteredReady
     }
+
+    internal fun hasEnteredReadyForActiveMediaForTesting(): Boolean = hasEnteredReadyForActiveMedia
 
     internal fun invokeLoadLyricsForTesting(track: Track, resolvedTrack: Track? = null) {
         loadLyricsAsync(track, resolvedTrack = resolvedTrack)

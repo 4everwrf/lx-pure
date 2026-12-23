@@ -412,7 +412,8 @@ object PlaybackRecoveryPolicy {
         autoSkippedIndices: Set<Int>,
         queueNavigator: QueueNavigator,
         fallbackErrorMessage: String? = null,
-        preferFallbackErrorOnStop: Boolean = false
+        preferFallbackErrorOnStop: Boolean = false,
+        isTransientNetworkFailure: Boolean = false
     ): AutoSkipDecision {
         if (!hasReadySource && !isLocalTrack) {
             return AutoSkipDecision.Stop(
@@ -441,6 +442,12 @@ object PlaybackRecoveryPolicy {
         if (!isNetworkConnected) {
             return AutoSkipDecision.Stop(
                 noticeMessage = fallbackErrorMessage ?: "网络连接不可用，请恢复网络后重试",
+                promptImportSource = false
+            )
+        }
+        if (isTransientNetworkFailure) {
+            return AutoSkipDecision.Stop(
+                noticeMessage = fallbackErrorMessage ?: "网络信号较弱，解析超时，点击播放重试",
                 promptImportSource = false
             )
         }

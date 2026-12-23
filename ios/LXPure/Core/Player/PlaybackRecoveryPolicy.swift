@@ -54,6 +54,23 @@ enum PlaybackRecoveryPolicy {
         min(max(queueSize, 0), maxAutoSkipTracksCap)
     }
 
+    static func shouldAutoSkipOnFailure(
+        isLocalTrack: Bool,
+        allowAutoSkip: Bool,
+        isSourceLocked: Bool,
+        unsupportedWithoutFallback: Bool,
+        isNetworkConnected: Bool,
+        isTransientNetworkFailure: Bool = false
+    ) -> Bool {
+        if isLocalTrack { return false }
+        if !allowAutoSkip { return false }
+        if isSourceLocked { return false }
+        if unsupportedWithoutFallback { return false }
+        if !isNetworkConnected { return false }
+        if isTransientNetworkFailure { return false }
+        return true
+    }
+
     private static let transientUrlErrorCodes: Set<Int> = [
         NSURLErrorTimedOut,
         NSURLErrorCannotFindHost,

@@ -1,6 +1,12 @@
 import Combine
 import Foundation
 
+enum StreamProbeVerdict: Equatable, Sendable {
+    case playable
+    case timedOut
+    case rejected
+}
+
 struct ResolvedStream: Sendable {
     let url: String
     let quality: AudioQuality
@@ -10,6 +16,29 @@ struct ResolvedStream: Sendable {
     let switchedPlatform: Bool
     let switchedSource: Bool
     let sourceRevision: String
+    let isUnverifiedProbeFallback: Bool
+
+    init(
+        url: String,
+        quality: AudioQuality,
+        resolvedTrack: Track,
+        sourceId: String,
+        providerName: String,
+        switchedPlatform: Bool,
+        switchedSource: Bool,
+        sourceRevision: String,
+        isUnverifiedProbeFallback: Bool = false
+    ) {
+        self.url = url
+        self.quality = quality
+        self.resolvedTrack = resolvedTrack
+        self.sourceId = sourceId
+        self.providerName = providerName
+        self.switchedPlatform = switchedPlatform
+        self.switchedSource = switchedSource
+        self.sourceRevision = sourceRevision
+        self.isUnverifiedProbeFallback = isUnverifiedProbeFallback
+    }
 }
 
 struct SourceUpdateResult: Sendable {
@@ -73,11 +102,13 @@ struct SourceImportBatchResult: Sendable {
 final class UserApiManager: ObservableObject, @unchecked Sendable {
     @MainActor @Published private(set) var sources: [UserApiSource] = []
 
-    private static let scriptUrlTimeoutSec: Double = 4.0
-    private static let streamProbeTimeoutSec: Double = 2.2
-    private static let resolveTotalBudgetSec: TimeInterval = 16.0
-    private static let initialReadyGraceSec: TimeInterval = 0.6
-    private static let cooldownDurationSec: TimeInterval = 45.0
+    static let scriptUrlTimeoutSec: Double = 6.5
+    static let phaseBScriptUrlTimeoutSec: Double = 8.0
+    static let streamProbeTimeoutSec: Double = 3.8
+    static let resolveTotalBudgetSec: TimeInterval = 22.0
+    static let initialReadyGraceSec: TimeInterval = 0.6
+    static let cooldownDurationSec: TimeInterval = 45.0
+    static let timeoutCooldownDurationSec: TimeInterval = 15.0
     private static let maxScriptDownloadBytes: Int = LxScriptParser.maxBundlePayloadBytes
     private static let chromeUserAgent =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
@@ -112,7 +143,8 @@ final class UserApiManager: ObservableObject, @unchecked Sendable {
             lower.contains("下架") ||
             lower.contains("不存在") ||
             lower.contains("not found") ||
-            lower.contains("404")
+            lower.contains("404") ||
+            lower.contains("所有音质")
     }
 
     private let libraryStore: LibraryStore
@@ -120,6 +152,10 @@ final class UserApiManager: ObservableObject, @unchecked Sendable {
     private let probeSession: URLSession
     private let aggregator: MusicAggregator
     private let networkAdvisor: NetworkQualityAdvisor
+    private let scriptUrlTimeoutSec: Double
+    private let phaseBScriptUrlTimeoutSec: Double
+    private let streamProbeTimeoutSec: Double
+    private let resolveTotalBudgetSec: TimeInterval
 
     private let lock = NSLock()
     private var runtimes: [String: LxJsRuntime] = [:]
@@ -142,16 +178,24 @@ final class UserApiManager: ObservableObject, @unchecked Sendable {
         libraryStore: LibraryStore,
         session: URLSession,
         aggregator: MusicAggregator,
-        networkAdvisor: NetworkQualityAdvisor
+        networkAdvisor: NetworkQualityAdvisor,
+        scriptUrlTimeoutSec: Double = UserApiManager.scriptUrlTimeoutSec,
+        phaseBScriptUrlTimeoutSec: Double = UserApiManager.phaseBScriptUrlTimeoutSec,
+        streamProbeTimeoutSec: Double = UserApiManager.streamProbeTimeoutSec,
+        resolveTotalBudgetSec: TimeInterval = UserApiManager.resolveTotalBudgetSec
     ) {
         self.libraryStore = libraryStore
         self.session = session
         self.aggregator = aggregator
         self.networkAdvisor = networkAdvisor
+        self.scriptUrlTimeoutSec = scriptUrlTimeoutSec
+        self.phaseBScriptUrlTimeoutSec = phaseBScriptUrlTimeoutSec
+        self.streamProbeTimeoutSec = streamProbeTimeoutSec
+        self.resolveTotalBudgetSec = resolveTotalBudgetSec
 
         let probeConfig = URLSessionConfiguration.ephemeral
-        probeConfig.timeoutIntervalForRequest = Self.streamProbeTimeoutSec
-        probeConfig.timeoutIntervalForResource = Self.streamProbeTimeoutSec + 0.5
+        probeConfig.timeoutIntervalForRequest = streamProbeTimeoutSec
+        probeConfig.timeoutIntervalForResource = streamProbeTimeoutSec + 0.5
         if let protocolClasses = session.configuration.protocolClasses, !protocolClasses.isEmpty {
             probeConfig.protocolClasses = protocolClasses
         }
@@ -234,6 +278,24 @@ final class UserApiManager: ObservableObject, @unchecked Sendable {
         }
     }
 
+    /// Identifies transient script/HTTP timeout failures that should only enter short cooldown
+    /// without permanently pruning the source-platform pair from Phase B serial recovery.
+    static func isTransientTimeoutFailure(_ rawMessage: String?) -> Bool {
+        let lower = (rawMessage ?? "").lowercased()
+        guard !lower.isEmpty else { return false }
+        return lower.contains("超时") ||
+            lower.contains("timeout") ||
+            lower.contains("timed out")
+    }
+
+    private static func isNetworkTransportError(_ rawMessage: String?) -> Bool {
+        let lower = (rawMessage ?? "").lowercased()
+        guard !lower.isEmpty else { return false }
+        return lower.contains("无法连接") ||
+            lower.contains("连接失败") ||
+            lower.contains("校验失败")
+    }
+
     /// Distinguishes infrastructure/runtime failures from per-track/per-tier misses
     /// so FLAC -> 320k -> 128k fallback stays intact on healthy sources.
     static func isTransportOrRuntimeFailure(_ rawMessage: String?) -> Bool {
@@ -245,6 +307,9 @@ final class UserApiManager: ObservableObject, @unchecked Sendable {
             lower.contains("无法连接") ||
             lower.contains("连接失败") ||
             lower.contains("校验失败") ||
+            lower.contains("chain validation") ||
+            lower.contains("certificate") ||
+            lower.contains("获取服务器令牌失败") ||
             lower.contains("运行异常") ||
             lower.contains("引擎") ||
             lower.contains("未正确注册") ||
@@ -962,7 +1027,7 @@ final class UserApiManager: ObservableObject, @unchecked Sendable {
         await awaitInitialLoadIfNeeded(preferredSourceId: effectivePreferredId)
         if Task.isCancelled { return .failure(CancellationError()) }
 
-        let deadline = Date().addingTimeInterval(Self.resolveTotalBudgetSec)
+        let deadline = Date().addingTimeInterval(resolveTotalBudgetSec)
         let allSources = currentSources()
         let lockedTargetSource: UserApiSource? = strictSourceLock
             ? effectivePreferredId.flatMap { targetId in allSources.first(where: { $0.id == targetId }) }
@@ -1022,6 +1087,9 @@ final class UserApiManager: ObservableObject, @unchecked Sendable {
         let prunedPlatformsBox = PrunedSetBox(initial: excludedSourcePlatforms)
         let prunedTracksBox = PrunedSetBox(initial: excludedSourceTracks)
         let missCounterBox = MissCounterBox()
+        let platformTimeoutCounts = MissCounterBox()
+        let failureBreakdown = FailureBreakdownBox()
+        let timedOutFallbackBox = TimedOutFallbackBox()
 
         var attemptedTrackIds = excludedTrackIds
         let attachedAlts: [Track]
@@ -1043,7 +1111,7 @@ final class UserApiManager: ObservableObject, @unchecked Sendable {
         }
         var matchedCrossPlatformCount = attachedAlts.count
 
-        // Phase A: Healthy (non-cooling) sources — Primary -> Attached Alts -> Dynamic Alts
+        // Phase A: Healthy (non-cooling) sources — Primary -> Attached Alts
         if !excludedTrackIds.contains(track.id) && (!strictSourceLock || hasReadyForTrackPlatform) {
             attemptedTrackIds.insert(track.id)
             if let resolved = await tryResolveTracks(
@@ -1056,6 +1124,9 @@ final class UserApiManager: ObservableObject, @unchecked Sendable {
                 prunedPlatformsBox: prunedPlatformsBox,
                 prunedTracksBox: prunedTracksBox,
                 missCounterBox: missCounterBox,
+                platformTimeoutCounts: platformTimeoutCounts,
+                failureBreakdown: failureBreakdown,
+                timedOutFallbackBox: timedOutFallbackBox,
                 includeCooling: false,
                 deadline: deadline
             ) {
@@ -1064,12 +1135,104 @@ final class UserApiManager: ObservableObject, @unchecked Sendable {
         }
         if Task.isCancelled { return .failure(CancellationError()) }
 
+        if allowCrossPlatformFallback && !attachedAlts.isEmpty && Date() < deadline {
+            attachedAlts.forEach { attemptedTrackIds.insert($0.id) }
+            if let resolved = await tryResolveTracks(
+                tracks: attachedAlts,
+                preferredQuality: preferredQuality,
+                sources: readySources,
+                switchedPlatform: true,
+                preferredSourceId: effectivePreferredId,
+                strictSourceLock: strictSourceLock,
+                prunedPlatformsBox: prunedPlatformsBox,
+                prunedTracksBox: prunedTracksBox,
+                missCounterBox: missCounterBox,
+                platformTimeoutCounts: platformTimeoutCounts,
+                failureBreakdown: failureBreakdown,
+                timedOutFallbackBox: timedOutFallbackBox,
+                includeCooling: false,
+                deadline: deadline
+            ) {
+                return .success(resolved)
+            }
+        }
+        if Task.isCancelled { return .failure(CancellationError()) }
+
+        // If all healthy non-cooling waves/tiers on primary & attached alts produced no verified
+        // .playable winner, hand back the first resolve-wide probe-timeout fallback immediately
+        // instead of burning 10+s on dynamic cross-platform search + Phase B.
+        if let fallback = timedOutFallbackBox.value() {
+            return .success(fallback)
+        }
+
+        // Weak-network ordering fix: when Phase A failed purely due to timeout/network errors
+        // (zero explicit resource misses), give the original track a calm serial Phase B retry
+        // BEFORE spending remaining budget on cross-platform search.
+        let phaseABreakdown = failureBreakdown.snapshot()
+        var ranPhaseBOnOriginalTrack = false
+        if !strictSourceLock &&
+            !excludedTrackIds.contains(track.id) &&
+            phaseABreakdown.timeoutOrNetworkFailureCount > 0 &&
+            phaseABreakdown.explicitResourceMissCount == 0 &&
+            Date() < deadline {
+            ranPhaseBOnOriginalTrack = true
+            if let resolved = await tryResolveTracks(
+                tracks: [track],
+                preferredQuality: preferredQuality,
+                sources: readySources,
+                switchedPlatform: false,
+                preferredSourceId: effectivePreferredId,
+                strictSourceLock: false,
+                prunedPlatformsBox: prunedPlatformsBox,
+                prunedTracksBox: prunedTracksBox,
+                missCounterBox: missCounterBox,
+                platformTimeoutCounts: platformTimeoutCounts,
+                failureBreakdown: failureBreakdown,
+                timedOutFallbackBox: timedOutFallbackBox,
+                includeCooling: true,
+                deadline: deadline
+            ) {
+                return .success(resolved)
+            }
+            if Task.isCancelled { return .failure(CancellationError()) }
+        }
+
         var dynamicCandidates: [Track] = []
         if allowCrossPlatformFallback && Date() < deadline {
-            if !attachedAlts.isEmpty {
-                attachedAlts.forEach { attemptedTrackIds.insert($0.id) }
+            let triedCodes = Set(([track] + attachedAlts).map { $0.source.code.lowercased() })
+            let searchableSupported = Set(
+                readySources
+                    .flatMap { $0.supportedPlatforms.keys }
+                    .map { $0.lowercased() }
+                    .filter { Self.searchablePlatformCodes.contains($0) }
+            )
+            let remainingCodes = searchableSupported.subtracting(triedCodes)
+            let searchCodes = remainingCodes.isEmpty ? searchableSupported : remainingCodes
+
+            let searchBudget = min(3.5, max(deadline.timeIntervalSinceNow, 0.5))
+            let rawDynamicAlts: [Track] = searchCodes.isEmpty ? [] : (
+                await Self.withTimeoutOrNil(seconds: searchBudget) {
+                    await self.aggregator.findAlternativeTracks(for: track, allowedPlatformCodes: searchCodes)
+                } ?? []
+            )
+            if Task.isCancelled { return .failure(CancellationError()) }
+
+            let unexcludedDynamic = rawDynamicAlts.filter { !attemptedTrackIds.contains($0.id) }
+            let dynamicAlts: [Track]
+            if strictSourceLock, let lockedTargetSource {
+                dynamicAlts = unexcludedDynamic.filter {
+                    lockedTargetSource.supportedPlatforms[$0.source.code.lowercased()] != nil
+                }
+            } else {
+                dynamicAlts = unexcludedDynamic
+            }
+            matchedCrossPlatformCount += dynamicAlts.count
+            if !dynamicAlts.isEmpty {
+                var seenPlatforms = Set<MusicSource>()
+                dynamicCandidates = Array(dynamicAlts.filter { seenPlatforms.insert($0.source).inserted }.prefix(3))
+                dynamicCandidates.forEach { attemptedTrackIds.insert($0.id) }
                 if let resolved = await tryResolveTracks(
-                    tracks: attachedAlts,
+                    tracks: dynamicCandidates,
                     preferredQuality: preferredQuality,
                     sources: readySources,
                     switchedPlatform: true,
@@ -1078,70 +1241,21 @@ final class UserApiManager: ObservableObject, @unchecked Sendable {
                     prunedPlatformsBox: prunedPlatformsBox,
                     prunedTracksBox: prunedTracksBox,
                     missCounterBox: missCounterBox,
+                    platformTimeoutCounts: platformTimeoutCounts,
+                    failureBreakdown: failureBreakdown,
+                    timedOutFallbackBox: timedOutFallbackBox,
                     includeCooling: false,
                     deadline: deadline
                 ) {
                     return .success(resolved)
                 }
             }
-            if Task.isCancelled { return .failure(CancellationError()) }
-
-            if Date() < deadline {
-                let triedCodes = Set(([track] + attachedAlts).map { $0.source.code.lowercased() })
-                let searchableSupported = Set(
-                    readySources
-                        .flatMap { $0.supportedPlatforms.keys }
-                        .map { $0.lowercased() }
-                        .filter { Self.searchablePlatformCodes.contains($0) }
-                )
-                let remainingCodes = searchableSupported.subtracting(triedCodes)
-                let searchCodes = remainingCodes.isEmpty ? searchableSupported : remainingCodes
-
-                let searchBudget = min(3.5, max(deadline.timeIntervalSinceNow, 0.5))
-                let rawDynamicAlts: [Track] = searchCodes.isEmpty ? [] : (
-                    await Self.withTimeoutOrNil(seconds: searchBudget) {
-                        await self.aggregator.findAlternativeTracks(for: track, allowedPlatformCodes: searchCodes)
-                    } ?? []
-                )
-                if Task.isCancelled { return .failure(CancellationError()) }
-
-                let unexcludedDynamic = rawDynamicAlts.filter { !attemptedTrackIds.contains($0.id) }
-                let dynamicAlts: [Track]
-                if strictSourceLock, let lockedTargetSource {
-                    dynamicAlts = unexcludedDynamic.filter {
-                        lockedTargetSource.supportedPlatforms[$0.source.code.lowercased()] != nil
-                    }
-                } else {
-                    dynamicAlts = unexcludedDynamic
-                }
-                matchedCrossPlatformCount += dynamicAlts.count
-                if !dynamicAlts.isEmpty {
-                    var seenPlatforms = Set<MusicSource>()
-                    dynamicCandidates = Array(dynamicAlts.filter { seenPlatforms.insert($0.source).inserted }.prefix(3))
-                    dynamicCandidates.forEach { attemptedTrackIds.insert($0.id) }
-                    if let resolved = await tryResolveTracks(
-                        tracks: dynamicCandidates,
-                        preferredQuality: preferredQuality,
-                        sources: readySources,
-                        switchedPlatform: true,
-                        preferredSourceId: effectivePreferredId,
-                        strictSourceLock: strictSourceLock,
-                        prunedPlatformsBox: prunedPlatformsBox,
-                        prunedTracksBox: prunedTracksBox,
-                        missCounterBox: missCounterBox,
-                        includeCooling: false,
-                        deadline: deadline
-                    ) {
-                        return .success(resolved)
-                    }
-                }
-            }
         }
         if Task.isCancelled { return .failure(CancellationError()) }
 
-        // Phase B: Cooling sources fallback ONLY after healthy primary & cross-platform alternates are exhausted
+        // Phase B: Cooling sources serial fallback after healthy primary & cross-platform alternates are exhausted
         if Date() < deadline && !strictSourceLock {
-            if !excludedTrackIds.contains(track.id),
+            if !ranPhaseBOnOriginalTrack && !excludedTrackIds.contains(track.id),
                let resolved = await tryResolveTracks(
                    tracks: [track],
                    preferredQuality: preferredQuality,
@@ -1152,6 +1266,9 @@ final class UserApiManager: ObservableObject, @unchecked Sendable {
                    prunedPlatformsBox: prunedPlatformsBox,
                    prunedTracksBox: prunedTracksBox,
                    missCounterBox: missCounterBox,
+                   platformTimeoutCounts: platformTimeoutCounts,
+                   failureBreakdown: failureBreakdown,
+                   timedOutFallbackBox: timedOutFallbackBox,
                    includeCooling: true,
                    deadline: deadline
                ) {
@@ -1172,6 +1289,9 @@ final class UserApiManager: ObservableObject, @unchecked Sendable {
                    prunedPlatformsBox: prunedPlatformsBox,
                    prunedTracksBox: prunedTracksBox,
                    missCounterBox: missCounterBox,
+                   platformTimeoutCounts: platformTimeoutCounts,
+                   failureBreakdown: failureBreakdown,
+                   timedOutFallbackBox: timedOutFallbackBox,
                    includeCooling: true,
                    deadline: deadline
                ) {
@@ -1180,6 +1300,9 @@ final class UserApiManager: ObservableObject, @unchecked Sendable {
         }
 
         if Task.isCancelled { return .failure(CancellationError()) }
+        if let fallback = timedOutFallbackBox.value() {
+            return .success(fallback)
+        }
         if strictSourceLock, let lockedTargetSource {
             if !hasReadyForTrackPlatform && matchedCrossPlatformCount == 0 {
                 return .failure(LxRuntimeError.message(
@@ -1193,6 +1316,12 @@ final class UserApiManager: ObservableObject, @unchecked Sendable {
         if !hasReadyForTrackPlatform && matchedCrossPlatformCount == 0 {
             return .failure(LxRuntimeError.message(
                 "当前自定义音源不支持\(track.source.displayName)，且暂未在其他平台匹配到《\(track.title)》"
+            ))
+        }
+        let finalBreakdown = failureBreakdown.snapshot()
+        if finalBreakdown.timeoutOrNetworkFailureCount > 0 && finalBreakdown.explicitResourceMissCount == 0 {
+            return .failure(LxRuntimeError.weakNetworkTimeout(
+                "网络信号较弱，解析《\(track.title)》超时，点击播放重试"
             ))
         }
         return .failure(LxRuntimeError.message("所有音源与平台均无法获取《\(track.title)》的可用音频流"))
@@ -1226,6 +1355,9 @@ final class UserApiManager: ObservableObject, @unchecked Sendable {
         prunedPlatformsBox: PrunedSetBox,
         prunedTracksBox: PrunedSetBox,
         missCounterBox: MissCounterBox,
+        platformTimeoutCounts: MissCounterBox,
+        failureBreakdown: FailureBreakdownBox,
+        timedOutFallbackBox: TimedOutFallbackBox,
         includeCooling: Bool,
         deadline: Date
     ) async -> ResolvedStream? {
@@ -1238,6 +1370,9 @@ final class UserApiManager: ObservableObject, @unchecked Sendable {
             let otherSources = sources.filter { $0.id != preferredSourceId }
             if !preferredSources.isEmpty {
                 if !includeCooling {
+                    let preferredConcurrency = networkAdvisor.isMeteredNetwork() ? 2 : 4
+                    var timedOutInPhaseA = false
+                    var lastAttemptedQuality: AudioQuality?
                     for quality in qualityChain {
                         if Task.isCancelled || Date() >= deadline { return nil }
                         let candidates = buildTierCandidates(
@@ -1252,19 +1387,143 @@ final class UserApiManager: ObservableObject, @unchecked Sendable {
                             ignoreCooldown: true
                         )
                         if candidates.isEmpty { continue }
-                        if let winner = await raceFirstValid(
+                        lastAttemptedQuality = quality
+                        let timeoutsBefore = failureBreakdown.snapshot().timeoutOrNetworkFailureCount
+                        if let winner = await raceCandidatesSlidingWindow(
                             candidates: candidates,
+                            qualityChain: qualityChain,
                             prunedPlatformsBox: prunedPlatformsBox,
                             prunedTracksBox: prunedTracksBox,
                             missCounterBox: missCounterBox,
-                            switchedSourceOnWin: false,
+                            platformTimeoutCounts: platformTimeoutCounts,
+                            failureBreakdown: failureBreakdown,
+                            timedOutFallbackBox: timedOutFallbackBox,
+                            includeCooling: false,
+                            maxConcurrency: preferredConcurrency,
+                            scriptTimeoutSec: scriptUrlTimeoutSec,
+                            initialSwitched: false,
+                            switchOnOverflow: false,
+                            allowLowerTierRetryOnFirstTimeout: false,
                             deadline: deadline
                         ) {
                             return winner
                         }
+                        if failureBreakdown.snapshot().timeoutOrNetworkFailureCount > timeoutsBefore {
+                            timedOutInPhaseA = true
+                            break
+                        }
                     }
+                    if strictSourceLock {
+                        // Only execute relaxed 128k script retry when the locked source actually timed out
+                        // obtaining a URL (not when its script already succeeded and saved a probe-timeout fallback).
+                        if timedOutInPhaseA && timedOutFallbackBox.value() == nil && !Task.isCancelled && Date() < deadline {
+                            let q128Candidates = buildTierCandidates(
+                                tracks: tracks,
+                                quality: .q128k,
+                                sources: preferredSources,
+                                switchedPlatform: switchedPlatform,
+                                prunedPlatformsBox: prunedPlatformsBox,
+                                prunedTracksBox: prunedTracksBox,
+                                missCounterBox: missCounterBox,
+                                includeCooling: false,
+                                ignoreCooldown: true
+                            )
+                            let retryCandidates: [ResolveCandidate]
+                            if !q128Candidates.isEmpty {
+                                retryCandidates = q128Candidates
+                            } else {
+                                let preferredCandidates = buildTierCandidates(
+                                    tracks: tracks,
+                                    quality: preferredQuality,
+                                    sources: preferredSources,
+                                    switchedPlatform: switchedPlatform,
+                                    prunedPlatformsBox: prunedPlatformsBox,
+                                    prunedTracksBox: prunedTracksBox,
+                                    missCounterBox: missCounterBox,
+                                    includeCooling: false,
+                                    ignoreCooldown: true
+                                )
+                                if !preferredCandidates.isEmpty {
+                                    retryCandidates = preferredCandidates
+                                } else if let fallbackQuality = lastAttemptedQuality {
+                                    retryCandidates = buildTierCandidates(
+                                        tracks: tracks,
+                                        quality: fallbackQuality,
+                                        sources: preferredSources,
+                                        switchedPlatform: switchedPlatform,
+                                        prunedPlatformsBox: prunedPlatformsBox,
+                                        prunedTracksBox: prunedTracksBox,
+                                        missCounterBox: missCounterBox,
+                                        includeCooling: false,
+                                        ignoreCooldown: true
+                                    )
+                                } else {
+                                    retryCandidates = []
+                                }
+                            }
+                            if let singleRetry = retryCandidates.first {
+                                return await raceCandidatesSlidingWindow(
+                                    candidates: [singleRetry],
+                                    qualityChain: qualityChain,
+                                    prunedPlatformsBox: prunedPlatformsBox,
+                                    prunedTracksBox: prunedTracksBox,
+                                    missCounterBox: missCounterBox,
+                                    platformTimeoutCounts: platformTimeoutCounts,
+                                    failureBreakdown: failureBreakdown,
+                                    timedOutFallbackBox: timedOutFallbackBox,
+                                    includeCooling: true,
+                                    maxConcurrency: 1,
+                                    scriptTimeoutSec: phaseBScriptUrlTimeoutSec,
+                                    initialSwitched: false,
+                                    switchOnOverflow: false,
+                                    allowLowerTierRetryOnFirstTimeout: false,
+                                    deadline: deadline
+                                )
+                            }
+                        }
+                        return nil
+                    }
+                    if otherSources.isEmpty || Task.isCancelled || Date() >= deadline {
+                        return nil
+                    }
+                    return await tryResolveQualityTiersOrdered(
+                        tracks: tracks,
+                        qualityChain: qualityChain,
+                        sources: otherSources,
+                        switchedPlatform: switchedPlatform,
+                        prunedPlatformsBox: prunedPlatformsBox,
+                        prunedTracksBox: prunedTracksBox,
+                        missCounterBox: missCounterBox,
+                        platformTimeoutCounts: platformTimeoutCounts,
+                        failureBreakdown: failureBreakdown,
+                        timedOutFallbackBox: timedOutFallbackBox,
+                        includeCooling: false,
+                        initialSwitched: true,
+                        deadline: deadline
+                    )
                 }
-                if strictSourceLock || otherSources.isEmpty || Task.isCancelled || Date() >= deadline {
+
+                if strictSourceLock || Task.isCancelled || Date() >= deadline {
+                    return nil
+                }
+                if let preferredWinner = await tryResolveQualityTiersOrdered(
+                    tracks: tracks,
+                    qualityChain: qualityChain,
+                    sources: preferredSources,
+                    switchedPlatform: switchedPlatform,
+                    prunedPlatformsBox: prunedPlatformsBox,
+                    prunedTracksBox: prunedTracksBox,
+                    missCounterBox: missCounterBox,
+                    platformTimeoutCounts: platformTimeoutCounts,
+                    failureBreakdown: failureBreakdown,
+                    timedOutFallbackBox: timedOutFallbackBox,
+                    includeCooling: true,
+                    initialSwitched: false,
+                    deadline: deadline
+                ) {
+                    return preferredWinner
+                }
+                if otherSources.isEmpty || Task.isCancelled || Date() >= deadline {
                     return nil
                 }
                 return await tryResolveQualityTiersOrdered(
@@ -1275,7 +1534,10 @@ final class UserApiManager: ObservableObject, @unchecked Sendable {
                     prunedPlatformsBox: prunedPlatformsBox,
                     prunedTracksBox: prunedTracksBox,
                     missCounterBox: missCounterBox,
-                    includeCooling: includeCooling,
+                    platformTimeoutCounts: platformTimeoutCounts,
+                    failureBreakdown: failureBreakdown,
+                    timedOutFallbackBox: timedOutFallbackBox,
+                    includeCooling: true,
                     initialSwitched: true,
                     deadline: deadline
                 )
@@ -1294,6 +1556,9 @@ final class UserApiManager: ObservableObject, @unchecked Sendable {
             prunedPlatformsBox: prunedPlatformsBox,
             prunedTracksBox: prunedTracksBox,
             missCounterBox: missCounterBox,
+            platformTimeoutCounts: platformTimeoutCounts,
+            failureBreakdown: failureBreakdown,
+            timedOutFallbackBox: timedOutFallbackBox,
             includeCooling: includeCooling,
             initialSwitched: false,
             deadline: deadline
@@ -1308,10 +1573,15 @@ final class UserApiManager: ObservableObject, @unchecked Sendable {
         prunedPlatformsBox: PrunedSetBox,
         prunedTracksBox: PrunedSetBox,
         missCounterBox: MissCounterBox,
+        platformTimeoutCounts: MissCounterBox,
+        failureBreakdown: FailureBreakdownBox,
+        timedOutFallbackBox: TimedOutFallbackBox,
         includeCooling: Bool,
         initialSwitched: Bool,
         deadline: Date
     ) async -> ResolvedStream? {
+        let maxConcurrency = includeCooling ? 1 : (networkAdvisor.isMeteredNetwork() ? 2 : 4)
+        let tierScriptTimeout = includeCooling ? phaseBScriptUrlTimeoutSec : scriptUrlTimeoutSec
         for quality in qualityChain {
             if Task.isCancelled || Date() >= deadline { return nil }
             let candidates = buildTierCandidates(
@@ -1326,12 +1596,21 @@ final class UserApiManager: ObservableObject, @unchecked Sendable {
             )
             if candidates.isEmpty { continue }
 
-            if let winner = await raceInBalancedWaves(
+            if let winner = await raceCandidatesSlidingWindow(
                 candidates: candidates,
+                qualityChain: qualityChain,
                 prunedPlatformsBox: prunedPlatformsBox,
                 prunedTracksBox: prunedTracksBox,
                 missCounterBox: missCounterBox,
+                platformTimeoutCounts: platformTimeoutCounts,
+                failureBreakdown: failureBreakdown,
+                timedOutFallbackBox: timedOutFallbackBox,
+                includeCooling: includeCooling,
+                maxConcurrency: maxConcurrency,
+                scriptTimeoutSec: tierScriptTimeout,
                 initialSwitched: initialSwitched,
+                switchOnOverflow: true,
+                allowLowerTierRetryOnFirstTimeout: !includeCooling,
                 deadline: deadline
             ) {
                 return winner
@@ -1385,153 +1664,360 @@ final class UserApiManager: ObservableObject, @unchecked Sendable {
         return result
     }
 
-    private func raceInBalancedWaves(
-        candidates: [ResolveCandidate],
-        prunedPlatformsBox: PrunedSetBox,
-        prunedTracksBox: PrunedSetBox,
-        missCounterBox: MissCounterBox,
-        initialSwitched: Bool,
-        deadline: Date
-    ) async -> ResolvedStream? {
-        let waveSize = networkAdvisor.isMeteredNetwork() ? 2 : 3
-        let waves = stride(from: 0, to: candidates.count, by: waveSize).map {
-            Array(candidates[$0..<min($0 + waveSize, candidates.count)])
-        }
-        for (waveIdx, wave) in waves.enumerated() {
-            if Task.isCancelled || Date() >= deadline { return nil }
-            if let winner = await raceFirstValid(
-                candidates: wave,
-                prunedPlatformsBox: prunedPlatformsBox,
-                prunedTracksBox: prunedTracksBox,
-                missCounterBox: missCounterBox,
-                switchedSourceOnWin: initialSwitched || waveIdx > 0,
-                deadline: deadline
-            ) {
-                return winner
-            }
-        }
-        return nil
+    private enum RaceCandidateOutcome: Sendable {
+        case playable(ResolvedStream)
+        case failed
+        case waveTimeout
     }
 
-    private func raceFirstValid(
-        candidates: [ResolveCandidate],
+    private static func hasLowerSupportedQualityTier(
+        for source: UserApiSource,
+        platformCode: String,
+        currentQuality: AudioQuality,
+        qualityChain: [AudioQuality]
+    ) -> Bool {
+        guard let currentIdx = qualityChain.firstIndex(of: currentQuality),
+              currentIdx + 1 < qualityChain.count,
+              let supportedQualities = source.supportedPlatforms[platformCode] else {
+            return false
+        }
+        for lowerQuality in qualityChain[(currentIdx + 1)...] {
+            if supportedQualities.contains(lowerQuality.lxType) ||
+                (supportedQualities.isEmpty && lowerQuality == .q128k) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private func evaluateCandidate(
+        _ candidate: ResolveCandidate,
+        candidateIndex: Int,
+        maxConcurrency: Int,
+        qualityChain: [AudioQuality],
         prunedPlatformsBox: PrunedSetBox,
         prunedTracksBox: PrunedSetBox,
         missCounterBox: MissCounterBox,
-        switchedSourceOnWin: Bool,
+        platformTimeoutCounts: MissCounterBox,
+        failureBreakdown: FailureBreakdownBox,
+        timedOutFallbackBox: TimedOutFallbackBox,
+        includeCooling: Bool,
+        scriptTimeoutSec: Double,
+        initialSwitched: Bool,
+        switchOnOverflow: Bool,
+        allowLowerTierRetryOnFirstTimeout: Bool,
+        deadline: Date
+    ) async -> RaceCandidateOutcome {
+        guard !Task.isCancelled else { return .failed }
+        let platformCode = candidate.track.source.code.lowercased()
+        let platKey = Self.sourcePlatformKey(sourceId: candidate.source.id, platformCode: platformCode)
+        let trackKey = Self.sourceTrackKey(sourceId: candidate.source.id, trackId: candidate.track.id)
+        let switchedSourceOnWin = initialSwitched || (switchOnOverflow && candidateIndex >= maxConcurrency)
+        let start = Date()
+
+        let activeRuntime: LxJsRuntime?
+        if let existing = candidate.runtime {
+            activeRuntime = existing
+        } else {
+            activeRuntime = await ensureRuntimeReady(for: candidate.source)
+        }
+        if Task.isCancelled { return .failed }
+
+        guard let runtime = activeRuntime else {
+            prunedPlatformsBox.insert(platKey)
+            markCooldown(
+                sourceId: candidate.source.id,
+                platformCode: platformCode,
+                duration: Self.cooldownDurationSec
+            )
+            return .failed
+        }
+
+        let reqTimeout = min(scriptTimeoutSec, max(deadline.timeIntervalSinceNow, 0.5))
+        let res = await runtime.requestMusicUrl(
+            track: candidate.track,
+            quality: candidate.quality,
+            timeoutSeconds: reqTimeout
+        )
+        if Task.isCancelled { return .failed }
+
+        switch res {
+        case .success(let url):
+            let verdict = await probePlayableAudioUrl(url, expectedDurationMs: candidate.track.durationMs)
+            if Task.isCancelled { return .failed }
+            switch verdict {
+            case .playable:
+                let elapsed = max(Int64(Date().timeIntervalSince(start) * 1000.0), 1)
+                clearCooldown(key: platKey)
+                await updateSourceState(id: candidate.source.id) { item in
+                    if item.status == .ready {
+                        item.latencyMs = elapsed
+                        item.errorMessage = nil
+                    }
+                }
+                return .playable(ResolvedStream(
+                    url: url,
+                    quality: candidate.quality,
+                    resolvedTrack: candidate.track,
+                    sourceId: candidate.source.id,
+                    providerName: candidate.source.name,
+                    switchedPlatform: candidate.switchedPlatform,
+                    switchedSource: switchedSourceOnWin,
+                    sourceRevision: Self.computeSourceRevision(for: candidate.source),
+                    isUnverifiedProbeFallback: false
+                ))
+
+            case .timedOut:
+                failureBreakdown.recordTimeoutOrNetworkFailure()
+                markCooldown(
+                    sourceId: candidate.source.id,
+                    platformCode: platformCode,
+                    duration: Self.timeoutCooldownDurationSec
+                )
+                timedOutFallbackBox.recordIfEmpty(ResolvedStream(
+                    url: url,
+                    quality: candidate.quality,
+                    resolvedTrack: candidate.track,
+                    sourceId: candidate.source.id,
+                    providerName: candidate.source.name,
+                    switchedPlatform: candidate.switchedPlatform,
+                    switchedSource: switchedSourceOnWin,
+                    sourceRevision: Self.computeSourceRevision(for: candidate.source),
+                    isUnverifiedProbeFallback: true
+                ))
+                return .failed
+
+            case .rejected:
+                failureBreakdown.recordExplicitResourceMiss()
+                _ = missCounterBox.increment(trackKey)
+                if candidate.quality == .q128k {
+                    prunedTracksBox.insert(trackKey)
+                }
+                return .failed
+            }
+
+        case .failure(let error):
+            if error is CancellationError || Task.isCancelled {
+                return .failed
+            }
+            let msg = error.localizedDescription
+            if Self.isTransientTimeoutFailure(msg) {
+                failureBreakdown.recordTimeoutOrNetworkFailure()
+                let timeoutCount = platformTimeoutCounts.increment(platKey)
+                let hasLowerTier = allowLowerTierRetryOnFirstTimeout && Self.hasLowerSupportedQualityTier(
+                    for: candidate.source,
+                    platformCode: platformCode,
+                    currentQuality: candidate.quality,
+                    qualityChain: qualityChain
+                )
+                if includeCooling || timeoutCount >= 2 || !hasLowerTier {
+                    markCooldown(
+                        sourceId: candidate.source.id,
+                        platformCode: platformCode,
+                        duration: Self.timeoutCooldownDurationSec
+                    )
+                }
+            } else if Self.isTransportOrRuntimeFailure(msg) {
+                if Self.isNetworkTransportError(msg) {
+                    failureBreakdown.recordTimeoutOrNetworkFailure()
+                }
+                prunedPlatformsBox.insert(platKey)
+                markCooldown(
+                    sourceId: candidate.source.id,
+                    platformCode: platformCode,
+                    duration: Self.cooldownDurationSec
+                )
+            } else if Self.isDeterministicTrackMiss(msg) {
+                failureBreakdown.recordExplicitResourceMiss()
+                prunedTracksBox.insert(trackKey)
+            } else {
+                failureBreakdown.recordExplicitResourceMiss()
+                _ = missCounterBox.increment(trackKey)
+                if candidate.quality == .q128k {
+                    prunedTracksBox.insert(trackKey)
+                }
+            }
+            return .failed
+        }
+    }
+
+    /// Bounded sliding-window candidate racing: immediately backfills freed concurrency slots
+    /// whenever a fast-failing source finishes instead of stalling behind rigid barrier waves.
+    /// Phase B (`includeCooling == true`) passes `maxConcurrency = 1` for strict serial execution.
+    private func raceCandidatesSlidingWindow(
+        candidates: [ResolveCandidate],
+        qualityChain: [AudioQuality],
+        prunedPlatformsBox: PrunedSetBox,
+        prunedTracksBox: PrunedSetBox,
+        missCounterBox: MissCounterBox,
+        platformTimeoutCounts: MissCounterBox,
+        failureBreakdown: FailureBreakdownBox,
+        timedOutFallbackBox: TimedOutFallbackBox,
+        includeCooling: Bool,
+        maxConcurrency: Int,
+        scriptTimeoutSec: Double,
+        initialSwitched: Bool,
+        switchOnOverflow: Bool,
+        allowLowerTierRetryOnFirstTimeout: Bool,
         deadline: Date
     ) async -> ResolvedStream? {
         let remainingSec = deadline.timeIntervalSinceNow
         guard !candidates.isEmpty, !Task.isCancelled, remainingSec > 0.25 else { return nil }
-        return await withTaskGroup(of: ResolvedStream?.self) { group in
-            for candidate in candidates {
+        let boundedConcurrency = max(maxConcurrency, 1)
+        let watchdogSec: Double
+        if candidates.count > boundedConcurrency {
+            watchdogSec = remainingSec
+        } else {
+            watchdogSec = min(scriptTimeoutSec + streamProbeTimeoutSec + 0.8, remainingSec)
+        }
+
+        return await withTaskGroup(of: RaceCandidateOutcome.self) { group in
+            let initialCount = min(boundedConcurrency, candidates.count)
+            for idx in 0..<initialCount {
+                let candidate = candidates[idx]
                 group.addTask { [weak self] in
-                    guard let self, !Task.isCancelled else { return nil }
-                    let platformCode = candidate.track.source.code.lowercased()
-                    let platKey = Self.sourcePlatformKey(sourceId: candidate.source.id, platformCode: platformCode)
-                    let trackKey = Self.sourceTrackKey(sourceId: candidate.source.id, trackId: candidate.track.id)
-                    let start = Date()
-
-                    let activeRuntime: LxJsRuntime?
-                    if let existing = candidate.runtime {
-                        activeRuntime = existing
-                    } else {
-                        activeRuntime = await self.ensureRuntimeReady(for: candidate.source)
-                    }
-                    if Task.isCancelled { return nil }
-
-                    guard let runtime = activeRuntime else {
-                        prunedPlatformsBox.insert(platKey)
-                        self.markCooldown(sourceId: candidate.source.id, platformCode: platformCode)
-                        return nil
-                    }
-
-                    let reqTimeout = min(Self.scriptUrlTimeoutSec, max(deadline.timeIntervalSinceNow, 0.5))
-                    let res = await runtime.requestMusicUrl(
-                        track: candidate.track,
-                        quality: candidate.quality,
-                        timeoutSeconds: reqTimeout
+                    guard let self else { return .failed }
+                    return await self.evaluateCandidate(
+                        candidate,
+                        candidateIndex: idx,
+                        maxConcurrency: boundedConcurrency,
+                        qualityChain: qualityChain,
+                        prunedPlatformsBox: prunedPlatformsBox,
+                        prunedTracksBox: prunedTracksBox,
+                        missCounterBox: missCounterBox,
+                        platformTimeoutCounts: platformTimeoutCounts,
+                        failureBreakdown: failureBreakdown,
+                        timedOutFallbackBox: timedOutFallbackBox,
+                        includeCooling: includeCooling,
+                        scriptTimeoutSec: scriptTimeoutSec,
+                        initialSwitched: initialSwitched,
+                        switchOnOverflow: switchOnOverflow,
+                        allowLowerTierRetryOnFirstTimeout: allowLowerTierRetryOnFirstTimeout,
+                        deadline: deadline
                     )
-                    if Task.isCancelled { return nil }
-
-                    switch res {
-                    case .success(let url):
-                        let playable = await self.verifyPlayableAudioUrl(url, expectedDurationMs: candidate.track.durationMs)
-                        if Task.isCancelled { return nil }
-                        if playable {
-                            let elapsed = max(Int64(Date().timeIntervalSince(start) * 1000.0), 1)
-                            self.clearCooldown(key: platKey)
-                            await self.updateSourceState(id: candidate.source.id) { item in
-                                if item.status == .ready {
-                                    item.latencyMs = elapsed
-                                    item.errorMessage = nil
-                                }
-                            }
-                            return ResolvedStream(
-                                url: url,
-                                quality: candidate.quality,
-                                resolvedTrack: candidate.track,
-                                sourceId: candidate.source.id,
-                                providerName: candidate.source.name,
-                                switchedPlatform: candidate.switchedPlatform,
-                                switchedSource: switchedSourceOnWin,
-                                sourceRevision: Self.computeSourceRevision(for: candidate.source)
-                            )
-                        }
-                        _ = missCounterBox.increment(trackKey)
-                        if candidate.quality == .q128k {
-                            prunedTracksBox.insert(trackKey)
-                        }
-                        return nil
-
-                    case .failure(let error):
-                        if error is CancellationError || Task.isCancelled {
-                            return nil
-                        }
-                        let msg = error.localizedDescription
-                        if Self.isTransportOrRuntimeFailure(msg) {
-                            prunedPlatformsBox.insert(platKey)
-                            self.markCooldown(sourceId: candidate.source.id, platformCode: platformCode)
-                        } else if Self.isDeterministicTrackMiss(msg) {
-                            prunedTracksBox.insert(trackKey)
-                        } else {
-                            _ = missCounterBox.increment(trackKey)
-                            if candidate.quality == .q128k {
-                                prunedTracksBox.insert(trackKey)
-                            }
-                        }
-                        return nil
-                    }
                 }
             }
 
-            for await result in group {
-                if let winner = result {
+            group.addTask {
+                let ns = UInt64(max(watchdogSec, 0.05) * 1_000_000_000)
+                try? await Task.sleep(nanoseconds: ns)
+                return .waveTimeout
+            }
+
+            var nextIndex = initialCount
+            var remainingCandidates = candidates.count
+            for await outcome in group {
+                switch outcome {
+                case .playable(let winner):
                     group.cancelAll()
                     return winner
+                case .failed:
+                    remainingCandidates -= 1
+                    if nextIndex < candidates.count && Date() < deadline && !Task.isCancelled {
+                        let idx = nextIndex
+                        let candidate = candidates[idx]
+                        nextIndex += 1
+                        group.addTask { [weak self] in
+                            guard let self else { return .failed }
+                            return await self.evaluateCandidate(
+                                candidate,
+                                candidateIndex: idx,
+                                maxConcurrency: boundedConcurrency,
+                                qualityChain: qualityChain,
+                                prunedPlatformsBox: prunedPlatformsBox,
+                                prunedTracksBox: prunedTracksBox,
+                                missCounterBox: missCounterBox,
+                                platformTimeoutCounts: platformTimeoutCounts,
+                                failureBreakdown: failureBreakdown,
+                                timedOutFallbackBox: timedOutFallbackBox,
+                                includeCooling: includeCooling,
+                                scriptTimeoutSec: scriptTimeoutSec,
+                                initialSwitched: initialSwitched,
+                                switchOnOverflow: switchOnOverflow,
+                                allowLowerTierRetryOnFirstTimeout: allowLowerTierRetryOnFirstTimeout,
+                                deadline: deadline
+                            )
+                        }
+                    } else if nextIndex < candidates.count {
+                        remainingCandidates -= (candidates.count - nextIndex)
+                        nextIndex = candidates.count
+                    }
+                    if remainingCandidates <= 0 {
+                        group.cancelAll()
+                        return nil
+                    }
+                case .waveTimeout:
+                    group.cancelAll()
+                    return nil
                 }
             }
             return nil
         }
     }
 
-    private enum ProbeOutcome { case playable, retryWithoutRange, rejected }
+    private enum ProbeOutcome: Equatable, Sendable {
+        case playable
+        case retryWithoutRange
+        case timedOut
+        case rejected
+    }
 
-    /// Header-only live stream probe using `URLSession.bytes(for:)` so CDNs ignoring `Range`
-    /// never download 30-80MB audio files into RAM, with automatic HEAD fallback on 416/501.
-    /// Rejects suspected VIP trial previews whose full byte size falls below the bitrate floor.
-    private func verifyPlayableAudioUrl(_ urlString: String, expectedDurationMs: Int64 = 0) async -> Bool {
-        guard !Task.isCancelled, let url = LxJsRuntime.parseLenientURL(urlString) else { return false }
-        let rangeOutcome = await executeProbeRequest(url: url, useRange: true, expectedDurationMs: expectedDurationMs)
-        if rangeOutcome == .playable { return true }
-        if rangeOutcome == .retryWithoutRange {
-            return await executeProbeRequest(url: url, useRange: false, expectedDurationMs: expectedDurationMs) == .playable
+    private static func isTimeoutError(_ error: Error) -> Bool {
+        if let urlErr = error as? URLError, urlErr.code == .timedOut {
+            return true
+        }
+        let nsErr = error as NSError
+        if nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorTimedOut {
+            return true
+        }
+        if let underlying = nsErr.userInfo[NSUnderlyingErrorKey] as? NSError,
+           underlying.domain == NSURLErrorDomain && underlying.code == NSURLErrorTimedOut {
+            return true
         }
         return false
     }
 
+    private static func isCancelledError(_ error: Error) -> Bool {
+        if error is CancellationError {
+            return true
+        }
+        if let urlErr = error as? URLError, urlErr.code == .cancelled {
+            return true
+        }
+        let nsErr = error as NSError
+        return nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled
+    }
+
+    /// Three-state header-only live stream probe using `URLSession.bytes(for:)` so CDNs ignoring `Range`
+    /// never download 30-80MB audio files into RAM, with automatic HEAD fallback on 416/501.
+    /// Classifies weak-network probe timeouts as `.timedOut` while strictly rejecting invalid HTTP/MIME
+    /// responses and suspected VIP trial previews as `.rejected`.
+    func probePlayableAudioUrl(_ urlString: String, expectedDurationMs: Int64 = 0) async -> StreamProbeVerdict {
+        guard !Task.isCancelled, let url = LxJsRuntime.parseLenientURL(urlString) else { return .rejected }
+        let rangeOutcome = await executeProbeRequest(url: url, useRange: true, expectedDurationMs: expectedDurationMs)
+        switch rangeOutcome {
+        case .playable:
+            return .playable
+        case .timedOut:
+            return .timedOut
+        case .rejected:
+            return .rejected
+        case .retryWithoutRange:
+            let headOutcome = await executeProbeRequest(url: url, useRange: false, expectedDurationMs: expectedDurationMs)
+            switch headOutcome {
+            case .playable: return .playable
+            case .timedOut: return .timedOut
+            case .rejected, .retryWithoutRange: return .rejected
+            }
+        }
+    }
+
+    private func verifyPlayableAudioUrl(_ urlString: String, expectedDurationMs: Int64 = 0) async -> Bool {
+        await probePlayableAudioUrl(urlString, expectedDurationMs: expectedDurationMs) == .playable
+    }
+
     private func executeProbeRequest(url: URL, useRange: Bool, expectedDurationMs: Int64 = 0) async -> ProbeOutcome {
-        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: Self.streamProbeTimeoutSec)
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: streamProbeTimeoutSec)
         req.httpMethod = useRange ? "GET" : "HEAD"
         req.setValue(Self.chromeUserAgent, forHTTPHeaderField: "User-Agent")
         if useRange {
@@ -1591,7 +2077,21 @@ final class UserApiManager: ObservableObject, @unchecked Sendable {
                         }
                     }
                 } catch {
-                    if Task.isCancelled { return .rejected }
+                    if Task.isCancelled || Self.isCancelledError(error) { return .rejected }
+                    if Self.isTimeoutError(error) {
+                        let partialInspection = PlaybackRecoveryPolicy.inspectAudioHeader(
+                            headerBytes,
+                            totalBytes: totalBytes
+                        )
+                        if PlaybackRecoveryPolicy.isSuspectedPreviewProbeResult(
+                            expectedDurationMs: expectedDurationMs,
+                            totalBytes: totalBytes,
+                            headerInspection: partialInspection
+                        ) {
+                            return .rejected
+                        }
+                        return .timedOut
+                    }
                 }
             }
             let headerInspection = PlaybackRecoveryPolicy.inspectAudioHeader(
@@ -1607,6 +2107,12 @@ final class UserApiManager: ObservableObject, @unchecked Sendable {
             }
             return .playable
         } catch {
+            if Task.isCancelled || Self.isCancelledError(error) {
+                return .rejected
+            }
+            if Self.isTimeoutError(error) {
+                return .timedOut
+            }
             return .rejected
         }
     }
@@ -1752,7 +2258,7 @@ final class UserApiManager: ObservableObject, @unchecked Sendable {
     }
 
     private func cooldownKey(sourceId: String, platformCode: String) -> String {
-        "\(sourceId)_\(platformCode)"
+        Self.sourcePlatformKey(sourceId: sourceId, platformCode: platformCode)
     }
 
     private func isInCooldown(key: String) -> Bool {
@@ -1766,10 +2272,14 @@ final class UserApiManager: ObservableObject, @unchecked Sendable {
         }
     }
 
-    private func markCooldown(sourceId: String, platformCode: String) {
+    private func markCooldown(
+        sourceId: String,
+        platformCode: String,
+        duration: TimeInterval = UserApiManager.cooldownDurationSec
+    ) {
         let key = cooldownKey(sourceId: sourceId, platformCode: platformCode)
         withLock {
-            platformCooldowns[key] = Date().addingTimeInterval(Self.cooldownDurationSec)
+            platformCooldowns[key] = Date().addingTimeInterval(duration)
         }
     }
 
@@ -1867,5 +2377,56 @@ private final class MissCounterBox: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return counts[key] ?? 0
+    }
+}
+
+private struct FailureBreakdownSnapshot: Sendable {
+    let timeoutOrNetworkFailureCount: Int
+    let explicitResourceMissCount: Int
+}
+
+private final class FailureBreakdownBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var timeoutOrNetworkFailureCount: Int = 0
+    private var explicitResourceMissCount: Int = 0
+
+    func recordTimeoutOrNetworkFailure() {
+        lock.lock()
+        timeoutOrNetworkFailureCount += 1
+        lock.unlock()
+    }
+
+    func recordExplicitResourceMiss() {
+        lock.lock()
+        explicitResourceMissCount += 1
+        lock.unlock()
+    }
+
+    func snapshot() -> FailureBreakdownSnapshot {
+        lock.lock()
+        defer { lock.unlock() }
+        return FailureBreakdownSnapshot(
+            timeoutOrNetworkFailureCount: timeoutOrNetworkFailureCount,
+            explicitResourceMissCount: explicitResourceMissCount
+        )
+    }
+}
+
+private final class TimedOutFallbackBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: ResolvedStream?
+
+    func recordIfEmpty(_ stream: ResolvedStream) {
+        lock.lock()
+        if stored == nil {
+            stored = stream
+        }
+        lock.unlock()
+    }
+
+    func value() -> ResolvedStream? {
+        lock.lock()
+        defer { lock.unlock() }
+        return stored
     }
 }

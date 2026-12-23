@@ -18,13 +18,22 @@ struct ScriptInitResult: Sendable {
     }
 }
 
-enum LxRuntimeError: LocalizedError {
+enum LxRuntimeError: LocalizedError, Sendable {
     case message(String)
+    case weakNetworkTimeout(String)
 
     var errorDescription: String? {
         switch self {
         case .message(let msg): return msg
+        case .weakNetworkTimeout(let msg): return msg
         }
+    }
+
+    var isWeakNetworkTimeout: Bool {
+        if case .weakNetworkTimeout = self {
+            return true
+        }
+        return false
     }
 }
 
@@ -182,7 +191,10 @@ final class LxJsRuntime: @unchecked Sendable {
             lower.contains("reset by peer") {
             return "音源服务器连接失败"
         }
-        if lower.contains("ssl") || lower.contains("certificate") || lower.contains("ats") {
+        if lower.contains("ssl") ||
+            lower.contains("certificate") ||
+            lower.contains("chain validation") ||
+            lower.contains("ats") {
             return "安全连接校验失败"
         }
         if lower.contains("syntaxerror") || lower.contains("referenceerror") || lower.contains("typeerror") {

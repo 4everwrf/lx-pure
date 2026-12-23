@@ -234,6 +234,8 @@ class LxQuickJsRuntime(
 
                 lower.contains("ssl") ||
                     lower.contains("certpath") ||
+                    lower.contains("chain validation") ||
+                    lower.contains("certificate") ||
                     lower.contains("handshake") ||
                     lower.contains("hostname") ->
                     "安全连接校验失败"
@@ -602,7 +604,7 @@ class LxQuickJsRuntime(
                 if (destroyed.get() || httpCallTracker.isCancelled(requestKey)) return@launch
 
                 val method = options?.get("method").asStringOrNull()?.uppercase(Locale.ROOT) ?: "GET"
-                val timeoutMs = options?.get("timeout").asIntOrNull()?.toLong()?.coerceIn(1_000L, 10_000L) ?: 6_500L
+                val timeoutMs = options?.get("timeout").asIntOrNull()?.toLong()?.coerceIn(1_000L, 10_000L) ?: 8_000L
                 val isBinary = options?.get("binary").asBooleanOrNull() == true
                 val followMax = options?.get("follow_max").asIntOrNull()
 

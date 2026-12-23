@@ -3577,6 +3577,127 @@ final class CoreProtocolTests: XCTestCase {
         let reloadedTrue = SettingsStore(defaults: defaults)
         XCTAssertTrue(reloadedTrue.settings.disableAutoPlayOnLaunch)
     }
+
+    func testWeakNetworkTimeoutClassifierAndPolicyParity() {
+        // 1. Exact weak-network timeout & cooldown contract parity with Android
+        XCTAssertEqual(UserApiManager.scriptUrlTimeoutSec, 6.5, accuracy: 0.001)
+        XCTAssertEqual(UserApiManager.phaseBScriptUrlTimeoutSec, 8.0, accuracy: 0.001)
+        XCTAssertEqual(UserApiManager.streamProbeTimeoutSec, 3.8, accuracy: 0.001)
+        XCTAssertEqual(UserApiManager.resolveTotalBudgetSec, 22.0, accuracy: 0.001)
+        XCTAssertEqual(UserApiManager.cooldownDurationSec, 45.0, accuracy: 0.001)
+        XCTAssertEqual(UserApiManager.timeoutCooldownDurationSec, 15.0, accuracy: 0.001)
+        XCTAssertEqual(UserApiManager.initialReadyGraceSec, 0.6, accuracy: 0.001)
+
+        // 2. Transient timeout vs hard transport/runtime failure vs per-track miss classification
+        XCTAssertTrue(UserApiManager.isTransientTimeoutFailure("请求超时，请检查网络连接"))
+        XCTAssertTrue(UserApiManager.isTransientTimeoutFailure("Request Timeout"))
+        XCTAssertTrue(UserApiManager.isTransientTimeoutFailure("The request timed out."))
+        XCTAssertTrue(UserApiManager.isTransportOrRuntimeFailure("请求超时，请检查网络连接"))
+
+        XCTAssertFalse(UserApiManager.isTransientTimeoutFailure("无法连接音源服务器，请检查网络"))
+        XCTAssertTrue(UserApiManager.isTransportOrRuntimeFailure("无法连接音源服务器，请检查网络"))
+        XCTAssertFalse(UserApiManager.isTransientTimeoutFailure("音源服务器连接失败"))
+        XCTAssertTrue(UserApiManager.isTransportOrRuntimeFailure("音源服务器连接失败"))
+        XCTAssertFalse(UserApiManager.isTransientTimeoutFailure("安全连接校验失败"))
+        XCTAssertTrue(UserApiManager.isTransportOrRuntimeFailure("安全连接校验失败"))
+        XCTAssertEqual(LxJsRuntime.formatFriendlyError("Chain validation failed"), "安全连接校验失败")
+        XCTAssertEqual(LxJsRuntime.formatFriendlyError("SSL certificate verify failed"), "安全连接校验失败")
+        XCTAssertTrue(UserApiManager.isTransportOrRuntimeFailure("Chain validation failed"))
+        XCTAssertTrue(UserApiManager.isTransportOrRuntimeFailure("SSL certificate error"))
+        XCTAssertTrue(UserApiManager.isTransportOrRuntimeFailure("获取服务器令牌失败"))
+        XCTAssertFalse(UserApiManager.isTransientTimeoutFailure("获取服务器令牌失败"))
+        XCTAssertTrue(UserApiManager.isDeterministicTrackMiss("所有音质尝试均失败"))
+        XCTAssertFalse(UserApiManager.isTransientTimeoutFailure("音源脚本运行异常"))
+        XCTAssertTrue(UserApiManager.isTransportOrRuntimeFailure("音源脚本运行异常"))
+        XCTAssertFalse(UserApiManager.isTransientTimeoutFailure("音源已卸载"))
+        XCTAssertTrue(UserApiManager.isTransportOrRuntimeFailure("音源已卸载"))
+
+        XCTAssertFalse(UserApiManager.isTransientTimeoutFailure("该歌曲暂无版权"))
+        XCTAssertFalse(UserApiManager.isTransportOrRuntimeFailure("该歌曲暂无版权"))
+        XCTAssertFalse(UserApiManager.isTransientTimeoutFailure("HTTP 403 Forbidden"))
+        XCTAssertFalse(UserApiManager.isTransientTimeoutFailure(nil))
+        XCTAssertFalse(UserApiManager.isTransientTimeoutFailure(""))
+
+        // 3. LxRuntimeError.weakNetworkTimeout distinction
+        let weakErr = LxRuntimeError.weakNetworkTimeout("网络信号较弱，解析《晴天》超时，点击播放重试")
+        XCTAssertTrue(weakErr.isWeakNetworkTimeout)
+        XCTAssertEqual(weakErr.errorDescription, "网络信号较弱，解析《晴天》超时，点击播放重试")
+        let normalErr = LxRuntimeError.message("所有音源与平台均无法获取《晴天》的可用音频流")
+        XCTAssertFalse(normalErr.isWeakNetworkTimeout)
+        XCTAssertEqual(normalErr.errorDescription, "所有音源与平台均无法获取《晴天》的可用音频流")
+
+        // 4. PlaybackRecoveryPolicy.shouldAutoSkipOnFailure suppresses false skip on weak-network timeout
+        XCTAssertTrue(
+            PlaybackRecoveryPolicy.shouldAutoSkipOnFailure(
+                isLocalTrack: false,
+                allowAutoSkip: true,
+                isSourceLocked: false,
+                unsupportedWithoutFallback: false,
+                isNetworkConnected: true,
+                isTransientNetworkFailure: false
+            )
+        )
+        XCTAssertFalse(
+            PlaybackRecoveryPolicy.shouldAutoSkipOnFailure(
+                isLocalTrack: false,
+                allowAutoSkip: true,
+                isSourceLocked: false,
+                unsupportedWithoutFallback: false,
+                isNetworkConnected: true,
+                isTransientNetworkFailure: true
+            )
+        )
+        XCTAssertFalse(
+            PlaybackRecoveryPolicy.shouldAutoSkipOnFailure(
+                isLocalTrack: false,
+                allowAutoSkip: true,
+                isSourceLocked: false,
+                unsupportedWithoutFallback: false,
+                isNetworkConnected: false,
+                isTransientNetworkFailure: false
+            )
+        )
+        XCTAssertFalse(
+            PlaybackRecoveryPolicy.shouldAutoSkipOnFailure(
+                isLocalTrack: true,
+                allowAutoSkip: true,
+                isSourceLocked: false,
+                unsupportedWithoutFallback: false,
+                isNetworkConnected: true,
+                isTransientNetworkFailure: false
+            )
+        )
+        XCTAssertFalse(
+            PlaybackRecoveryPolicy.shouldAutoSkipOnFailure(
+                isLocalTrack: false,
+                allowAutoSkip: true,
+                isSourceLocked: true,
+                unsupportedWithoutFallback: false,
+                isNetworkConnected: true,
+                isTransientNetworkFailure: false
+            )
+        )
+        XCTAssertFalse(
+            PlaybackRecoveryPolicy.shouldAutoSkipOnFailure(
+                isLocalTrack: false,
+                allowAutoSkip: true,
+                isSourceLocked: false,
+                unsupportedWithoutFallback: true,
+                isNetworkConnected: true,
+                isTransientNetworkFailure: false
+            )
+        )
+        XCTAssertFalse(
+            PlaybackRecoveryPolicy.shouldAutoSkipOnFailure(
+                isLocalTrack: false,
+                allowAutoSkip: false,
+                isSourceLocked: false,
+                unsupportedWithoutFallback: false,
+                isNetworkConnected: true,
+                isTransientNetworkFailure: false
+            )
+        )
+    }
 }
 
 private final class SendableBoolLog: @unchecked Sendable {

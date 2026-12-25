@@ -160,7 +160,7 @@ jobs:
   ios-build:
     needs: meta
     if: needs.meta.outputs.should_release == 'true'
-    runs-on: macos-15
+    runs-on: macos-15-intel
     outputs:
       ipa_name: ${{ steps.package.outputs.ipa_name }}
       ipa_sha256: ${{ steps.package.outputs.ipa_sha256 }}

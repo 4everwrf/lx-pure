@@ -301,7 +301,7 @@ final class UserApiManager: ObservableObject, @unchecked Sendable {
             lower.contains("timed out")
     }
 
-    private static func isNetworkTransportError(_ rawMessage: String?) -> Bool {
+    static func isNetworkTransportError(_ rawMessage: String?) -> Bool {
         let lower = (rawMessage ?? "").lowercased()
         guard !lower.isEmpty else { return false }
         return lower.contains("无法连接") ||
@@ -323,6 +323,8 @@ final class UserApiManager: ObservableObject, @unchecked Sendable {
             lower.contains("chain validation") ||
             lower.contains("certificate") ||
             lower.contains("获取服务器令牌失败") ||
+            lower.contains("通道未登录") ||
+            lower.contains("未登录或返回提示音频") ||
             lower.contains("运行异常") ||
             lower.contains("引擎") ||
             lower.contains("未正确注册") ||
@@ -1177,6 +1179,7 @@ final class UserApiManager: ObservableObject, @unchecked Sendable {
                 let stage0Snap = stage0Breakdown.snapshot()
                 let hintExhausted =
                     prunedTracksBox.contains(hintTrackKey) ||
+                    (prunedPlatformsBox.contains(hintPlatKey) && stage0Snap.timeoutOrNetworkFailureCount == 0) ||
                     (!hintSupports128k &&
                         stage0Snap.explicitResourceMissCount > 0 &&
                         stage0Snap.timeoutOrNetworkFailureCount == 0 &&
@@ -2375,6 +2378,9 @@ final class UserApiManager: ObservableObject, @unchecked Sendable {
         expectedArtist: String = ""
     ) async -> StreamProbeVerdict {
         guard !Task.isCancelled, let url = LxJsRuntime.parseLenientURL(urlString) else { return .rejected }
+        if PlaybackRecoveryPolicy.isSuspectedNoticeOrErrorStreamUrl(url.absoluteString) {
+            return .rejected
+        }
         let rangeOutcome = await executeProbeRequest(
             url: url,
             useRange: true,
@@ -2438,7 +2444,7 @@ final class UserApiManager: ObservableObject, @unchecked Sendable {
         let hasExpectedTrackIdentity = !expectedTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
             !expectedArtist.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let shouldInspectHeader = hasExpectedTrackIdentity ||
-            expectedDurationMs >= PlaybackRecoveryPolicy.minExpectedDurationForPreviewCheckMs
+            expectedDurationMs >= PlaybackRecoveryPolicy.minExpectedDurationForNoticeStubCheckMs
 
         do {
             let response: URLResponse
@@ -2459,11 +2465,13 @@ final class UserApiManager: ObservableObject, @unchecked Sendable {
             guard httpResp.statusCode == 200 || httpResp.statusCode == 206 else {
                 return .rejected
             }
+            if PlaybackRecoveryPolicy.isSuspectedNoticeOrErrorStreamUrl(httpResp.url?.absoluteString) {
+                return .rejected
+            }
             let contentType = (httpResp.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
-            if contentType.contains("text/html") ||
+            if contentType.hasPrefix("text/") ||
                 contentType.contains("application/json") ||
                 contentType.contains("application/xml") ||
-                contentType.contains("text/xml") ||
                 contentType.contains("application/javascript") ||
                 contentType.hasPrefix("image/") {
                 return .rejected
@@ -2497,7 +2505,7 @@ final class UserApiManager: ObservableObject, @unchecked Sendable {
                             headerBytes,
                             totalBytes: totalBytes
                         )
-                        if PlaybackRecoveryPolicy.isSuspectedPreviewProbeResult(
+                        if PlaybackRecoveryPolicy.isSuspectedPreviewOrNoticeProbeResult(
                             expectedDurationMs: expectedDurationMs,
                             totalBytes: totalBytes,
                             headerInspection: partialInspection
@@ -2521,7 +2529,7 @@ final class UserApiManager: ObservableObject, @unchecked Sendable {
                 headerBytes,
                 totalBytes: totalBytes
             )
-            if PlaybackRecoveryPolicy.isSuspectedPreviewProbeResult(
+            if PlaybackRecoveryPolicy.isSuspectedPreviewOrNoticeProbeResult(
                 expectedDurationMs: expectedDurationMs,
                 totalBytes: totalBytes,
                 headerInspection: headerInspection

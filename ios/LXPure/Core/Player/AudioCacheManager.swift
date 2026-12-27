@@ -101,7 +101,7 @@ final class AudioCacheManager: @unchecked Sendable {
                let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
                let size = attrs[.size] as? Int64,
                size > 4096 {
-                if PlaybackRecoveryPolicy.isSuspectedPreviewLocalFile(
+                if PlaybackRecoveryPolicy.isSuspectedPreviewOrNoticeLocalFile(
                     at: url,
                     expectedDurationMs: expectedDurationMs
                 ) {
@@ -202,7 +202,7 @@ final class AudioCacheManager: @unchecked Sendable {
                 if httpResp.expectedContentLength > 0 && fileSize < httpResp.expectedContentLength {
                     return
                 }
-                if PlaybackRecoveryPolicy.isSuspectedPreviewLocalFile(
+                if PlaybackRecoveryPolicy.isSuspectedPreviewOrNoticeLocalFile(
                     at: tempUrl,
                     expectedDurationMs: expectedDurationMs
                 ) {

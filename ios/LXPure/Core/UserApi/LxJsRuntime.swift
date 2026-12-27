@@ -23,17 +23,23 @@ struct ScriptHttpTrackMeta: Equatable, Sendable {
     let title: String?
     let artist: String?
     let swappedPair: (String, String)?
+    let returnedRid: String?
+    let reportedBitrateKbps: Int?
 
     init(
         url: String,
         title: String? = nil,
         artist: String? = nil,
-        swappedPair: (String, String)? = nil
+        swappedPair: (String, String)? = nil,
+        returnedRid: String? = nil,
+        reportedBitrateKbps: Int? = nil
     ) {
         self.url = url
         self.title = title
         self.artist = artist
         self.swappedPair = swappedPair
+        self.returnedRid = returnedRid
+        self.reportedBitrateKbps = reportedBitrateKbps
     }
 
     static func == (lhs: ScriptHttpTrackMeta, rhs: ScriptHttpTrackMeta) -> Bool {
@@ -41,7 +47,9 @@ struct ScriptHttpTrackMeta: Equatable, Sendable {
             lhs.title == rhs.title &&
             lhs.artist == rhs.artist &&
             lhs.swappedPair?.0 == rhs.swappedPair?.0 &&
-            lhs.swappedPair?.1 == rhs.swappedPair?.1
+            lhs.swappedPair?.1 == rhs.swappedPair?.1 &&
+            lhs.returnedRid == rhs.returnedRid &&
+            lhs.reportedBitrateKbps == rhs.reportedBitrateKbps
     }
 }
 
@@ -288,6 +296,101 @@ final class LxJsRuntime: @unchecked Sendable {
             }
         }
         return true
+    }
+
+    static func extractTextKeyValueHints(from rawText: String) -> [ScriptHttpTrackMeta] {
+        guard !rawText.isEmpty, rawText.count <= 8_192 else { return [] }
+        var foundUrl: String?
+        var foundRid: String?
+        var foundBitrate: Int?
+        var linesScanned = 0
+
+        for rawLine in rawText.split(whereSeparator: \.isNewline) {
+            if linesScanned >= 64 { break }
+            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            if line.isEmpty { continue }
+            linesScanned += 1
+            guard let eqIdx = line.firstIndex(of: "=") else { continue }
+            let key = line[..<eqIdx].trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let val = line[line.index(after: eqIdx)...].trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !key.isEmpty, !val.isEmpty else { continue }
+            if key == "url" && foundUrl == nil {
+                let lowerVal = val.lowercased()
+                if lowerVal.hasPrefix("http://") || lowerVal.hasPrefix("https://") {
+                    foundUrl = val
+                }
+            } else if key == "rid" && foundRid == nil {
+                var cleaned = val
+                if cleaned.hasPrefix("MUSIC_") || cleaned.hasPrefix("music_") {
+                    cleaned = String(cleaned.dropFirst(6))
+                }
+                cleaned = cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !cleaned.isEmpty {
+                    foundRid = cleaned
+                }
+            } else if key == "bitrate" && foundBitrate == nil {
+                let digits = val.prefix { $0.isNumber }
+                if !digits.isEmpty, let parsed = Int(digits) {
+                    foundBitrate = parsed
+                }
+            }
+        }
+
+        guard let url = foundUrl, (foundRid != nil || foundBitrate != nil) else {
+            return []
+        }
+        return [
+            ScriptHttpTrackMeta(
+                url: url,
+                title: nil,
+                artist: nil,
+                returnedRid: foundRid,
+                reportedBitrateKbps: foundBitrate
+            )
+        ]
+    }
+
+    private static func normalizeExpectedTrackRid(expectedTrackId: String, expectedSongmid: String) -> String {
+        var mid = expectedSongmid.trimmingCharacters(in: .whitespacesAndNewlines)
+        if mid.hasPrefix("MUSIC_") || mid.hasPrefix("music_") {
+            mid = String(mid.dropFirst(6)).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if !mid.isEmpty { return mid }
+        let trimmedId = expectedTrackId.trimmingCharacters(in: .whitespacesAndNewlines)
+        var suffix = trimmedId
+        if let idx = trimmedId.firstIndex(of: "_"), trimmedId.index(after: idx) < trimmedId.endIndex {
+            suffix = String(trimmedId[trimmedId.index(after: idx)...])
+        }
+        if suffix.hasPrefix("MUSIC_") || suffix.hasPrefix("music_") {
+            suffix = String(suffix.dropFirst(6))
+        }
+        return suffix.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    static func hasNoticeOrUnloggedHttpHint(
+        for returnedUrl: String,
+        expectedTrackId: String,
+        expectedSongmid: String,
+        hints: [ScriptHttpTrackMeta]
+    ) -> Bool {
+        guard !hints.isEmpty else { return false }
+        let expectedRid = normalizeExpectedTrackRid(
+            expectedTrackId: expectedTrackId,
+            expectedSongmid: expectedSongmid
+        )
+        guard !expectedRid.isEmpty else { return false }
+        let exactMatched = hints.filter { urlsReferToExactNormalizedResource($0.url, returnedUrl) }
+        let matchedHints = !exactMatched.isEmpty
+            ? exactMatched
+            : hints.filter { urlsReferToSameResource($0.url, returnedUrl) }
+        return matchedHints.contains { hint in
+            guard let br = hint.reportedBitrateKbps, (1...16).contains(br),
+                  let returnedRid = hint.returnedRid?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !returnedRid.isEmpty else {
+                return false
+            }
+            return returnedRid.caseInsensitiveCompare(expectedRid) != .orderedSame
+        }
     }
 
     static func hasIncompatibleMetadataHint(
@@ -1133,11 +1236,17 @@ final class LxJsRuntime: @unchecked Sendable {
                 }
             }
 
-            if !isBinary, let finishedParentKey,
-               bodyPayload is [String: Any] || bodyPayload is [Any] {
-                let hints = Self.extractUrlMetadataHints(from: bodyPayload)
-                if !hints.isEmpty {
-                    self.recordHttpTrackHints(hints, forParentKey: finishedParentKey)
+            if !isBinary, let finishedParentKey {
+                if bodyPayload is [String: Any] || bodyPayload is [Any] {
+                    let hints = Self.extractUrlMetadataHints(from: bodyPayload)
+                    if !hints.isEmpty {
+                        self.recordHttpTrackHints(hints, forParentKey: finishedParentKey)
+                    }
+                } else if let textBody = bodyPayload as? String {
+                    let kvHints = Self.extractTextKeyValueHints(from: textBody)
+                    if !kvHints.isEmpty {
+                        self.recordHttpTrackHints(kvHints, forParentKey: finishedParentKey)
+                    }
                 }
             }
 
@@ -1294,6 +1403,17 @@ final class LxJsRuntime: @unchecked Sendable {
                 let trimmedUrl = rawUrl.trimmingCharacters(in: .whitespacesAndNewlines)
                 let lower = trimmedUrl.lowercased()
                 if lower.hasPrefix("http://") || lower.hasPrefix("https://") {
+                    if Self.hasNoticeOrUnloggedHttpHint(
+                        for: trimmedUrl,
+                        expectedTrackId: track.id,
+                        expectedSongmid: track.songmid,
+                        hints: recordedHints
+                    ) {
+                        return .failure(LxRuntimeError.message("音源通道未登录或返回提示音频"))
+                    }
+                    if PlaybackRecoveryPolicy.isSuspectedNoticeOrErrorStreamUrl(trimmedUrl) {
+                        return .failure(LxRuntimeError.message("音源当前音质返回提示音频"))
+                    }
                     if Self.hasIncompatibleMetadataHint(
                         for: trimmedUrl,
                         expectedTitle: track.title,

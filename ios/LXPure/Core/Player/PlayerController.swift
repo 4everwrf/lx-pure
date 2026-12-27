@@ -2355,7 +2355,7 @@ final class PlayerController: ObservableObject {
         }
 
         if isAppOfflineDownloadItem(item, track: track) {
-            guard PlaybackRecoveryPolicy.isSuspectedPreviewOrTruncatedDuration(
+            guard PlaybackRecoveryPolicy.isSuspectedPreviewOrNoticeDuration(
                 expectedDurationMs: track.durationMs,
                 actualDurationMs: actualDurationMs,
                 isLocalOrOfflineTrack: false
@@ -2414,7 +2414,7 @@ final class PlayerController: ObservableObject {
         }
 
         let isLocalOrOffline = isOfflineOrLocalItem(item, track: track)
-        guard PlaybackRecoveryPolicy.isSuspectedPreviewOrTruncatedDuration(
+        guard PlaybackRecoveryPolicy.isSuspectedPreviewOrNoticeDuration(
             expectedDurationMs: track.durationMs,
             actualDurationMs: actualDurationMs,
             isLocalOrOfflineTrack: isLocalOrOffline
@@ -2534,7 +2534,7 @@ final class PlayerController: ObservableObject {
         } else {
             actualItemDurMs = curDur
         }
-        guard !PlaybackRecoveryPolicy.isSuspectedPreviewOrTruncatedDuration(
+        guard !PlaybackRecoveryPolicy.isSuspectedPreviewOrNoticeDuration(
             expectedDurationMs: currentTrack.durationMs,
             actualDurationMs: actualItemDurMs,
             isLocalOrOfflineTrack: isLocalOrOffline

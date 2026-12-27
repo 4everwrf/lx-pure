@@ -2208,7 +2208,7 @@ class PlayerController private constructor(
             return false
         }
         val isAppOfflineFile = isActiveMediaOfflineCached(controller)
-        if (!PlaybackRecoveryPolicy.isSuspectedPreviewOrTruncatedDuration(
+        if (!PlaybackRecoveryPolicy.isSuspectedPreviewOrNoticeDuration(
                 expectedDurationMs = curTrack.durationMs,
                 actualDurationMs = rawPlayerDurationMs,
                 isLocalOrOfflineTrack = false
@@ -3670,7 +3670,7 @@ class PlayerController private constructor(
             if (!file.isFile || file.length() <= 1024L) {
                 return@withContext null
             }
-            if (PlaybackRecoveryPolicy.isSuspectedPreviewLocalFile(file, track.durationMs)) {
+            if (PlaybackRecoveryPolicy.isSuspectedPreviewOrNoticeLocalFile(file, track.durationMs)) {
                 Log.w(
                     TAG,
                     "Deleting suspected preview cachedFilePath for ${track.title}: ${file.name} (${file.length()} bytes)"

@@ -175,7 +175,9 @@ internal data class ScriptHttpTrackMeta(
     val url: String,
     val title: String?,
     val artist: String?,
-    val swappedPair: Pair<String, String>? = null
+    val swappedPair: Pair<String, String>? = null,
+    val returnedRid: String? = null,
+    val reportedBitrateKbps: Int? = null
 )
 
 /**
@@ -571,6 +573,93 @@ class LxQuickJsRuntime(
             if (parsedA.encodedQuery.orEmpty() == parsedB.encodedQuery.orEmpty()) return true
             if (!hasStaticAudioExtension(pathA)) return false
             return !hasConflictingResourceQueryParam(parsedA, parsedB)
+        }
+
+        internal fun extractTextKeyValueHints(rawText: String): List<ScriptHttpTrackMeta> {
+            if (rawText.isBlank() || rawText.length > 8_192) return emptyList()
+            var url: String? = null
+            var rid: String? = null
+            var bitrate: Int? = null
+            var linesScanned = 0
+            for (rawLine in rawText.lineSequence()) {
+                if (linesScanned >= 64) break
+                val line = rawLine.trim()
+                if (line.isEmpty()) continue
+                linesScanned++
+                val eqIdx = line.indexOf('=')
+                if (eqIdx <= 0 || eqIdx >= line.lastIndex) continue
+                val key = line.substring(0, eqIdx).trim().lowercase(Locale.ROOT)
+                val value = line.substring(eqIdx + 1).trim()
+                if (value.isEmpty()) continue
+                when (key) {
+                    "url" -> {
+                        if (url == null &&
+                            (value.startsWith("http://", ignoreCase = true) ||
+                                value.startsWith("https://", ignoreCase = true))
+                        ) {
+                            url = value
+                        }
+                    }
+                    "rid" -> {
+                        if (rid == null) {
+                            rid = value.removePrefix("MUSIC_").removePrefix("music_").trim().takeIf { it.isNotEmpty() }
+                        }
+                    }
+                    "bitrate" -> {
+                        if (bitrate == null) {
+                            val digits = value.takeWhile { it.isDigit() }
+                            bitrate = digits.toIntOrNull()
+                        }
+                    }
+                }
+            }
+            val foundUrl = url ?: return emptyList()
+            if (rid == null && bitrate == null) return emptyList()
+            return listOf(
+                ScriptHttpTrackMeta(
+                    url = foundUrl,
+                    title = null,
+                    artist = null,
+                    returnedRid = rid,
+                    reportedBitrateKbps = bitrate
+                )
+            )
+        }
+
+        private fun normalizeExpectedTrackRid(expectedTrackId: String, expectedSongmid: String): String {
+            val mid = expectedSongmid.trim().removePrefix("MUSIC_").removePrefix("music_").trim()
+            if (mid.isNotEmpty()) return mid
+            val id = expectedTrackId.trim()
+            val underscore = id.indexOf('_')
+            val suffix = if (underscore in 0 until id.lastIndex) id.substring(underscore + 1) else id
+            return suffix.removePrefix("MUSIC_").removePrefix("music_").trim()
+        }
+
+        internal fun findNoticeOrUnloggedHttpHint(
+            expectedTrackId: String,
+            expectedSongmid: String,
+            returnedUrl: String,
+            hints: List<ScriptHttpTrackMeta>
+        ): ScriptHttpTrackMeta? {
+            if (hints.isEmpty()) return null
+            val expectedRid = normalizeExpectedTrackRid(expectedTrackId, expectedSongmid)
+            if (expectedRid.isEmpty()) return null
+            val exactMatches = hints.filter { hint ->
+                urlsReferToSameExactResource(hint.url, returnedUrl)
+            }
+            val matchedHints = if (exactMatches.isNotEmpty()) {
+                exactMatches
+            } else {
+                hints.filter { hint -> urlsReferToSameResource(hint.url, returnedUrl) }
+            }
+            return matchedHints.firstOrNull { hint ->
+                val br = hint.reportedBitrateKbps
+                val returnedRid = hint.returnedRid?.trim().orEmpty()
+                br != null &&
+                    br in 1..16 &&
+                    returnedRid.isNotEmpty() &&
+                    !returnedRid.equals(expectedRid, ignoreCase = true)
+            }
         }
 
         internal fun findMismatchedHttpMetadataHint(
@@ -1073,8 +1162,12 @@ class LxQuickJsRuntime(
                         }
                     }
 
-                    if (parentRequestKey != null && (bodyElement is JsonObject || bodyElement is JsonArray)) {
-                        recordHttpMetadataHints(parentRequestKey, bodyElement)
+                    if (parentRequestKey != null) {
+                        if (bodyElement is JsonObject || bodyElement is JsonArray) {
+                            recordHttpMetadataHints(parentRequestKey, bodyElement)
+                        } else if (!isBinary && bodyElement is JsonPrimitive && bodyElement.isString) {
+                            recordHttpTextKeyValueHints(parentRequestKey, bodyElement.content)
+                        }
                     }
 
                     val payload = buildJsonObject {
@@ -1148,6 +1241,27 @@ class LxQuickJsRuntime(
                 val recordedHints = synchronized(httpMetaHintsLock) {
                     requestHttpMetaHints.remove(requestKey)?.toList().orEmpty()
                 }
+                val noticeHint = findNoticeOrUnloggedHttpHint(
+                    expectedTrackId = track.id,
+                    expectedSongmid = track.songmid,
+                    returnedUrl = extracted,
+                    hints = recordedHints
+                )
+                if (noticeHint != null) {
+                    Log.w(
+                        TAG,
+                        "[${source.name}] Rejected unlogged/notice audio channel for ${track.title} " +
+                            "(expectedRid=${track.songmid}, returnedRid=${noticeHint.returnedRid}, bitrate=${noticeHint.reportedBitrateKbps})"
+                    )
+                    return Result.failure(IllegalStateException("音源通道未登录或返回提示音频"))
+                }
+                if (PlaybackRecoveryPolicy.isSuspectedNoticeOrErrorStreamUrl(extracted)) {
+                    Log.w(
+                        TAG,
+                        "[${source.name}] Rejected suspected notice/error audio URL for ${track.title} (tier=${quality.lxType})"
+                    )
+                    return Result.failure(IllegalStateException("音源当前音质返回提示音频"))
+                }
                 val mismatchedHint = findMismatchedHttpMetadataHint(
                     expectedTitle = track.title,
                     expectedArtist = track.artist,
@@ -1192,6 +1306,21 @@ class LxQuickJsRuntime(
             return
         }
         val hints = extractUrlMetadataHints(bodyElement)
+        appendHttpMetadataHints(parentRequestKey, hints)
+    }
+
+    private fun recordHttpTextKeyValueHints(parentRequestKey: String, rawText: String) {
+        if (destroyed.get() ||
+            !pendingActions.containsKey(parentRequestKey) ||
+            httpCallTracker.isParentCancelled(parentRequestKey)
+        ) {
+            return
+        }
+        val hints = extractTextKeyValueHints(rawText)
+        appendHttpMetadataHints(parentRequestKey, hints)
+    }
+
+    private fun appendHttpMetadataHints(parentRequestKey: String, hints: List<ScriptHttpTrackMeta>) {
         if (hints.isEmpty()) return
         synchronized(httpMetaHintsLock) {
             if (destroyed.get() ||

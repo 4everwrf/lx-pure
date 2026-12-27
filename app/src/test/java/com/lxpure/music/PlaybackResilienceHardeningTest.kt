@@ -21,6 +21,8 @@ import com.lxpure.music.core.player.PlaybackRecoveryPolicy
 import com.lxpure.music.core.player.PlaybackService
 import com.lxpure.music.core.player.PlayerController
 import com.lxpure.music.core.player.ProbeAudioContainer
+import com.lxpure.music.core.userapi.LxQuickJsRuntime
+import com.lxpure.music.core.userapi.TrackRouteMemoryStore
 import com.lxpure.music.core.userapi.UserApiManager
 import com.lxpure.music.data.local.DownloadDao
 import com.lxpure.music.data.local.DownloadEntity
@@ -2708,6 +2710,505 @@ class PlaybackResilienceHardeningTest {
             }
         } finally {
             runCatching { tempDir.deleteRecursively() }
+        }
+    }
+
+    @Test
+    fun shortTrackUnloggedVoiceNoticeGuardRejectsKuwoStubAndLetsBackupWinRace() = runBlocking {
+        // 1. Duration & byte-size notice-stub guard on 31s track (e.g. 恋人 31秒吉他弹唱片段 - 许飞)
+        assertTrue(
+            "2.6s Kuwo unlogged voice notice for 31s track must be flagged",
+            PlaybackRecoveryPolicy.isSuspectedNoticeOrErrorAudioDuration(
+                expectedDurationMs = 31_000L,
+                actualDurationMs = 2_612L,
+                isLocalOrOfflineTrack = false
+            )
+        )
+        assertTrue(
+            PlaybackRecoveryPolicy.isSuspectedPreviewOrNoticeDuration(
+                expectedDurationMs = 31_000L,
+                actualDurationMs = 2_612L,
+                isLocalOrOfflineTrack = false
+            )
+        )
+        assertFalse(
+            "Real 29s/31s audio for 31s track must NOT be flagged",
+            PlaybackRecoveryPolicy.isSuspectedPreviewOrNoticeDuration(
+                expectedDurationMs = 31_000L,
+                actualDurationMs = 29_500L,
+                isLocalOrOfflineTrack = false
+            )
+        )
+        assertFalse(
+            "Real 10s audio for 15s skit (gap 5s < 12s) must NOT be flagged",
+            PlaybackRecoveryPolicy.isSuspectedNoticeOrErrorAudioDuration(
+                expectedDurationMs = 15_000L,
+                actualDurationMs = 10_000L,
+                isLocalOrOfflineTrack = false
+            )
+        )
+        assertFalse(
+            "Local/offline track must be exempt from runtime notice duration guard",
+            PlaybackRecoveryPolicy.isSuspectedPreviewOrNoticeDuration(
+                expectedDurationMs = 31_000L,
+                actualDurationMs = 2_612L,
+                isLocalOrOfflineTrack = true
+            )
+        )
+
+        // Byte-size fallback when header duration is unknown (e.g. opaque container)
+        assertTrue(
+            "16,009-byte opaque audio for 31s track must be flagged as notice stub",
+            PlaybackRecoveryPolicy.isSuspectedPreviewOrNoticeProbeResult(
+                expectedDurationMs = 31_000L,
+                totalBytes = 16_009L,
+                headerInspection = AudioHeaderInspection()
+            )
+        )
+        assertFalse(
+            "Real 186 KB AAC audio for 31s track must NOT be flagged",
+            PlaybackRecoveryPolicy.isSuspectedPreviewOrNoticeProbeResult(
+                expectedDurationMs = 31_000L,
+                totalBytes = 186_000L,
+                headerInspection = AudioHeaderInspection()
+            )
+        )
+
+        // 2. Known Kuwo unlogged/expired/VIP URL patterns & text/plain key=value bridge guard
+        val kuwoUnloggedUrl =
+            "http://car-bj.kuwo.cn/ef9806876fcbb9c16345b597c571f412/6b31063d/lx/resource/n3/49/43/1325645003.mp3" +
+                "?bitrate\$6&format\$mp3&source\$kwplayer_ar_8.5.5.0_apk_keluze.apk&type\$convert_url2&user\$0&loginUid\$"
+        val kuwoExpiredLoginWithSignUrl =
+            "http://kw-bj.kuwo.cn/0c22638abf5ef57d2578a55217a91b74/6b311684/lx/resource/n1/31/97/939056485.mp3" +
+                "?bitrate\$1&format\$mp3&source\$kwplayer_ar_5.1.0.0_B_jiakong_vh.apk&type\$convert_url_with_sign&user\$0&loginUid\$"
+        val kuwoExpiredLoginStrippedQueryUrl =
+            "https://car-bj.kuwo.cn/6261e745c71ae941f9636ec782102b66/6b31169d/lx/resource/n1/31/97/939056485.mp3"
+        val kuwoMobileAppOnlyNoticeUrl =
+            "https://kw-bj.kuwo.cn/2208ac1a88d97fbfcb6d084aab7a55b9/6b31169a/nf/resource/n1/69/32/588957081.mp3"
+        val kuwoUnknownFilenameBitrate1Url =
+            "http://kw-bj.kuwo.cn/abc/def/lx/resource/n1/99/99/777777777.mp3" +
+                "?bitrate\$1&format\$mp3&source\$kwplayer_ar_5.1.0.0_B_jiakong_vh.apk&type\$convert_url_with_sign&user\$0&loginUid\$"
+        val kuwoNormalFlacWithSignUrl =
+            "http://kw-er.kuwo.cn/6bd2a17f70a59273e513d8253f16c9eb/6b30fc56/resource/30106/trackmedia/F000000bYDlc2XxKLs.flac" +
+                "?bitrate\$2000&format\$flac&source\$kwplayer_ar_5.1.0.0_B_jiakong_vh.apk&type\$convert_url_with_sign&user\$0&loginUid\$"
+        val kuwoNormal128Url =
+            "http://sycdn.kuwo.cn/abc/123/resource/n1/11/22/999.mp3" +
+                "?bitrate\$128&format\$mp3&source\$kwplayer_ar_8.5.5.0_apk_keluze.apk&type\$convert_url2&user\$0&loginUid\$"
+        val kuwoNormal64Url =
+            "http://sycdn.kuwo.cn/abc/123/resource/n1/11/22/999.mp3" +
+                "?bitrate\$64&format\$mp3&source\$kwplayer_ar_8.5.5.0_apk_keluze.apk&type\$convert_url2&user\$0&loginUid\$"
+        val kuwoLoggedUser0123Url =
+            "http://sycdn.kuwo.cn/abc/123/resource/n1/11/22/999.mp3" +
+                "?bitrate\$6&format\$mp3&source\$kwplayer_ar_8.5.5.0_apk_keluze.apk&type\$convert_url2&user\$0123&loginUid\$98765"
+        assertTrue(PlaybackRecoveryPolicy.isSuspectedNoticeOrErrorStreamUrl(kuwoUnloggedUrl))
+        assertTrue(PlaybackRecoveryPolicy.isSuspectedNoticeOrErrorStreamUrl(kuwoExpiredLoginWithSignUrl))
+        assertTrue(PlaybackRecoveryPolicy.isSuspectedNoticeOrErrorStreamUrl(kuwoExpiredLoginStrippedQueryUrl))
+        assertTrue(PlaybackRecoveryPolicy.isSuspectedNoticeOrErrorStreamUrl(kuwoMobileAppOnlyNoticeUrl))
+        assertTrue(PlaybackRecoveryPolicy.isSuspectedNoticeOrErrorStreamUrl(kuwoUnknownFilenameBitrate1Url))
+        assertFalse(PlaybackRecoveryPolicy.isSuspectedNoticeOrErrorStreamUrl(kuwoNormalFlacWithSignUrl))
+        assertFalse(PlaybackRecoveryPolicy.isSuspectedNoticeOrErrorStreamUrl(kuwoNormal128Url))
+        assertFalse(PlaybackRecoveryPolicy.isSuspectedNoticeOrErrorStreamUrl(kuwoNormal64Url))
+        assertFalse(PlaybackRecoveryPolicy.isSuspectedNoticeOrErrorStreamUrl(kuwoLoggedUser0123Url))
+
+        // Generic duration & byte guards cover both 6.3s (101 KB) expired-login and 11.3s (181 KB) VIP notices
+        assertTrue(
+            "6.3s Kuwo expired-login notice for 31s track must be flagged generically",
+            PlaybackRecoveryPolicy.isSuspectedNoticeOrErrorAudioDuration(
+                expectedDurationMs = 31_000L,
+                actualDurationMs = 6_295L,
+                isLocalOrOfflineTrack = false
+            )
+        )
+        assertTrue(
+            "11.3s Kuwo mobile-app-only notice for 31s track must be flagged generically",
+            PlaybackRecoveryPolicy.isSuspectedNoticeOrErrorAudioDuration(
+                expectedDurationMs = 31_000L,
+                actualDurationMs = 11_311L,
+                isLocalOrOfflineTrack = false
+            )
+        )
+        assertTrue(
+            "101,273-byte opaque expired-login stub for 31s track must be flagged",
+            PlaybackRecoveryPolicy.isSuspectedPreviewOrNoticeProbeResult(
+                expectedDurationMs = 31_000L,
+                totalBytes = 101_273L,
+                headerInspection = AudioHeaderInspection()
+            )
+        )
+        assertTrue(
+            "181,521-byte opaque 11.3s notice stub for 60s track must be flagged",
+            PlaybackRecoveryPolicy.isSuspectedPreviewOrNoticeProbeResult(
+                expectedDurationMs = 60_000L,
+                totalBytes = 181_521L,
+                headerInspection = AudioHeaderInspection()
+            )
+        )
+        assertFalse(
+            "Genuine 192,401-byte 64k AAC for 31s track must NOT be flagged",
+            PlaybackRecoveryPolicy.isSuspectedPreviewOrNoticeProbeResult(
+                expectedDurationMs = 31_000L,
+                totalBytes = 192_401L,
+                headerInspection = AudioHeaderInspection()
+            )
+        )
+        assertFalse(
+            "Per-tier notice failure must NOT trigger whole-platform transport cooldown",
+            UserApiManager.isTransportOrRuntimeFailure("音源当前音质返回提示音频")
+        )
+
+        // Post-redirect 302 final URL check rejects redirected Kuwo notice asset even with expectedDurationMs = 0L
+        val redirectProbeClient = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                val redirectedReq = chain.request().newBuilder()
+                    .url(kuwoExpiredLoginStrippedQueryUrl)
+                    .build()
+                okhttp3.Response.Builder()
+                    .request(redirectedReq)
+                    .protocol(okhttp3.Protocol.HTTP_1_1)
+                    .code(206)
+                    .message("Partial Content")
+                    .header("Content-Type", "audio/mpeg")
+                    .header("Content-Range", "bytes 0-16383/101273")
+                    .body(okhttp3.ResponseBody.Companion.run { ByteArray(128).toResponseBody(null) })
+                    .build()
+            }
+            .build()
+        assertEquals(
+            UserApiManager.StreamProbeVerdict.REJECTED,
+            UserApiManager.probePlayableAudioUrlWithClient(
+                client = redirectProbeClient,
+                url = "https://proxy.example.test/music/kw.php?id=685266219&level=lossless",
+                expectedDurationMs = 0L
+            )
+        )
+
+        val mobiResponseText = """
+            format=mp3
+            bitrate=6
+            url=$kuwoUnloggedUrl
+            sig=5693601938165656237
+            rid=489372288
+            type=1
+        """.trimIndent()
+        val kvHints = LxQuickJsRuntime.extractTextKeyValueHints(mobiResponseText)
+        assertEquals(1, kvHints.size)
+        assertEquals("489372288", kvHints.first().returnedRid)
+        assertEquals(6, kvHints.first().reportedBitrateKbps)
+        assertNotNull(
+            "Mismatched rid + bitrate=6 in text/plain response must be rejected",
+            LxQuickJsRuntime.findNoticeOrUnloggedHttpHint(
+                expectedTrackId = "kw_685266219",
+                expectedSongmid = "685266219",
+                returnedUrl = kuwoUnloggedUrl,
+                hints = kvHints
+            )
+        )
+        assertNull(
+            "Matching rid must not false-reject",
+            LxQuickJsRuntime.findNoticeOrUnloggedHttpHint(
+                expectedTrackId = "kw_489372288",
+                expectedSongmid = "489372288",
+                returnedUrl = kuwoUnloggedUrl,
+                hints = kvHints
+            )
+        )
+        assertTrue(UserApiManager.isTransportOrRuntimeFailure("音源通道未登录或返回提示音频"))
+        assertFalse(UserApiManager.isNetworkTransportFailure("音源通道未登录或返回提示音频"))
+
+        // 3. Local-file self-heal catches cached 16 KB 2.6s Kuwo notice MP3 for a 31s track
+        val kuwo26sMp3 = buildMp3XingFrame(totalFrames = 100L, bitrateKbps = 64, sampleRateHz = 44_100, tag = "Info")
+        val real31sMp3 = buildMp3XingFrame(totalFrames = 1_188L, bitrateKbps = 128, sampleRateHz = 44_100, tag = "Info")
+        val tempFile = File.createTempFile("lx_kuwo_notice_31s_", ".mp3")
+        try {
+            tempFile.writeBytes(kuwo26sMp3 + ByteArray(16_009 - kuwo26sMp3.size))
+            assertTrue(
+                "Cached 16 KB 2.6s notice file for 31s track must trigger local self-heal",
+                PlaybackRecoveryPolicy.isSuspectedPreviewOrNoticeLocalFile(tempFile, 31_000L)
+            )
+        } finally {
+            runCatching { tempFile.delete() }
+        }
+
+        // 4. End-to-end HTTP probe + multi-source race + Stage 0 poisoned hint eviction
+        val server = ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"))
+        val serverThread = thread(isDaemon = true) {
+            while (!server.isClosed) {
+                val sock = runCatching { server.accept() }.getOrNull() ?: break
+                runCatching {
+                    sock.use { client ->
+                        val reqLine = client.getInputStream().bufferedReader().readLine().orEmpty()
+                        val path = reqLine.split(" ").getOrNull(1).orEmpty()
+                        val out = client.getOutputStream()
+                        when (path) {
+                            "/kuwo-notice-2s.mp3" -> {
+                                val fullLen = 16_009
+                                val body = kuwo26sMp3 + ByteArray(fullLen - kuwo26sMp3.size)
+                                val headers = "HTTP/1.1 206 Partial Content\r\n" +
+                                    "Content-Type: audio/mpeg\r\n" +
+                                    "Content-Range: bytes 0-${body.size - 1}/$fullLen\r\n" +
+                                    "Content-Length: ${body.size}\r\n" +
+                                    "Connection: close\r\n\r\n"
+                                out.write(headers.toByteArray())
+                                out.write(body)
+                            }
+                            "/plain-error.mp3" -> {
+                                val body = "not logged in ".repeat(200).toByteArray()
+                                val headers = "HTTP/1.1 200 OK\r\n" +
+                                    "Content-Type: text/plain; charset=utf-8\r\n" +
+                                    "Content-Length: ${body.size}\r\n" +
+                                    "Connection: close\r\n\r\n"
+                                out.write(headers.toByteArray())
+                                out.write(body)
+                            }
+                            "/real-31s.mp3" -> {
+                                val fullLen = 496_000
+                                val headers = "HTTP/1.1 206 Partial Content\r\n" +
+                                    "Content-Type: audio/mpeg\r\n" +
+                                    "Content-Range: bytes 0-${real31sMp3.size - 1}/$fullLen\r\n" +
+                                    "Content-Length: ${real31sMp3.size}\r\n" +
+                                    "Connection: close\r\n\r\n"
+                                out.write(headers.toByteArray())
+                                out.write(real31sMp3)
+                            }
+                            else -> {
+                                out.write("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray())
+                            }
+                        }
+                        out.flush()
+                    }
+                }
+            }
+        }
+
+        val httpClient = OkHttpClient.Builder()
+            .connectTimeout(2, TimeUnit.SECONDS)
+            .readTimeout(2, TimeUnit.SECONDS)
+            .build()
+
+        try {
+            val base = "http://127.0.0.1:${server.localPort}"
+            val shortTrack = Track(
+                id = "kw_685266219",
+                title = "恋人 (31秒吉他弹唱片段)",
+                artist = "许飞",
+                source = MusicSource.KW,
+                songmid = "685266219",
+                durationMs = 31_000L
+            )
+            // Direct probe checks
+            assertEquals(
+                UserApiManager.StreamProbeVerdict.REJECTED,
+                UserApiManager.probePlayableAudioUrlWithClient(
+                    client = httpClient,
+                    url = "$base/kuwo-notice-2s.mp3",
+                    expectedDurationMs = shortTrack.durationMs
+                )
+            )
+            assertEquals(
+                UserApiManager.StreamProbeVerdict.REJECTED,
+                UserApiManager.probePlayableAudioUrlWithClient(
+                    client = httpClient,
+                    url = "$base/plain-error.mp3",
+                    expectedDurationMs = shortTrack.durationMs
+                )
+            )
+            assertEquals(
+                UserApiManager.StreamProbeVerdict.PLAYABLE,
+                UserApiManager.probePlayableAudioUrlWithClient(
+                    client = httpClient,
+                    url = "$base/real-31s.mp3",
+                    expectedDurationMs = shortTrack.durationMs
+                )
+            )
+
+            // Racing check: fast broken Kuwo source returning 2.6s notice loses to slower real 31s backup!
+            val brokenSrc = UserApiSource(
+                id = "src_broken_kw",
+                name = "BrokenKuwoSource",
+                description = "",
+                version = "0.1.0",
+                author = "test",
+                homepage = "",
+                script = "/* broken */",
+                sourceUrl = null,
+                enabled = true,
+                priority = 0,
+                status = UserApiRuntimeStatus.READY,
+                supportedPlatforms = mapOf("kw" to listOf("320k", "128k"))
+            )
+            val healthySrc = brokenSrc.copy(id = "src_healthy_kw", name = "HealthyKuwoSource", priority = 1)
+            val routeStore = TrackRouteMemoryStore(baseDir = null)
+            // Seed a poisoned Stage 0 route hint pointing to brokenSrc -> must be evicted!
+            routeStore.record(shortTrack.id, brokenSrc.id, shortTrack)
+
+            val brokenAttempts = java.util.concurrent.atomic.AtomicInteger(0)
+            val manager = UserApiManager.createForTesting(
+                httpClient = httpClient,
+                aggregator = MusicAggregator(httpClient),
+                sources = listOf(brokenSrc, healthySrc),
+                fetchStreamUrl = { cand, _ ->
+                    if (cand.source.id == brokenSrc.id) {
+                        val n = brokenAttempts.incrementAndGet()
+                        if (n == 1) {
+                            // Simulates Layer 0 rejecting unlogged Kuwo channel
+                            Result.failure(IllegalStateException("音源通道未登录或返回提示音频"))
+                        } else {
+                            Result.success("$base/kuwo-notice-2s.mp3")
+                        }
+                    } else {
+                        delay(60L)
+                        Result.success("$base/real-31s.mp3")
+                    }
+                },
+                verifyStreamUrl = null,
+                routeMemoryStore = routeStore
+            )
+
+            val resolved = manager.resolveStream(
+                track = shortTrack,
+                preferredQuality = AudioQuality.Q320K,
+                allowCrossPlatformFallback = false
+            )
+            assertTrue("Healthy backup source must win race for 31s track", resolved.isSuccess)
+            assertEquals(healthySrc.id, resolved.getOrThrow().sourceId)
+            assertEquals("$base/real-31s.mp3", resolved.getOrThrow().url)
+            assertEquals(
+                "Broken unlogged Kuwo source must be pruned immediately without retrying 128k",
+                1,
+                brokenAttempts.get()
+            )
+            assertEquals(
+                "Route memory must be updated to healthy winning source",
+                healthySrc.id,
+                routeStore.get(shortTrack.id)?.sourceId
+            )
+
+            // Pure Layer 1 race: even if a broken source bypasses Layer 0 and returns arbitrary 2.6s notice URL
+            val layer1Manager = UserApiManager.createForTesting(
+                httpClient = httpClient,
+                aggregator = MusicAggregator(httpClient),
+                sources = listOf(brokenSrc, healthySrc),
+                fetchStreamUrl = { cand, _ ->
+                    if (cand.source.id == brokenSrc.id) {
+                        Result.success("$base/kuwo-notice-2s.mp3")
+                    } else {
+                        delay(60L)
+                        Result.success("$base/real-31s.mp3")
+                    }
+                },
+                verifyStreamUrl = null
+            )
+            val layer1Resolved = layer1Manager.resolveStream(
+                track = shortTrack,
+                preferredQuality = AudioQuality.Q320K,
+                allowCrossPlatformFallback = false
+            )
+            assertTrue("Layer 1 probe must reject 2.6s notice on 31s track and let healthy backup win", layer1Resolved.isSuccess)
+            assertEquals(healthySrc.id, layer1Resolved.getOrThrow().sourceId)
+
+            // 5. P1 regression guards:
+            // 5a. Unlogged source + weak-network timed-out source must preserve WeakNetworkResolveException
+            val mixedWeakManager = UserApiManager.createForTesting(
+                httpClient = httpClient,
+                aggregator = MusicAggregator(httpClient),
+                sources = listOf(brokenSrc, healthySrc),
+                fetchStreamUrl = { cand, _ ->
+                    if (cand.source.id == brokenSrc.id) {
+                        Result.failure(IllegalStateException("音源通道未登录或返回提示音频"))
+                    } else {
+                        Result.failure(IllegalStateException("请求超时，请检查网络连接"))
+                    }
+                },
+                verifyStreamUrl = null
+            )
+            val mixedWeakRes = mixedWeakManager.resolveStream(
+                track = shortTrack,
+                preferredQuality = AudioQuality.Q128K,
+                allowCrossPlatformFallback = false
+            )
+            assertTrue(mixedWeakRes.isFailure)
+            assertTrue(
+                "Unlogged source + timed-out backup must still classify as WeakNetworkResolveException",
+                mixedWeakRes.exceptionOrNull() is UserApiManager.WeakNetworkResolveException
+            )
+
+            // 5b. Unlogged-only (0 timeouts) must NOT classify as WeakNetworkResolveException
+            val unloggedOnlyManager = UserApiManager.createForTesting(
+                httpClient = httpClient,
+                aggregator = MusicAggregator(httpClient),
+                sources = listOf(brokenSrc),
+                fetchStreamUrl = { _, _ -> Result.failure(IllegalStateException("音源通道未登录或返回提示音频")) },
+                verifyStreamUrl = null
+            )
+            val unloggedOnlyRes = unloggedOnlyManager.resolveStream(
+                track = shortTrack,
+                preferredQuality = AudioQuality.Q128K,
+                allowCrossPlatformFallback = false
+            )
+            assertTrue(unloggedOnlyRes.isFailure)
+            assertFalse(
+                "Pure unlogged failure (0 timeouts) must not be classified as weak-network timeout",
+                unloggedOnlyRes.exceptionOrNull() is UserApiManager.WeakNetworkResolveException
+            )
+
+            // 5c. Stage 0 brief disconnect ("无法连接") must preserve route memory AND emit WeakNetworkResolveException
+            val disconnectRouteStore = TrackRouteMemoryStore(baseDir = null)
+            disconnectRouteStore.record(shortTrack.id, healthySrc.id, shortTrack)
+            val disconnectManager = UserApiManager.createForTesting(
+                httpClient = httpClient,
+                aggregator = MusicAggregator(httpClient),
+                sources = listOf(healthySrc),
+                fetchStreamUrl = { _, _ -> Result.failure(IllegalStateException("无法连接音源服务器，请检查网络")) },
+                verifyStreamUrl = null,
+                routeMemoryStore = disconnectRouteStore
+            )
+            val disconnectRes = disconnectManager.resolveStream(
+                track = shortTrack,
+                preferredQuality = AudioQuality.Q128K,
+                allowCrossPlatformFallback = false
+            )
+            assertTrue(disconnectRes.isFailure)
+            assertTrue(
+                "Stage 0 brief disconnect must propagate WeakNetworkResolveException",
+                disconnectRes.exceptionOrNull() is UserApiManager.WeakNetworkResolveException
+            )
+            assertEquals(
+                "Stage 0 brief disconnect must preserve healthy route memory",
+                healthySrc.id,
+                disconnectRouteStore.get(shortTrack.id)?.sourceId
+            )
+
+            // 6. Mixed-tier aggregator source (e.g. FLAC hits expired-login notice, 128k serves real track):
+            // Per-tier notice rejection must NOT ban the whole platform so 128k fallback succeeds cleanly!
+            val mixedTierSrc = brokenSrc.copy(
+                id = "src_mixed_tier_kw",
+                name = "MixedTierKuwoSource",
+                supportedPlatforms = mapOf("kw" to listOf("flac", "320k", "128k"))
+            )
+            val mixedTierManager = UserApiManager.createForTesting(
+                httpClient = httpClient,
+                aggregator = MusicAggregator(httpClient),
+                sources = listOf(mixedTierSrc),
+                fetchStreamUrl = { cand, _ ->
+                    if (cand.quality == AudioQuality.Q128K) {
+                        Result.success("$base/real-31s.mp3")
+                    } else {
+                        Result.failure(IllegalStateException("音源当前音质返回提示音频"))
+                    }
+                },
+                verifyStreamUrl = null
+            )
+            val mixedTierRes = mixedTierManager.resolveStream(
+                track = shortTrack,
+                preferredQuality = AudioQuality.FLAC,
+                allowCrossPlatformFallback = false
+            )
+            assertTrue("128k tier must rescue when FLAC tier returns per-tier notice audio", mixedTierRes.isSuccess)
+            assertEquals(AudioQuality.Q128K, mixedTierRes.getOrThrow().quality)
+            assertEquals("$base/real-31s.mp3", mixedTierRes.getOrThrow().url)
+        } finally {
+            runCatching { server.close() }
+            serverThread.join(1_000L)
         }
     }
 }

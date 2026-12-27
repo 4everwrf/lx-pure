@@ -248,7 +248,7 @@ class DownloadManager private constructor(
                                 error("下载不完整（已接收 ${downloaded}/${total} 字节）")
                             }
 
-                            if (PlaybackRecoveryPolicy.isSuspectedPreviewLocalFile(tempPart, track.durationMs)) {
+                            if (PlaybackRecoveryPolicy.isSuspectedPreviewOrNoticeLocalFile(tempPart, track.durationMs)) {
                                 runCatching { tempPart.delete() }
                                 partFile = null
                                 if (attempt == 0) {
@@ -343,7 +343,7 @@ class DownloadManager private constructor(
                 if (file.isFile && file.length() > 1024L) {
                     val effectiveExpectedMs = expectedDurationMs.takeIf { it > 0L }
                         ?: runCatching { roomJson.decodeFromString<Track>(record.trackJson).durationMs }.getOrDefault(0L)
-                    if (PlaybackRecoveryPolicy.isSuspectedPreviewLocalFile(file, effectiveExpectedMs)) {
+                    if (PlaybackRecoveryPolicy.isSuspectedPreviewOrNoticeLocalFile(file, effectiveExpectedMs)) {
                         loggerWarn(
                             "Self-healing suspected preview offline file for trackId=$trackId (size=${file.length()}, expected=${effectiveExpectedMs}ms)"
                         )

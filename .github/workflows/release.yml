@@ -157,26 +157,50 @@ jobs:
         if: always()
         run: rm -rf keystore
 
-  ios-build:
+  ios-test:
     needs: meta
     if: needs.meta.outputs.should_release == 'true'
     runs-on: macos-15-intel
-    outputs:
-      ipa_name: ${{ steps.package.outputs.ipa_name }}
-      ipa_sha256: ${{ steps.package.outputs.ipa_sha256 }}
-      ipa_signed_mode: ${{ steps.package.outputs.ipa_signed_mode }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install XcodeGen
-        run: brew install xcodegen
+      - name: Cache XcodeGen binary
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/xcodegen-2.49.1
+          key: macos-xcodegen-2.49.1
+
+      - name: Install XcodeGen (prebuilt universal binary)
+        run: |
+          XCODEGEN_DIR="$HOME/.local/xcodegen-2.49.1"
+          if [ ! -x "$XCODEGEN_DIR/bin/xcodegen" ]; then
+            rm -rf "$RUNNER_TEMP/xcodegen_extract" "$XCODEGEN_DIR"
+            if curl -fsSL --retry 3 --retry-delay 2 \
+              "https://github.com/yonaskolb/XcodeGen/releases/download/2.49.1/xcodegen.zip" \
+              -o "$RUNNER_TEMP/xcodegen.zip" && \
+              unzip -qo "$RUNNER_TEMP/xcodegen.zip" -d "$RUNNER_TEMP/xcodegen_extract" && \
+              [ -x "$RUNNER_TEMP/xcodegen_extract/xcodegen/bin/xcodegen" ]; then
+              mkdir -p "$XCODEGEN_DIR"
+              cp -R "$RUNNER_TEMP/xcodegen_extract/xcodegen/"* "$XCODEGEN_DIR/"
+              chmod +x "$XCODEGEN_DIR/bin/xcodegen"
+            else
+              echo "Prebuilt XcodeGen download/extract failed, falling back to Homebrew" >&2
+              rm -rf "$XCODEGEN_DIR"
+              HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install xcodegen
+            fi
+          fi
+          if [ -x "$XCODEGEN_DIR/bin/xcodegen" ]; then
+            echo "$XCODEGEN_DIR/bin" >> "$GITHUB_PATH"
+          fi
 
       - name: Generate Xcode project
         working-directory: ios
-        run: xcodegen generate
+        run: |
+          xcodegen --version
+          xcodegen generate
 
-      - name: Select available iOS Simulator
+      - name: Select and pre-boot iOS Simulator
         id: sim
         run: |
           SIM_ID=$(xcrun simctl list devices available --json | python3 -c "
@@ -196,6 +220,8 @@ jobs:
             exit 1
           fi
           echo "udid=${SIM_ID}" >> "$GITHUB_OUTPUT"
+          # Boot simulator asynchronously so boot overlaps with Swift compilation
+          xcrun simctl boot "$SIM_ID" >/dev/null 2>&1 || true
 
       - name: Run iOS unit tests
         working-directory: ios
@@ -205,7 +231,59 @@ jobs:
             -scheme LXPure \
             -sdk iphonesimulator \
             -destination "id=${{ steps.sim.outputs.udid }}" \
+            -derivedDataPath build_test \
+            -parallel-testing-enabled NO \
+            COMPILER_INDEX_STORE_ENABLE=NO \
+            ENABLE_CODE_COVERAGE=NO \
+            DEBUG_INFORMATION_FORMAT=dwarf \
             test
+
+  ios-build:
+    needs: meta
+    if: needs.meta.outputs.should_release == 'true'
+    runs-on: macos-15-intel
+    outputs:
+      ipa_name: ${{ steps.package.outputs.ipa_name }}
+      ipa_sha256: ${{ steps.package.outputs.ipa_sha256 }}
+      ipa_signed_mode: ${{ steps.package.outputs.ipa_signed_mode }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Cache XcodeGen binary
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/xcodegen-2.49.1
+          key: macos-xcodegen-2.49.1
+
+      - name: Install XcodeGen (prebuilt universal binary)
+        run: |
+          XCODEGEN_DIR="$HOME/.local/xcodegen-2.49.1"
+          if [ ! -x "$XCODEGEN_DIR/bin/xcodegen" ]; then
+            rm -rf "$RUNNER_TEMP/xcodegen_extract" "$XCODEGEN_DIR"
+            if curl -fsSL --retry 3 --retry-delay 2 \
+              "https://github.com/yonaskolb/XcodeGen/releases/download/2.49.1/xcodegen.zip" \
+              -o "$RUNNER_TEMP/xcodegen.zip" && \
+              unzip -qo "$RUNNER_TEMP/xcodegen.zip" -d "$RUNNER_TEMP/xcodegen_extract" && \
+              [ -x "$RUNNER_TEMP/xcodegen_extract/xcodegen/bin/xcodegen" ]; then
+              mkdir -p "$XCODEGEN_DIR"
+              cp -R "$RUNNER_TEMP/xcodegen_extract/xcodegen/"* "$XCODEGEN_DIR/"
+              chmod +x "$XCODEGEN_DIR/bin/xcodegen"
+            else
+              echo "Prebuilt XcodeGen download/extract failed, falling back to Homebrew" >&2
+              rm -rf "$XCODEGEN_DIR"
+              HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install xcodegen
+            fi
+          fi
+          if [ -x "$XCODEGEN_DIR/bin/xcodegen" ]; then
+            echo "$XCODEGEN_DIR/bin" >> "$GITHUB_PATH"
+          fi
+
+      - name: Generate Xcode project
+        working-directory: ios
+        run: |
+          xcodegen --version
+          xcodegen generate
 
       - name: Build and package iOS IPA
         id: package
@@ -243,6 +321,8 @@ jobs:
               -sdk iphoneos \
               -destination "generic/platform=iOS" \
               -derivedDataPath build \
+              COMPILER_INDEX_STORE_ENABLE=NO \
+              DEBUG_INFORMATION_FORMAT=dwarf \
               MARKETING_VERSION="${VERSION}" \
               CURRENT_PROJECT_VERSION="${VERSION_CODE}" \
               build
@@ -257,6 +337,8 @@ jobs:
               -sdk iphoneos \
               -destination "generic/platform=iOS" \
               -derivedDataPath build \
+              COMPILER_INDEX_STORE_ENABLE=NO \
+              DEBUG_INFORMATION_FORMAT=dwarf \
               MARKETING_VERSION="${VERSION}" \
               CURRENT_PROJECT_VERSION="${VERSION_CODE}" \
               CODE_SIGNING_ALLOWED=NO \
@@ -273,7 +355,7 @@ jobs:
           if [ -z "$IOS_CERT_P12_BASE64" ] || [ -z "$IOS_PROVISION_PROFILE_BASE64" ]; then
             codesign --force --deep --sign - build_ipa/Payload/LXPure.app
           fi
-          (cd build_ipa && zip -r -y "../../ios_out/${IPA_NAME}" Payload)
+          (cd build_ipa && zip -9 -r -y "../../ios_out/${IPA_NAME}" Payload)
 
           IPA_SHA256=$(shasum -a 256 "../ios_out/${IPA_NAME}" | awk '{print $1}')
           echo "ipa_name=${IPA_NAME}" >> "$GITHUB_OUTPUT"
@@ -288,7 +370,7 @@ jobs:
           retention-days: 1
 
   publish:
-    needs: [meta, android-build, ios-build]
+    needs: [meta, android-build, ios-test, ios-build]
     if: needs.meta.outputs.should_release == 'true'
     runs-on: ubuntu-latest
     steps:

@@ -3,29 +3,67 @@ name: iOS CI
 on:
   push:
     branches: [ main ]
+    paths:
+      - 'ios/**'
+      - '.github/workflows/ios-ci.yml'
   pull_request:
     branches: [ main ]
+    paths:
+      - 'ios/**'
+      - '.github/workflows/ios-ci.yml'
   workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  group: ios-ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  build-and-test:
+  unit-tests:
     runs-on: macos-15-intel
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install XcodeGen
-        run: brew install xcodegen
+      - name: Cache XcodeGen binary
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/xcodegen-2.49.1
+          key: macos-xcodegen-2.49.1
+
+      - name: Install XcodeGen (prebuilt universal binary)
+        run: |
+          XCODEGEN_DIR="$HOME/.local/xcodegen-2.49.1"
+          if [ ! -x "$XCODEGEN_DIR/bin/xcodegen" ]; then
+            rm -rf "$RUNNER_TEMP/xcodegen_extract" "$XCODEGEN_DIR"
+            if curl -fsSL --retry 3 --retry-delay 2 \
+              "https://github.com/yonaskolb/XcodeGen/releases/download/2.49.1/xcodegen.zip" \
+              -o "$RUNNER_TEMP/xcodegen.zip" && \
+              unzip -qo "$RUNNER_TEMP/xcodegen.zip" -d "$RUNNER_TEMP/xcodegen_extract" && \
+              [ -x "$RUNNER_TEMP/xcodegen_extract/xcodegen/bin/xcodegen" ]; then
+              mkdir -p "$XCODEGEN_DIR"
+              cp -R "$RUNNER_TEMP/xcodegen_extract/xcodegen/"* "$XCODEGEN_DIR/"
+              chmod +x "$XCODEGEN_DIR/bin/xcodegen"
+            else
+              echo "Prebuilt XcodeGen download/extract failed, falling back to Homebrew" >&2
+              rm -rf "$XCODEGEN_DIR"
+              HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install xcodegen
+            fi
+          fi
+          if [ -x "$XCODEGEN_DIR/bin/xcodegen" ]; then
+            echo "$XCODEGEN_DIR/bin" >> "$GITHUB_PATH"
+          fi
 
       - name: Generate Xcode project
         working-directory: ios
-        run: xcodegen generate
+        run: |
+          xcodegen --version
+          xcodegen generate
 
-      - name: Select available iOS Simulator
+      - name: Select and pre-boot iOS Simulator
         id: sim
         run: |
           SIM_ID=$(xcrun simctl list devices available --json | python3 -c "
@@ -47,6 +85,8 @@ jobs:
           fi
           echo "udid=${SIM_ID}" >> "$GITHUB_OUTPUT"
           echo "Selected Simulator UDID: ${SIM_ID}"
+          # Boot simulator asynchronously so boot overlaps with Swift compilation
+          xcrun simctl boot "$SIM_ID" >/dev/null 2>&1 || true
 
       - name: Run iOS unit tests
         working-directory: ios
@@ -56,7 +96,54 @@ jobs:
             -scheme LXPure \
             -sdk iphonesimulator \
             -destination "id=${{ steps.sim.outputs.udid }}" \
+            -derivedDataPath build_test \
+            -parallel-testing-enabled NO \
+            COMPILER_INDEX_STORE_ENABLE=NO \
+            ENABLE_CODE_COVERAGE=NO \
+            DEBUG_INFORMATION_FORMAT=dwarf \
             test
+
+  build-ipa:
+    runs-on: macos-15-intel
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Cache XcodeGen binary
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/xcodegen-2.49.1
+          key: macos-xcodegen-2.49.1
+
+      - name: Install XcodeGen (prebuilt universal binary)
+        run: |
+          XCODEGEN_DIR="$HOME/.local/xcodegen-2.49.1"
+          if [ ! -x "$XCODEGEN_DIR/bin/xcodegen" ]; then
+            rm -rf "$RUNNER_TEMP/xcodegen_extract" "$XCODEGEN_DIR"
+            if curl -fsSL --retry 3 --retry-delay 2 \
+              "https://github.com/yonaskolb/XcodeGen/releases/download/2.49.1/xcodegen.zip" \
+              -o "$RUNNER_TEMP/xcodegen.zip" && \
+              unzip -qo "$RUNNER_TEMP/xcodegen.zip" -d "$RUNNER_TEMP/xcodegen_extract" && \
+              [ -x "$RUNNER_TEMP/xcodegen_extract/xcodegen/bin/xcodegen" ]; then
+              mkdir -p "$XCODEGEN_DIR"
+              cp -R "$RUNNER_TEMP/xcodegen_extract/xcodegen/"* "$XCODEGEN_DIR/"
+              chmod +x "$XCODEGEN_DIR/bin/xcodegen"
+            else
+              echo "Prebuilt XcodeGen download/extract failed, falling back to Homebrew" >&2
+              rm -rf "$XCODEGEN_DIR"
+              HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install xcodegen
+            fi
+          fi
+          if [ -x "$XCODEGEN_DIR/bin/xcodegen" ]; then
+            echo "$XCODEGEN_DIR/bin" >> "$GITHUB_PATH"
+          fi
+
+      - name: Generate Xcode project
+        working-directory: ios
+        run: |
+          xcodegen --version
+          xcodegen generate
 
       - name: Build unsigned Release IPA (ad-hoc signed for TrollStore / AltStore / SideStore)
         working-directory: ios
@@ -68,6 +155,8 @@ jobs:
             -sdk iphoneos \
             -destination "generic/platform=iOS" \
             -derivedDataPath build \
+            COMPILER_INDEX_STORE_ENABLE=NO \
+            DEBUG_INFORMATION_FORMAT=dwarf \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
@@ -76,7 +165,7 @@ jobs:
           rm -rf build_ipa && mkdir -p build_ipa/Payload
           cp -R build/Build/Products/Release-iphoneos/LXPure.app build_ipa/Payload/LXPure.app
           codesign --force --deep --sign - build_ipa/Payload/LXPure.app
-          (cd build_ipa && zip -r -y ../lx-pure-ios-unsigned.ipa Payload)
+          (cd build_ipa && zip -9 -r -y ../lx-pure-ios-unsigned.ipa Payload)
 
       - name: Upload iOS unsigned IPA artifact
         uses: actions/upload-artifact@v4

@@ -421,7 +421,7 @@ final class DownloadManager: @unchecked Sendable {
             let initialIsPreview: Bool = await withCheckedContinuation { cont in
                 self.ioQueue.async {
                     cont.resume(
-                        returning: PlaybackRecoveryPolicy.isSuspectedPreviewLocalFile(
+                        returning: PlaybackRecoveryPolicy.isSuspectedPreviewOrNoticeLocalFile(
                             at: initialTempUrl,
                             expectedDurationMs: track.durationMs
                         )
@@ -531,7 +531,7 @@ final class DownloadManager: @unchecked Sendable {
                 let retryIsPreview: Bool = await withCheckedContinuation { cont in
                     self.ioQueue.async {
                         cont.resume(
-                            returning: PlaybackRecoveryPolicy.isSuspectedPreviewLocalFile(
+                            returning: PlaybackRecoveryPolicy.isSuspectedPreviewOrNoticeLocalFile(
                                 at: retryTempUrl,
                                 expectedDurationMs: track.durationMs
                             )
@@ -751,7 +751,7 @@ final class DownloadManager: @unchecked Sendable {
                    let attrs = try? FileManager.default.attributesOfItem(atPath: candidate.path),
                    let size = attrs[.size] as? Int64,
                    size > 1024 {
-                    if PlaybackRecoveryPolicy.isSuspectedPreviewLocalFile(
+                    if PlaybackRecoveryPolicy.isSuspectedPreviewOrNoticeLocalFile(
                         at: candidate,
                         expectedDurationMs: effectiveExpectedMs
                     ) {

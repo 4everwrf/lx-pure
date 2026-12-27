@@ -43,7 +43,7 @@ class MediaCacheManager(
             expectedDurationMs: Long
         ): Boolean {
             if (cacheKey.isNullOrBlank() ||
-                expectedDurationMs < PlaybackRecoveryPolicy.MIN_EXPECTED_DURATION_FOR_PREVIEW_CHECK_MS
+                expectedDurationMs < PlaybackRecoveryPolicy.MIN_EXPECTED_DURATION_FOR_NOTICE_STUB_CHECK_MS
             ) {
                 return false
             }
@@ -80,7 +80,7 @@ class MediaCacheManager(
                     return@runCatching false
                 }
                 val inspection = PlaybackRecoveryPolicy.inspectAudioHeader(headerBytes, contentLength)
-                if (PlaybackRecoveryPolicy.isSuspectedPreviewProbeResult(expectedDurationMs, contentLength, inspection)) {
+                if (PlaybackRecoveryPolicy.isSuspectedPreviewOrNoticeProbeResult(expectedDurationMs, contentLength, inspection)) {
                     cache.removeResource(cacheKey)
                     true
                 } else {
@@ -135,7 +135,7 @@ class MediaCacheManager(
      */
     fun evictIfSuspectedPreview(cacheKey: String?, expectedDurationMs: Long): Boolean {
         if (cacheKey.isNullOrBlank() ||
-            expectedDurationMs < PlaybackRecoveryPolicy.MIN_EXPECTED_DURATION_FOR_PREVIEW_CHECK_MS
+            expectedDurationMs < PlaybackRecoveryPolicy.MIN_EXPECTED_DURATION_FOR_NOTICE_STUB_CHECK_MS
         ) {
             return false
         }

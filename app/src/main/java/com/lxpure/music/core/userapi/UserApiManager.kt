@@ -349,6 +349,8 @@ class UserApiManager private constructor(
                 lower.contains("chain validation") ||
                 lower.contains("certificate") ||
                 lower.contains("获取服务器令牌失败") ||
+                lower.contains("通道未登录") ||
+                lower.contains("未登录或返回提示音频") ||
                 lower.contains("运行异常") ||
                 lower.contains("引擎") ||
                 lower.contains("未正确注册") ||
@@ -430,6 +432,10 @@ class UserApiManager private constructor(
         ): StreamProbeVerdict {
             val safeUrl = LxQuickJsRuntime.sanitizeRequestUrl(url)
             if (safeUrl.isEmpty()) return StreamProbeVerdict.REJECTED
+            if (PlaybackRecoveryPolicy.isSuspectedNoticeOrErrorStreamUrl(safeUrl)) {
+                onWarn?.invoke("Stream probe rejected known unlogged/notice audio URL")
+                return StreamProbeVerdict.REJECTED
+            }
             val rangeStatus = executeProbeRequestWithClient(
                 client = client,
                 safeUrl = safeUrl,
@@ -542,11 +548,15 @@ class UserApiManager private constructor(
                             return@use ProbeOutcome.RETRY_WITHOUT_RANGE
                         }
                         if (resp.code !in listOf(200, 206)) return@use ProbeOutcome.REJECTED
+                        val finalUrl = resp.request.url.toString()
+                        if (PlaybackRecoveryPolicy.isSuspectedNoticeOrErrorStreamUrl(finalUrl)) {
+                            onWarn?.invoke("Stream probe rejected redirected unlogged/notice audio URL")
+                            return@use ProbeOutcome.REJECTED
+                        }
                         val contentType = resp.header("Content-Type").orEmpty().lowercase(Locale.ROOT)
-                        if (contentType.contains("text/html") ||
+                        if (contentType.startsWith("text/") ||
                             contentType.contains("application/json") ||
                             contentType.contains("application/xml") ||
-                            contentType.contains("text/xml") ||
                             contentType.contains("application/javascript") ||
                             contentType.startsWith("image/")
                         ) {
@@ -564,7 +574,7 @@ class UserApiManager private constructor(
                             contentLengthHeader = resp.header("Content-Length")
                         )
                         val shouldInspectHeader =
-                            expectedDurationMs >= PlaybackRecoveryPolicy.MIN_EXPECTED_DURATION_FOR_PREVIEW_CHECK_MS ||
+                            expectedDurationMs >= PlaybackRecoveryPolicy.MIN_EXPECTED_DURATION_FOR_NOTICE_STUB_CHECK_MS ||
                                 expectedTitle.isNotBlank() ||
                                 expectedArtist.isNotBlank()
                         if (shouldInspectHeader) {
@@ -591,7 +601,7 @@ class UserApiManager private constructor(
                                 ByteArray(0)
                             }
                             val inspection = PlaybackRecoveryPolicy.inspectAudioHeader(headerBytes, totalBytes)
-                            if (PlaybackRecoveryPolicy.isSuspectedPreviewProbeResult(
+                            if (PlaybackRecoveryPolicy.isSuspectedPreviewOrNoticeProbeResult(
                                     expectedDurationMs = expectedDurationMs,
                                     totalBytes = totalBytes,
                                     headerInspection = inspection
@@ -1584,6 +1594,7 @@ class UserApiManager private constructor(
                     val hintSupports128k = supportedHintQualities.isEmpty() ||
                         AudioQuality.Q128K.lxType in supportedHintQualities
                     val hintExhausted = (hintTrackKey in prunedSourceTracks) ||
+                        (hintPlatKey in prunedSourcePlatforms && stage0Timeouts.get() == 0) ||
                         (
                             !hintSupports128k &&
                                 stage0Misses.get() > 0 &&

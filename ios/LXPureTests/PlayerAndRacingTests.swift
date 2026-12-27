@@ -12,6 +12,7 @@ private struct MockHttpStub: Sendable {
     let delaySeconds: TimeInterval
     let error: NSError?
     let streamErrorAfterHeaders: NSError?
+    let responseURL: URL?
 
     init(
         statusCode: Int = 200,
@@ -19,7 +20,8 @@ private struct MockHttpStub: Sendable {
         body: Data = Data(),
         delaySeconds: TimeInterval = 0,
         error: NSError? = nil,
-        streamErrorAfterHeaders: NSError? = nil
+        streamErrorAfterHeaders: NSError? = nil,
+        responseURL: URL? = nil
     ) {
         self.statusCode = statusCode
         self.headers = headers
@@ -27,6 +29,7 @@ private struct MockHttpStub: Sendable {
         self.delaySeconds = delaySeconds
         self.error = error
         self.streamErrorAfterHeaders = streamErrorAfterHeaders
+        self.responseURL = responseURL
     }
 }
 
@@ -238,7 +241,7 @@ private final class MockURLProtocol: URLProtocol {
                 self.client?.urlProtocol(self, didFailWithError: err)
                 return
             }
-            guard let url = self.request.url,
+            guard let url = stub.responseURL ?? self.request.url,
                   let resp = HTTPURLResponse(
                       url: url,
                       statusCode: stub.statusCode,
@@ -7436,5 +7439,610 @@ final class PlayerAndRacingTests: XCTestCase {
             3.1,
             "Smart Hedge with attachedAlts must cap slow pre-search wait (~250ms) instead of stalling up to 3.5s"
         )
+    }
+
+    func testShortTrackUnloggedKuwoVoiceNoticeRejectedInBridgeProbeAndRace() async throws {
+        // 1. Duration & byte-size notice-stub policy for 31s short track (e.g. 恋人 31秒吉他弹唱片段 - 许飞)
+        XCTAssertTrue(
+            PlaybackRecoveryPolicy.isSuspectedNoticeOrErrorAudioDuration(
+                expectedDurationMs: 31_000,
+                actualDurationMs: 2_612,
+                isLocalOrOfflineTrack: false
+            )
+        )
+        XCTAssertTrue(
+            PlaybackRecoveryPolicy.isSuspectedPreviewOrNoticeDuration(
+                expectedDurationMs: 31_000,
+                actualDurationMs: 2_612,
+                isLocalOrOfflineTrack: false
+            )
+        )
+        XCTAssertFalse(
+            PlaybackRecoveryPolicy.isSuspectedPreviewOrNoticeDuration(
+                expectedDurationMs: 31_000,
+                actualDurationMs: 29_500,
+                isLocalOrOfflineTrack: false
+            )
+        )
+        XCTAssertFalse(
+            PlaybackRecoveryPolicy.isSuspectedNoticeOrErrorAudioDuration(
+                expectedDurationMs: 15_000,
+                actualDurationMs: 10_000,
+                isLocalOrOfflineTrack: false
+            )
+        )
+        XCTAssertFalse(
+            PlaybackRecoveryPolicy.isSuspectedPreviewOrNoticeDuration(
+                expectedDurationMs: 31_000,
+                actualDurationMs: 2_612,
+                isLocalOrOfflineTrack: true
+            )
+        )
+        XCTAssertTrue(
+            PlaybackRecoveryPolicy.isSuspectedPreviewOrNoticeProbeResult(
+                expectedDurationMs: 31_000,
+                totalBytes: 16_009,
+                headerInspection: AudioHeaderInspection()
+            )
+        )
+        XCTAssertFalse(
+            PlaybackRecoveryPolicy.isSuspectedPreviewOrNoticeProbeResult(
+                expectedDurationMs: 31_000,
+                totalBytes: 186_000,
+                headerInspection: AudioHeaderInspection()
+            )
+        )
+
+        // 2. Layer 0 URL + text/plain key=value unlogged/expired/VIP Kuwo detection
+        let kuwoUnloggedUrl =
+            "http://car-bj.kuwo.cn/ef9806876fcbb9c16345b597c571f412/6b31063d/lx/resource/n3/49/43/1325645003.mp3" +
+            "?bitrate$6&format$mp3&source$kwplayer_ar_8.5.5.0_apk_keluze.apk&type$convert_url2&user$0&loginUid$"
+        let kuwoExpiredLoginWithSignUrl =
+            "http://kw-bj.kuwo.cn/0c22638abf5ef57d2578a55217a91b74/6b311684/lx/resource/n1/31/97/939056485.mp3" +
+            "?bitrate$1&format$mp3&source$kwplayer_ar_5.1.0.0_B_jiakong_vh.apk&type$convert_url_with_sign&user$0&loginUid$"
+        let kuwoExpiredLoginStrippedQueryUrl =
+            "https://car-bj.kuwo.cn/6261e745c71ae941f9636ec782102b66/6b31169d/lx/resource/n1/31/97/939056485.mp3"
+        let kuwoMobileAppOnlyNoticeUrl =
+            "https://kw-bj.kuwo.cn/2208ac1a88d97fbfcb6d084aab7a55b9/6b31169a/nf/resource/n1/69/32/588957081.mp3"
+        let kuwoUnknownFilenameBitrate1Url =
+            "http://kw-bj.kuwo.cn/abc/def/lx/resource/n1/99/99/777777777.mp3" +
+            "?bitrate$1&format$mp3&source$kwplayer_ar_5.1.0.0_B_jiakong_vh.apk&type$convert_url_with_sign&user$0&loginUid$"
+        let kuwoNormalFlacWithSignUrl =
+            "http://kw-er.kuwo.cn/6bd2a17f70a59273e513d8253f16c9eb/6b30fc56/resource/30106/trackmedia/F000000bYDlc2XxKLs.flac" +
+            "?bitrate$2000&format$flac&source$kwplayer_ar_5.1.0.0_B_jiakong_vh.apk&type$convert_url_with_sign&user$0&loginUid$"
+        let kuwoNormal128Url =
+            "http://sycdn.kuwo.cn/abc/123/resource/n1/11/22/999.mp3" +
+            "?bitrate$128&format$mp3&source$kwplayer_ar_8.5.5.0_apk_keluze.apk&type$convert_url2&user$0&loginUid$"
+        let kuwoNormal64Url =
+            "http://sycdn.kuwo.cn/abc/123/resource/n1/11/22/999.mp3" +
+            "?bitrate$64&format$mp3&source$kwplayer_ar_8.5.5.0_apk_keluze.apk&type$convert_url2&user$0&loginUid$"
+        let kuwoLoggedUser0123Url =
+            "http://sycdn.kuwo.cn/abc/123/resource/n1/11/22/999.mp3" +
+            "?bitrate$6&format$mp3&source$kwplayer_ar_8.5.5.0_apk_keluze.apk&type$convert_url2&user$0123&loginUid$98765"
+        XCTAssertTrue(PlaybackRecoveryPolicy.isSuspectedNoticeOrErrorStreamUrl(kuwoUnloggedUrl))
+        XCTAssertTrue(PlaybackRecoveryPolicy.isSuspectedNoticeOrErrorStreamUrl(kuwoExpiredLoginWithSignUrl))
+        XCTAssertTrue(PlaybackRecoveryPolicy.isSuspectedNoticeOrErrorStreamUrl(kuwoExpiredLoginStrippedQueryUrl))
+        XCTAssertTrue(PlaybackRecoveryPolicy.isSuspectedNoticeOrErrorStreamUrl(kuwoMobileAppOnlyNoticeUrl))
+        XCTAssertTrue(PlaybackRecoveryPolicy.isSuspectedNoticeOrErrorStreamUrl(kuwoUnknownFilenameBitrate1Url))
+        XCTAssertFalse(PlaybackRecoveryPolicy.isSuspectedNoticeOrErrorStreamUrl(kuwoNormalFlacWithSignUrl))
+        XCTAssertFalse(PlaybackRecoveryPolicy.isSuspectedNoticeOrErrorStreamUrl(kuwoNormal128Url))
+        XCTAssertFalse(PlaybackRecoveryPolicy.isSuspectedNoticeOrErrorStreamUrl(kuwoNormal64Url))
+        XCTAssertFalse(PlaybackRecoveryPolicy.isSuspectedNoticeOrErrorStreamUrl(kuwoLoggedUser0123Url))
+
+        XCTAssertTrue(
+            PlaybackRecoveryPolicy.isSuspectedNoticeOrErrorAudioDuration(
+                expectedDurationMs: 31_000,
+                actualDurationMs: 6_295,
+                isLocalOrOfflineTrack: false
+            )
+        )
+        XCTAssertTrue(
+            PlaybackRecoveryPolicy.isSuspectedNoticeOrErrorAudioDuration(
+                expectedDurationMs: 31_000,
+                actualDurationMs: 11_311,
+                isLocalOrOfflineTrack: false
+            )
+        )
+        XCTAssertTrue(
+            PlaybackRecoveryPolicy.isSuspectedPreviewOrNoticeProbeResult(
+                expectedDurationMs: 31_000,
+                totalBytes: 101_273,
+                headerInspection: AudioHeaderInspection()
+            )
+        )
+        XCTAssertTrue(
+            PlaybackRecoveryPolicy.isSuspectedPreviewOrNoticeProbeResult(
+                expectedDurationMs: 60_000,
+                totalBytes: 181_521,
+                headerInspection: AudioHeaderInspection()
+            )
+        )
+        XCTAssertFalse(
+            PlaybackRecoveryPolicy.isSuspectedPreviewOrNoticeProbeResult(
+                expectedDurationMs: 31_000,
+                totalBytes: 192_401,
+                headerInspection: AudioHeaderInspection()
+            )
+        )
+        XCTAssertFalse(UserApiManager.isTransportOrRuntimeFailure("音源当前音质返回提示音频"))
+
+        let mobiBody = """
+        format=mp3
+        bitrate=6
+        url=\(kuwoUnloggedUrl)
+        sig=5693601938165656237
+        rid=489372288
+        type=1
+        """
+        let kvHints = LxJsRuntime.extractTextKeyValueHints(from: mobiBody)
+        XCTAssertEqual(kvHints.count, 1)
+        XCTAssertEqual(kvHints[0].returnedRid, "489372288")
+        XCTAssertEqual(kvHints[0].reportedBitrateKbps, 6)
+        XCTAssertTrue(
+            LxJsRuntime.hasNoticeOrUnloggedHttpHint(
+                for: kuwoUnloggedUrl,
+                expectedTrackId: "kw_685266219",
+                expectedSongmid: "685266219",
+                hints: kvHints
+            )
+        )
+        XCTAssertFalse(
+            LxJsRuntime.hasNoticeOrUnloggedHttpHint(
+                for: kuwoUnloggedUrl,
+                expectedTrackId: "kw_489372288",
+                expectedSongmid: "489372288",
+                hints: kvHints
+            )
+        )
+        XCTAssertTrue(UserApiManager.isTransportOrRuntimeFailure("音源通道未登录或返回提示音频"))
+        XCTAssertFalse(UserApiManager.isNetworkTransportError("音源通道未登录或返回提示音频"))
+
+        // 3. Build real MPEG-1 Layer III 64kbps Info frame (100 frames = 2.612s) and 128kbps 31s frame (1188 frames)
+        func makeMp3InfoHeader(totalFrames: UInt32, bitrateByte: UInt8, frameSize: Int) -> Data {
+            var buf = [UInt8](repeating: 0, count: frameSize)
+            buf[0] = 0xFF
+            buf[1] = 0xFB
+            buf[2] = bitrateByte
+            buf[3] = 0x00
+            let infoOffset = 4 + 32
+            buf[infoOffset] = 0x49     // 'I'
+            buf[infoOffset + 1] = 0x6E // 'n'
+            buf[infoOffset + 2] = 0x66 // 'f'
+            buf[infoOffset + 3] = 0x6F // 'o'
+            buf[infoOffset + 7] = 0x01 // FRAMES_FLAG
+            buf[infoOffset + 8] = UInt8((totalFrames >> 24) & 0xFF)
+            buf[infoOffset + 9] = UInt8((totalFrames >> 16) & 0xFF)
+            buf[infoOffset + 10] = UInt8((totalFrames >> 8) & 0xFF)
+            buf[infoOffset + 11] = UInt8(totalFrames & 0xFF)
+            return Data(buf)
+        }
+
+        let notice26sHeader = makeMp3InfoHeader(totalFrames: 100, bitrateByte: 0x50, frameSize: 208)
+        let notice16kPayload = notice26sHeader + Data(repeating: 0, count: 16_009 - notice26sHeader.count)
+        let real31sHeader = makeMp3InfoHeader(totalFrames: 1_188, bitrateByte: 0x90, frameSize: 417)
+
+        // Local file self-heal check for cached 16 KB notice clip
+        let tempFile = FileManager.default.temporaryDirectory
+            .appendingPathComponent("lx_ios_notice_31s_\(UUID().uuidString).mp3")
+        try notice16kPayload.write(to: tempFile)
+        defer { try? FileManager.default.removeItem(at: tempFile) }
+        XCTAssertTrue(
+            PlaybackRecoveryPolicy.isSuspectedPreviewOrNoticeLocalFile(
+                at: tempFile,
+                expectedDurationMs: 31_000
+            )
+        )
+
+        // 4. End-to-end probe & racing test (with poisoned Stage 0 hint eviction)
+        let shortTrack = Track(
+            id: "kw_685266219",
+            title: "恋人 (31秒吉他弹唱片段)",
+            artist: "许飞",
+            source: .kw,
+            songmid: "685266219",
+            durationMs: 31_000,
+            qualities: [QualityInfo(type: "128k"), QualityInfo(type: "320k")]
+        )
+
+        MockURLProtocol.configure { req in
+            let url = req.url?.absoluteString ?? ""
+            if url.contains("/kuwo-mobi-broken") {
+                return MockHttpStub(
+                    statusCode: 200,
+                    headers: ["Content-Type": "text/plain; charset=utf-8"],
+                    body: Data(mobiBody.utf8)
+                )
+            }
+            if url.contains("/kuwo-notice-direct") {
+                return MockHttpStub(
+                    statusCode: 200,
+                    headers: ["Content-Type": "application/json"],
+                    body: Data(#"{"url":"https://mock.notice31s.test/notice-2s.mp3"}"#.utf8)
+                )
+            }
+            if url.contains("/kuwo-healthy-31s") {
+                return MockHttpStub(
+                    statusCode: 200,
+                    headers: ["Content-Type": "application/json"],
+                    body: Data(#"{"url":"https://mock.notice31s.test/real-31s.mp3"}"#.utf8),
+                    delaySeconds: 0.08
+                )
+            }
+            if url.contains("/notice-2s.mp3") {
+                return MockHttpStub(
+                    statusCode: 206,
+                    headers: [
+                        "Content-Type": "audio/mpeg",
+                        "Content-Range": "bytes 0-16008/16009",
+                        "Content-Length": "16009"
+                    ],
+                    body: notice16kPayload
+                )
+            }
+            if url.contains("/plain-error.mp3") {
+                return MockHttpStub(
+                    statusCode: 200,
+                    headers: ["Content-Type": "text/plain; charset=utf-8"],
+                    body: Data(String(repeating: "not logged in ", count: 200).utf8)
+                )
+            }
+            if url.contains("/real-31s.mp3") {
+                return MockHttpStub(
+                    statusCode: 206,
+                    headers: [
+                        "Content-Type": "audio/mpeg",
+                        "Content-Range": "bytes 0-416/496000",
+                        "Content-Length": "417"
+                    ],
+                    body: real31sHeader
+                )
+            }
+            return MockHttpStub(statusCode: 404, body: Data())
+        }
+
+        let routeStore = TrackRouteMemoryStore(baseDirectoryURL: nil)
+        let env = try await makeTestEnvironment(
+            scriptUrlTimeoutSec: 3.0,
+            phaseBScriptUrlTimeoutSec: 4.0,
+            streamProbeTimeoutSec: 2.0,
+            resolveTotalBudgetSec: 12.0,
+            routeMemoryStore: routeStore
+        )
+
+        let noticeVerdict = await env.userApi.probePlayableAudioUrl(
+            "https://mock.notice31s.test/notice-2s.mp3",
+            track: shortTrack
+        )
+        XCTAssertEqual(noticeVerdict, .rejected)
+        let plainTextVerdict = await env.userApi.probePlayableAudioUrl(
+            "https://mock.notice31s.test/plain-error.mp3",
+            track: shortTrack
+        )
+        XCTAssertEqual(plainTextVerdict, .rejected)
+        let realVerdict = await env.userApi.probePlayableAudioUrl(
+            "https://mock.notice31s.test/real-31s.mp3",
+            track: shortTrack
+        )
+        XCTAssertEqual(realVerdict, .playable)
+
+        let brokenMobiScript = """
+        /*!
+         * @name BrokenMobiKuwo
+         * @version 1.0.0
+         */
+        const { EVENT_NAMES, request, on, send } = globalThis.lx;
+        on(EVENT_NAMES.request, ({ source, action }) => {
+          return new Promise((resolve, reject) => {
+            request('https://mock.notice31s.test/kuwo-mobi-broken', {}, (err, resp) => {
+              if (err) return reject(err);
+              const m = /(?:^|\\n)url=(https?:\\/\\/\\S+)/.exec(String(resp.body || ''));
+              if (m) resolve(m[1].trim()); else reject(new Error('no url'));
+            });
+          });
+        });
+        send(EVENT_NAMES.inited, {
+          status: true,
+          sources: { kw: { name: '酷我', type: 'music', actions: ['musicUrl'], qualitys: ['128k', '320k'] } }
+        });
+        """
+        let brokenDirectScript = """
+        /*!
+         * @name BrokenDirectNoticeKuwo
+         * @version 1.0.0
+         */
+        const { EVENT_NAMES, request, on, send } = globalThis.lx;
+        on(EVENT_NAMES.request, () => {
+          return new Promise((resolve, reject) => {
+            request('https://mock.notice31s.test/kuwo-notice-direct', {}, (err, resp) => {
+              if (err) return reject(err);
+              if (resp && resp.body && resp.body.url) resolve(resp.body.url); else reject(new Error('no url'));
+            });
+          });
+        });
+        send(EVENT_NAMES.inited, {
+          status: true,
+          sources: { kw: { name: '酷我', type: 'music', actions: ['musicUrl'], qualitys: ['128k', '320k'] } }
+        });
+        """
+        let healthyScript = """
+        /*!
+         * @name HealthyShortTrackKuwo
+         * @version 1.0.0
+         */
+        const { EVENT_NAMES, request, on, send } = globalThis.lx;
+        on(EVENT_NAMES.request, () => {
+          return new Promise((resolve, reject) => {
+            request('https://mock.notice31s.test/kuwo-healthy-31s', {}, (err, resp) => {
+              if (err) return reject(err);
+              if (resp && resp.body && resp.body.url) resolve(resp.body.url); else reject(new Error('no url'));
+            });
+          });
+        });
+        send(EVENT_NAMES.inited, {
+          status: true,
+          sources: { kw: { name: '酷我', type: 'music', actions: ['musicUrl'], qualitys: ['128k', '320k'] } }
+        });
+        """
+
+        let brokenMobiSrc = try await importAndWaitReady(brokenMobiScript, into: env.userApi)
+        _ = try await importAndWaitReady(brokenDirectScript, into: env.userApi)
+        let healthySrc = try await importAndWaitReady(healthyScript, into: env.userApi)
+
+        // Seed poisoned Stage 0 route hint pointing to brokenMobiSrc -> must evict & pick healthySrc
+        routeStore.record(trackId: shortTrack.id, sourceId: brokenMobiSrc.id, resolvedTrack: shortTrack)
+
+        let won = try await env.userApi.resolveStream(
+            track: shortTrack,
+            preferredQuality: .q320k,
+            allowCrossPlatformFallback: false
+        ).get()
+        XCTAssertEqual(won.sourceId, healthySrc.id)
+        XCTAssertEqual(won.url, "https://mock.notice31s.test/real-31s.mp3")
+        XCTAssertEqual(routeStore.get(trackId: shortTrack.id)?.sourceId, healthySrc.id)
+
+        // 5. P1 regression guards:
+        // 5a. Unlogged source + weak-network timed-out source preserves .weakNetworkTimeout
+        MockURLProtocol.configure { req in
+            let url = req.url?.absoluteString ?? ""
+            if url.contains("/kuwo-mobi-broken") {
+                return MockHttpStub(
+                    statusCode: 200,
+                    headers: ["Content-Type": "text/plain; charset=utf-8"],
+                    body: Data(mobiBody.utf8)
+                )
+            }
+            if url.contains("/kuwo-slow-timeout") {
+                return MockHttpStub(
+                    statusCode: 200,
+                    headers: ["Content-Type": "application/json"],
+                    body: Data(#"{"url":"https://mock.notice31s.test/real-31s.mp3"}"#.utf8),
+                    delaySeconds: 2.5
+                )
+            }
+            if url.contains("/kuwo-offline-err") {
+                return MockHttpStub(
+                    error: NSError(
+                        domain: NSURLErrorDomain,
+                        code: NSURLErrorCannotFindHost,
+                        userInfo: [NSLocalizedDescriptionKey: "cannot find host"]
+                    )
+                )
+            }
+            return MockHttpStub(statusCode: 404, body: Data())
+        }
+
+        let slowTimeoutScript = """
+        /*!
+         * @name SlowTimeoutKuwo
+         * @version 1.0.0
+         */
+        const { EVENT_NAMES, request, on, send } = globalThis.lx;
+        on(EVENT_NAMES.request, () => {
+          return new Promise((resolve, reject) => {
+            request('https://mock.notice31s.test/kuwo-slow-timeout', {}, (err, resp) => {
+              if (err) return reject(err);
+              if (resp && resp.body && resp.body.url) resolve(resp.body.url); else reject(new Error('no url'));
+            });
+          });
+        });
+        send(EVENT_NAMES.inited, {
+          status: true,
+          sources: { kw: { name: '酷我', type: 'music', actions: ['musicUrl'], qualitys: ['128k'] } }
+        });
+        """
+        let mixedEnv = try await makeTestEnvironment(
+            scriptUrlTimeoutSec: 0.35,
+            phaseBScriptUrlTimeoutSec: 0.40,
+            streamProbeTimeoutSec: 0.50,
+            resolveTotalBudgetSec: 2.0
+        )
+        _ = try await importAndWaitReady(brokenMobiScript, into: mixedEnv.userApi)
+        _ = try await importAndWaitReady(slowTimeoutScript, into: mixedEnv.userApi)
+        let mixedRes = await mixedEnv.userApi.resolveStream(
+            track: shortTrack,
+            preferredQuality: .q128k,
+            allowCrossPlatformFallback: false
+        )
+        if case .failure(let err) = mixedRes {
+            XCTAssertTrue(
+                (err as? LxRuntimeError)?.isWeakNetworkTimeout == true,
+                "Unlogged source + timed-out backup must still emit .weakNetworkTimeout"
+            )
+        } else {
+            XCTFail("Expected mixed unlogged + timeout resolve to fail with .weakNetworkTimeout")
+        }
+
+        // 5b. Unlogged-only (0 timeouts) must NOT emit .weakNetworkTimeout
+        let unloggedOnlyEnv = try await makeTestEnvironment(
+            scriptUrlTimeoutSec: 1.0,
+            phaseBScriptUrlTimeoutSec: 1.0,
+            streamProbeTimeoutSec: 1.0,
+            resolveTotalBudgetSec: 4.0
+        )
+        _ = try await importAndWaitReady(brokenMobiScript, into: unloggedOnlyEnv.userApi)
+        let unloggedOnlyRes = await unloggedOnlyEnv.userApi.resolveStream(
+            track: shortTrack,
+            preferredQuality: .q128k,
+            allowCrossPlatformFallback: false
+        )
+        if case .failure(let err) = unloggedOnlyRes {
+            XCTAssertFalse(
+                (err as? LxRuntimeError)?.isWeakNetworkTimeout == true,
+                "Pure unlogged failure (0 timeouts) must NOT emit .weakNetworkTimeout"
+            )
+        } else {
+            XCTFail("Expected unlogged-only resolve to fail")
+        }
+
+        // 5c. Stage 0 brief disconnect preserves route memory AND propagates .weakNetworkTimeout
+        let offlineScript = """
+        /*!
+         * @name BriefOfflineKuwo
+         * @version 1.0.0
+         */
+        const { EVENT_NAMES, request, on, send } = globalThis.lx;
+        on(EVENT_NAMES.request, () => {
+          return new Promise((resolve, reject) => {
+            request('https://mock.notice31s.test/kuwo-offline-err', {}, (err, resp) => {
+              if (err) return reject(err);
+              if (resp && resp.body && resp.body.url) resolve(resp.body.url); else reject(new Error('no url'));
+            });
+          });
+        });
+        send(EVENT_NAMES.inited, {
+          status: true,
+          sources: { kw: { name: '酷我', type: 'music', actions: ['musicUrl'], qualitys: ['128k'] } }
+        });
+        """
+        let disconnectRouteStore = TrackRouteMemoryStore(baseDirectoryURL: nil)
+        let disconnectEnv = try await makeTestEnvironment(
+            scriptUrlTimeoutSec: 1.0,
+            phaseBScriptUrlTimeoutSec: 1.0,
+            streamProbeTimeoutSec: 1.0,
+            resolveTotalBudgetSec: 4.0,
+            routeMemoryStore: disconnectRouteStore
+        )
+        let offlineSrc = try await importAndWaitReady(offlineScript, into: disconnectEnv.userApi)
+        disconnectRouteStore.record(trackId: shortTrack.id, sourceId: offlineSrc.id, resolvedTrack: shortTrack)
+        let disconnectRes = await disconnectEnv.userApi.resolveStream(
+            track: shortTrack,
+            preferredQuality: .q128k,
+            allowCrossPlatformFallback: false
+        )
+        if case .failure(let err) = disconnectRes {
+            XCTAssertTrue(
+                (err as? LxRuntimeError)?.isWeakNetworkTimeout == true,
+                "Stage 0 brief disconnect must still emit .weakNetworkTimeout"
+            )
+        } else {
+            XCTFail("Expected Stage 0 brief disconnect resolve to fail")
+        }
+        XCTAssertEqual(
+            disconnectRouteStore.get(trackId: shortTrack.id)?.sourceId,
+            offlineSrc.id,
+            "Stage 0 brief disconnect must preserve healthy route memory"
+        )
+
+        // 6. Post-redirect final URL guard + mixed-tier aggregator fallback (FLAC expired-login -> 128k real audio)
+        MockURLProtocol.configure { req in
+            let url = req.url?.absoluteString ?? ""
+            if url.contains("/proxy-kw-lossless") {
+                return MockHttpStub(
+                    statusCode: 206,
+                    headers: [
+                        "Content-Type": "audio/mpeg",
+                        "Content-Range": "bytes 0-16383/101273",
+                        "Content-Length": "16384"
+                    ],
+                    body: Data(repeating: 0x00, count: 128),
+                    responseURL: URL(string: kuwoExpiredLoginStrippedQueryUrl)
+                )
+            }
+            if url.contains("/mixed-tier-api?q=flac") || url.contains("/mixed-tier-api?q=320k") {
+                return MockHttpStub(
+                    statusCode: 200,
+                    headers: ["Content-Type": "application/json"],
+                    body: Data("{\"url\":\"\(kuwoExpiredLoginWithSignUrl)\"}".utf8)
+                )
+            }
+            if url.contains("/mixed-tier-api?q=128k") {
+                return MockHttpStub(
+                    statusCode: 200,
+                    headers: ["Content-Type": "application/json"],
+                    body: Data(#"{"url":"https://mock.notice31s.test/real-31s.mp3"}"#.utf8)
+                )
+            }
+            if url.contains("/real-31s.mp3") {
+                return MockHttpStub(
+                    statusCode: 206,
+                    headers: [
+                        "Content-Type": "audio/mpeg",
+                        "Content-Range": "bytes 0-416/496000",
+                        "Content-Length": "417"
+                    ],
+                    body: real31sHeader
+                )
+            }
+            return MockHttpStub(statusCode: 404, body: Data())
+        }
+
+        let mixedTierEnv = try await makeTestEnvironment(
+            scriptUrlTimeoutSec: 3.0,
+            phaseBScriptUrlTimeoutSec: 4.0,
+            streamProbeTimeoutSec: 2.0,
+            resolveTotalBudgetSec: 12.0
+        )
+        let unknownDurTrack = Track(
+            id: "kw_unknown_dur",
+            title: "UnknownDur",
+            artist: "Tester",
+            source: .kw,
+            songmid: "685266219",
+            durationMs: 0,
+            qualities: [QualityInfo(type: "128k"), QualityInfo(type: "flac")]
+        )
+        let redirectedVerdict = await mixedTierEnv.userApi.probePlayableAudioUrl(
+            "https://mock.notice31s.test/proxy-kw-lossless",
+            track: unknownDurTrack
+        )
+        XCTAssertEqual(redirectedVerdict, .rejected)
+
+        let mixedTierScript = """
+        /*!
+         * @name MixedTierKuwoSource
+         * @version 1.0.0
+         */
+        const { EVENT_NAMES, request, on, send } = globalThis.lx;
+        on(EVENT_NAMES.request, ({ info }) => {
+          const q = (info && info.type) ? info.type : '128k';
+          return new Promise((resolve, reject) => {
+            request('https://mock.notice31s.test/mixed-tier-api?q=' + q, {}, (err, resp) => {
+              if (err) return reject(err);
+              if (resp && resp.body && resp.body.url) resolve(resp.body.url); else reject(new Error('no url'));
+            });
+          });
+        });
+        send(EVENT_NAMES.inited, {
+          status: true,
+          sources: { kw: { name: '酷我', type: 'music', actions: ['musicUrl'], qualitys: ['128k', '320k', 'flac'] } }
+        });
+        """
+        _ = try await importAndWaitReady(mixedTierScript, into: mixedTierEnv.userApi)
+        let mixedTierTrack = Track(
+            id: "kw_685266219",
+            title: "恋人 (31秒吉他弹唱片段)",
+            artist: "许飞",
+            source: .kw,
+            songmid: "685266219",
+            durationMs: 31_000,
+            qualities: [QualityInfo(type: "128k"), QualityInfo(type: "320k"), QualityInfo(type: "flac")]
+        )
+        let mixedTierWon = try await mixedTierEnv.userApi.resolveStream(
+            track: mixedTierTrack,
+            preferredQuality: .flac,
+            allowCrossPlatformFallback: false
+        ).get()
+        XCTAssertEqual(mixedTierWon.quality, .q128k)
+        XCTAssertEqual(mixedTierWon.url, "https://mock.notice31s.test/real-31s.mp3")
     }
 }

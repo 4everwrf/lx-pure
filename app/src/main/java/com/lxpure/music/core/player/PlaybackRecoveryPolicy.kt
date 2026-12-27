@@ -110,6 +110,12 @@ object PlaybackRecoveryPolicy {
     const val MAX_PREVIEW_ACTUAL_DURATION_MS = 75_000L
     const val PREVIEW_DURATION_RATIO_THRESHOLD = 0.55
     const val MIN_STREAM_BYTES_PER_SECOND_FLOOR = 5_500L
+    const val MIN_EXPECTED_DURATION_FOR_NOTICE_STUB_CHECK_MS = 15_000L
+    const val MAX_NOTICE_STUB_ACTUAL_DURATION_MS = 15_000L
+    const val NOTICE_STUB_DURATION_RATIO_THRESHOLD = 0.40
+    const val MIN_NOTICE_STUB_DURATION_GAP_MS = 12_000L
+    const val MAX_NOTICE_STUB_AUDIO_BYTES = 192_000L
+    const val MIN_NOTICE_STUB_BYTES_PER_SECOND_FLOOR = 3_500L
     const val STREAM_PROBE_RANGE_BYTES = 16_384
     const val MIN_DURATION_FOR_TRUNCATED_EOF_CHECK_MS = 60_000L
     const val MIN_REMAINING_FOR_TRUNCATED_EOF_MS = 20_000L
@@ -651,6 +657,104 @@ object PlaybackRecoveryPolicy {
             return false
         }
         return actualDurationMs < (expectedDurationMs.toDouble() * PREVIEW_DURATION_RATIO_THRESHOLD).toLong()
+    }
+
+    /**
+     * Detects ultra-short spoken voice notices / error audio stubs (e.g. a 2.6s "未登录" or
+     * copyright prompt) even on short tracks (15s–89s) that sit below the 90s VIP preview floor.
+     */
+    fun isSuspectedNoticeOrErrorAudioDuration(
+        expectedDurationMs: Long,
+        actualDurationMs: Long,
+        isLocalOrOfflineTrack: Boolean
+    ): Boolean {
+        if (isLocalOrOfflineTrack ||
+            expectedDurationMs < MIN_EXPECTED_DURATION_FOR_NOTICE_STUB_CHECK_MS ||
+            actualDurationMs <= 0L ||
+            actualDurationMs > MAX_NOTICE_STUB_ACTUAL_DURATION_MS
+        ) {
+            return false
+        }
+        val gapMs = expectedDurationMs - actualDurationMs
+        if (gapMs < MIN_NOTICE_STUB_DURATION_GAP_MS) {
+            return false
+        }
+        return actualDurationMs < (expectedDurationMs.toDouble() * NOTICE_STUB_DURATION_RATIO_THRESHOLD).toLong()
+    }
+
+    /**
+     * Combined runtime duration guard catching both >=90s VIP trial previews and <=15s voice
+     * notices / error audio stubs on tracks >=15s.
+     */
+    fun isSuspectedPreviewOrNoticeDuration(
+        expectedDurationMs: Long,
+        actualDurationMs: Long,
+        isLocalOrOfflineTrack: Boolean
+    ): Boolean = isSuspectedPreviewOrTruncatedDuration(
+        expectedDurationMs = expectedDurationMs,
+        actualDurationMs = actualDurationMs,
+        isLocalOrOfflineTrack = isLocalOrOfflineTrack
+    ) || isSuspectedNoticeOrErrorAudioDuration(
+        expectedDurationMs = expectedDurationMs,
+        actualDurationMs = actualDurationMs,
+        isLocalOrOfflineTrack = isLocalOrOfflineTrack
+    )
+
+    private val kuwoKnownNoticeAssetPaths = listOf(
+        "/resource/n1/31/97/939056485.mp3", // Kuwo login-expired voice prompt (~6.3s, 101 KB)
+        "/resource/n1/69/32/588957081.mp3", // Kuwo mobile-app-only / VIP voice prompt (~11.3s, 181 KB)
+        "/resource/n3/49/43/1325645003.mp3", // Kuwo unlogged voice prompt MP3 (~2.6s, 16 KB)
+        "/resource/a1/61/83/2180771819.aac" // Kuwo unlogged voice prompt AAC (~2.6s, 15.7 KB)
+    )
+
+    private fun extractKuwoQueryParam(lowerUrl: String, key: String): String? {
+        val queryStart = lowerUrl.indexOf('?')
+        if (queryStart < 0 || queryStart >= lowerUrl.lastIndex) return null
+        val queryEnd = lowerUrl.indexOf('#', queryStart + 1).let { if (it < 0) lowerUrl.length else it }
+        val query = lowerUrl.substring(queryStart + 1, queryEnd)
+        for (prefix in listOf("$key\$", "$key=")) {
+            var searchFrom = 0
+            while (searchFrom < query.length) {
+                val idx = query.indexOf(prefix, searchFrom)
+                if (idx < 0) break
+                val prevOk = idx == 0 || query[idx - 1] == '&'
+                if (prevOk) {
+                    val valStart = idx + prefix.length
+                    var valEnd = valStart
+                    while (valEnd < query.length && query[valEnd] != '&') {
+                        valEnd++
+                    }
+                    return query.substring(valStart, valEnd)
+                }
+                searchFrom = idx + prefix.length
+            }
+        }
+        return null
+    }
+
+    /**
+     * Identifies known platform unlogged/expired/VIP voice-notice audio URLs:
+     * 1. Verified Kuwo CDN system voice-notice asset paths (query-independent, survives 302 proxies).
+     * 2. Kuwo `convert_url2` / `convert_url_with_sign` URLs with impossible sentinel bitrates (`1..16`)
+     *    and unauthenticated markers (`user$0` or empty `loginUid$`).
+     */
+    fun isSuspectedNoticeOrErrorStreamUrl(url: String?): Boolean {
+        val lower = url?.trim()?.lowercase().orEmpty()
+        if (lower.isEmpty()) return false
+        val pathAndHost = lower.substringBefore('?').substringBefore('#')
+        if (!pathAndHost.contains("kuwo.cn/")) return false
+        if (kuwoKnownNoticeAssetPaths.any { pathAndHost.endsWith(it) }) return true
+
+        val typeParam = extractKuwoQueryParam(lower, "type")
+        val isConvertType = typeParam == "convert_url2" || typeParam == "convert_url_with_sign"
+        if (!isConvertType) return false
+
+        val bitrate = extractKuwoQueryParam(lower, "bitrate")?.toIntOrNull() ?: return false
+        if (bitrate !in 1..16) return false
+
+        val userParam = extractKuwoQueryParam(lower, "user")
+        val loginUidParam = extractKuwoQueryParam(lower, "loginuid")
+        return userParam == "0" || (loginUidParam != null && loginUidParam.isEmpty())
     }
 
     private data class MpegFrameHeader(
@@ -1503,6 +1607,61 @@ object PlaybackRecoveryPolicy {
     }
 
     /**
+     * Layer 1 probe filter for ultra-short spoken voice notices / error audio stubs on tracks
+     * >= 15s (covering 15s–89s tracks below the 90s VIP preview threshold as well as longer tracks).
+     */
+    fun isSuspectedNoticeOrErrorAudioStub(
+        expectedDurationMs: Long,
+        totalBytes: Long?,
+        headerInspection: AudioHeaderInspection
+    ): Boolean {
+        if (expectedDurationMs < MIN_EXPECTED_DURATION_FOR_NOTICE_STUB_CHECK_MS) {
+            return false
+        }
+        val inspectedDurationMs = headerInspection.durationMs
+        if (inspectedDurationMs != null && inspectedDurationMs > 0L) {
+            return isSuspectedNoticeOrErrorAudioDuration(
+                expectedDurationMs = expectedDurationMs,
+                actualDurationMs = inspectedDurationMs,
+                isLocalOrOfflineTrack = false
+            )
+        }
+        if (totalBytes != null && totalBytes > 0L) {
+            val effectiveAudioBytes = (totalBytes - headerInspection.audioDataOffsetBytes).coerceAtLeast(0L)
+            if (headerInspection.audioDataOffsetBytes > 0L && effectiveAudioBytes == 0L) {
+                return true
+            }
+            if (effectiveAudioBytes > MAX_NOTICE_STUB_AUDIO_BYTES) {
+                return false
+            }
+            val expectedSec = expectedDurationMs / 1_000L
+            if (expectedSec > Long.MAX_VALUE / MIN_NOTICE_STUB_BYTES_PER_SECOND_FLOOR) {
+                return false
+            }
+            return effectiveAudioBytes < expectedSec * MIN_NOTICE_STUB_BYTES_PER_SECOND_FLOOR
+        }
+        return false
+    }
+
+    /**
+     * Combined Layer 1 probe decision catching both >=90s VIP trial clips and <=15s voice-notice /
+     * error audio stubs on >=15s tracks.
+     */
+    fun isSuspectedPreviewOrNoticeProbeResult(
+        expectedDurationMs: Long,
+        totalBytes: Long?,
+        headerInspection: AudioHeaderInspection
+    ): Boolean = isSuspectedPreviewProbeResult(
+        expectedDurationMs = expectedDurationMs,
+        totalBytes = totalBytes,
+        headerInspection = headerInspection
+    ) || isSuspectedNoticeOrErrorAudioStub(
+        expectedDurationMs = expectedDurationMs,
+        totalBytes = totalBytes,
+        headerInspection = headerInspection
+    )
+
+    /**
      * Detects premature mid-song EOF on remote streams (e.g. CDN connection silently closing
      * mid-track without raising an IO exception), using `min(expected, player)` duration so
      * VBR overestimates and shorter cross-platform edits never false-trigger.
@@ -1558,7 +1717,35 @@ object PlaybackRecoveryPolicy {
         }
         val fileSize = runCatching { file.length() }.getOrDefault(0L)
         if (fileSize <= 0L) return false
-        val headerBytes = runCatching {
+        val headerBytes = readLeadingFileHeaderBytes(file, fileSize) ?: return false
+        return isSuspectedPreviewAudioFile(headerBytes, fileSize, expectedDurationMs)
+    }
+
+    /**
+     * Combined local-file self-heal check catching both >=90s VIP trial clips and <=15s voice-notice
+     * / error audio stubs on >=15s tracks.
+     */
+    fun isSuspectedPreviewOrNoticeLocalFile(
+        file: File,
+        expectedDurationMs: Long
+    ): Boolean {
+        if (expectedDurationMs < MIN_EXPECTED_DURATION_FOR_NOTICE_STUB_CHECK_MS || !file.isFile) {
+            return false
+        }
+        val fileSize = runCatching { file.length() }.getOrDefault(0L)
+        if (fileSize <= 0L) return false
+        val headerBytes = readLeadingFileHeaderBytes(file, fileSize) ?: return false
+        val totalBytes = fileSize.takeIf { it > 0L }
+        val inspection = inspectAudioHeader(headerBytes, totalBytes)
+        return isSuspectedPreviewOrNoticeProbeResult(
+            expectedDurationMs = expectedDurationMs,
+            totalBytes = totalBytes,
+            headerInspection = inspection
+        )
+    }
+
+    private fun readLeadingFileHeaderBytes(file: File, fileSize: Long): ByteArray? =
+        runCatching {
             val maxRead = minOf(fileSize, STREAM_PROBE_RANGE_BYTES.toLong()).toInt()
             val buf = ByteArray(maxRead)
             file.inputStream().use { input ->
@@ -1570,7 +1757,5 @@ object PlaybackRecoveryPolicy {
                 }
                 if (offset == maxRead) buf else buf.copyOf(offset)
             }
-        }.getOrNull()?.takeIf { it.isNotEmpty() } ?: return false
-        return isSuspectedPreviewAudioFile(headerBytes, fileSize, expectedDurationMs)
-    }
+        }.getOrNull()?.takeIf { it.isNotEmpty() }
 }

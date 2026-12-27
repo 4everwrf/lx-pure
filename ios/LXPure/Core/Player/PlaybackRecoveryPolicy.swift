@@ -72,6 +72,12 @@ enum PlaybackRecoveryPolicy {
     static let maxPreviewActualDurationMs: Int64 = 75_000
     static let previewDurationRatioThreshold: Double = 0.55
     static let minStreamBytesPerSecondFloor: Int64 = 5_500
+    static let minExpectedDurationForNoticeStubCheckMs: Int64 = 15_000
+    static let maxNoticeStubActualDurationMs: Int64 = 15_000
+    static let noticeStubDurationRatioThreshold: Double = 0.40
+    static let minNoticeStubDurationGapMs: Int64 = 12_000
+    static let maxNoticeStubAudioBytes: Int64 = 192_000
+    static let minNoticeStubBytesPerSecondFloor: Int64 = 3_500
     static let streamProbeRangeBytes: Int = 16_384
     static let minDurationForTruncatedEofCheckMs: Int64 = 60_000
     static let minRemainingForTruncatedEofMs: Int64 = 20_000
@@ -358,6 +364,104 @@ enum PlaybackRecoveryPolicy {
             return false
         }
         return actualDurationMs < Int64(Double(expectedDurationMs) * previewDurationRatioThreshold)
+    }
+
+    /// Detects ultra-short spoken voice notices / error audio stubs (e.g. a 2.6s "未登录" or
+    /// copyright prompt) even on short tracks (15s–89s) below the 90s VIP preview floor.
+    static func isSuspectedNoticeOrErrorAudioDuration(
+        expectedDurationMs: Int64,
+        actualDurationMs: Int64,
+        isLocalOrOfflineTrack: Bool
+    ) -> Bool {
+        if isLocalOrOfflineTrack ||
+            expectedDurationMs < minExpectedDurationForNoticeStubCheckMs ||
+            actualDurationMs <= 0 ||
+            actualDurationMs > maxNoticeStubActualDurationMs {
+            return false
+        }
+        let gapMs = expectedDurationMs - actualDurationMs
+        guard gapMs >= minNoticeStubDurationGapMs else {
+            return false
+        }
+        return actualDurationMs < Int64(Double(expectedDurationMs) * noticeStubDurationRatioThreshold)
+    }
+
+    /// Combined runtime duration guard catching both >=90s VIP trial previews and <=15s voice
+    /// notices / error audio stubs on tracks >=15s.
+    static func isSuspectedPreviewOrNoticeDuration(
+        expectedDurationMs: Int64,
+        actualDurationMs: Int64,
+        isLocalOrOfflineTrack: Bool
+    ) -> Bool {
+        isSuspectedPreviewOrTruncatedDuration(
+            expectedDurationMs: expectedDurationMs,
+            actualDurationMs: actualDurationMs,
+            isLocalOrOfflineTrack: isLocalOrOfflineTrack
+        ) || isSuspectedNoticeOrErrorAudioDuration(
+            expectedDurationMs: expectedDurationMs,
+            actualDurationMs: actualDurationMs,
+            isLocalOrOfflineTrack: isLocalOrOfflineTrack
+        )
+    }
+
+    private static let kuwoKnownNoticeAssetPaths: [String] = [
+        "/resource/n1/31/97/939056485.mp3", // Kuwo login-expired voice prompt (~6.3s, 101 KB)
+        "/resource/n1/69/32/588957081.mp3", // Kuwo mobile-app-only / VIP voice prompt (~11.3s, 181 KB)
+        "/resource/n3/49/43/1325645003.mp3", // Kuwo unlogged voice prompt MP3 (~2.6s, 16 KB)
+        "/resource/a1/61/83/2180771819.aac" // Kuwo unlogged voice prompt AAC (~2.6s, 15.7 KB)
+    ]
+
+    private static func extractKuwoQueryParam(_ lowerUrl: String, key: String) -> String? {
+        guard let qIdx = lowerUrl.firstIndex(of: "?") else { return nil }
+        let afterQ = lowerUrl.index(after: qIdx)
+        guard afterQ < lowerUrl.endIndex else { return nil }
+        let queryEnd = lowerUrl[afterQ...].firstIndex(of: "#") ?? lowerUrl.endIndex
+        let query = lowerUrl[afterQ..<queryEnd]
+        for prefix in ["\(key)$", "\(key)="] {
+            var searchStart = query.startIndex
+            while searchStart < query.endIndex,
+                  let range = query[searchStart...].range(of: prefix) {
+                let prevOk = range.lowerBound == query.startIndex ||
+                    query[query.index(before: range.lowerBound)] == "&"
+                if prevOk {
+                    let valStart = range.upperBound
+                    let valEnd = query[valStart...].firstIndex(of: "&") ?? query.endIndex
+                    return String(query[valStart..<valEnd])
+                }
+                searchStart = range.upperBound
+            }
+        }
+        return nil
+    }
+
+    /// Identifies known platform unlogged/expired/VIP voice-notice audio URLs:
+    /// 1. Verified Kuwo CDN system voice-notice asset paths (query-independent, survives 302 proxies).
+    /// 2. Kuwo `convert_url2` / `convert_url_with_sign` URLs with impossible sentinel bitrates (`1..16`)
+    ///    and unauthenticated markers (`user$0` or empty `loginUid$`).
+    static func isSuspectedNoticeOrErrorStreamUrl(_ url: String?) -> Bool {
+        let lower = (url ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !lower.isEmpty else { return false }
+        let withoutQuery = lower.split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? lower
+        let pathAndHost = withoutQuery.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? withoutQuery
+        guard pathAndHost.contains("kuwo.cn/") else { return false }
+        if kuwoKnownNoticeAssetPaths.contains(where: { pathAndHost.hasSuffix($0) }) {
+            return true
+        }
+
+        let typeParam = extractKuwoQueryParam(lower, key: "type")
+        guard typeParam == "convert_url2" || typeParam == "convert_url_with_sign" else {
+            return false
+        }
+
+        guard let bitrateStr = extractKuwoQueryParam(lower, key: "bitrate"),
+              let bitrate = Int(bitrateStr),
+              (1...16).contains(bitrate) else {
+            return false
+        }
+
+        let userParam = extractKuwoQueryParam(lower, key: "user")
+        let loginUidParam = extractKuwoQueryParam(lower, key: "loginuid")
+        return userParam == "0" || (loginUidParam != nil && loginUidParam!.isEmpty)
     }
 
     private struct MpegFrameHeader {
@@ -1316,6 +1420,58 @@ enum PlaybackRecoveryPolicy {
         return false
     }
 
+    /// Layer 1 probe filter for ultra-short spoken voice notices / error audio stubs on tracks
+    /// >= 15s (covering 15s–89s tracks below the 90s VIP preview threshold as well as longer tracks).
+    static func isSuspectedNoticeOrErrorAudioStub(
+        expectedDurationMs: Int64,
+        totalBytes: Int64?,
+        headerInspection: AudioHeaderInspection
+    ) -> Bool {
+        guard expectedDurationMs >= minExpectedDurationForNoticeStubCheckMs else {
+            return false
+        }
+        if let inspectedDurationMs = headerInspection.durationMs, inspectedDurationMs > 0 {
+            return isSuspectedNoticeOrErrorAudioDuration(
+                expectedDurationMs: expectedDurationMs,
+                actualDurationMs: inspectedDurationMs,
+                isLocalOrOfflineTrack: false
+            )
+        }
+        if let totalBytes, totalBytes > 0 {
+            let effectiveAudioBytes = max(totalBytes - headerInspection.audioDataOffsetBytes, 0)
+            if headerInspection.audioDataOffsetBytes > 0 && effectiveAudioBytes == 0 {
+                return true
+            }
+            guard effectiveAudioBytes <= maxNoticeStubAudioBytes else {
+                return false
+            }
+            let expectedSec = expectedDurationMs / 1_000
+            guard expectedSec <= Int64.max / minNoticeStubBytesPerSecondFloor else {
+                return false
+            }
+            return effectiveAudioBytes < expectedSec * minNoticeStubBytesPerSecondFloor
+        }
+        return false
+    }
+
+    /// Combined Layer 1 probe decision catching both >=90s VIP trial clips and <=15s voice-notice /
+    /// error audio stubs on >=15s tracks.
+    static func isSuspectedPreviewOrNoticeProbeResult(
+        expectedDurationMs: Int64,
+        totalBytes: Int64?,
+        headerInspection: AudioHeaderInspection
+    ) -> Bool {
+        isSuspectedPreviewProbeResult(
+            expectedDurationMs: expectedDurationMs,
+            totalBytes: totalBytes,
+            headerInspection: headerInspection
+        ) || isSuspectedNoticeOrErrorAudioStub(
+            expectedDurationMs: expectedDurationMs,
+            totalBytes: totalBytes,
+            headerInspection: headerInspection
+        )
+    }
+
     /// Detects premature mid-song EOF (e.g. a remote CDN silently closing an HTTP stream mid-track
     /// so AVPlayer posts `AVPlayerItemDidPlayToEndTime` instead of an error).
     static func isPrematureTruncatedEof(
@@ -1359,7 +1515,7 @@ enum PlaybackRecoveryPolicy {
         )
     }
 
-    /// IO-safe local-file preview check reading at most `streamProbeRangeBytes` (4 KB) from disk.
+    /// IO-safe local-file preview check reading at most `streamProbeRangeBytes` (16 KB) from disk.
     static func isSuspectedPreviewLocalFile(
         at url: URL,
         expectedDurationMs: Int64
@@ -1367,18 +1523,7 @@ enum PlaybackRecoveryPolicy {
         guard expectedDurationMs >= minExpectedDurationForPreviewCheckMs else {
             return false
         }
-        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
-              (attrs[.type] as? FileAttributeType) == .typeRegular,
-              let fileSize = attrs[.size] as? Int64,
-              fileSize > 0 else {
-            return false
-        }
-        guard let handle = try? FileHandle(forReadingFrom: url) else {
-            return false
-        }
-        defer { try? handle.close() }
-        guard let headerData = try? handle.read(upToCount: streamProbeRangeBytes),
-              !headerData.isEmpty else {
+        guard let (fileSize, headerData) = readLeadingFileHeaderData(at: url) else {
             return false
         }
         return isSuspectedPreviewAudioFile(
@@ -1386,5 +1531,44 @@ enum PlaybackRecoveryPolicy {
             fileSizeBytes: fileSize,
             expectedDurationMs: expectedDurationMs
         )
+    }
+
+    /// Combined local-file self-heal check catching both >=90s VIP trial clips and <=15s voice-notice
+    /// / error audio stubs on >=15s tracks.
+    static func isSuspectedPreviewOrNoticeLocalFile(
+        at url: URL,
+        expectedDurationMs: Int64
+    ) -> Bool {
+        guard expectedDurationMs >= minExpectedDurationForNoticeStubCheckMs else {
+            return false
+        }
+        guard let (fileSize, headerData) = readLeadingFileHeaderData(at: url) else {
+            return false
+        }
+        let totalBytes: Int64? = fileSize > 0 ? fileSize : nil
+        let inspection = inspectAudioHeader(headerData, totalBytes: totalBytes)
+        return isSuspectedPreviewOrNoticeProbeResult(
+            expectedDurationMs: expectedDurationMs,
+            totalBytes: totalBytes,
+            headerInspection: inspection
+        )
+    }
+
+    private static func readLeadingFileHeaderData(at url: URL) -> (fileSize: Int64, headerData: Data)? {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+              (attrs[.type] as? FileAttributeType) == .typeRegular,
+              let fileSize = attrs[.size] as? Int64,
+              fileSize > 0 else {
+            return nil
+        }
+        guard let handle = try? FileHandle(forReadingFrom: url) else {
+            return nil
+        }
+        defer { try? handle.close() }
+        guard let headerData = try? handle.read(upToCount: streamProbeRangeBytes),
+              !headerData.isEmpty else {
+            return nil
+        }
+        return (fileSize, headerData)
     }
 }

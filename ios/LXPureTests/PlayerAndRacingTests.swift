@@ -149,14 +149,23 @@ private final class SendableTimeBox: @unchecked Sendable {
 }
 
 private final class MockURLProtocol: URLProtocol {
+    static let testTokenHeader = "X-LX-Mock-Token"
     private static let lock = NSLock()
     private static var requestHandler: (@Sendable (URLRequest) -> MockHttpStub)?
+    private static var activeTestToken: String?
     private static var requestedURLsList: [String] = []
     private static var cancelledURLsList: [String] = []
 
     private let instanceLock = NSLock()
     private var cancelled = false
+    private var ignoredStaleSession = false
     private var scheduledWork: DispatchWorkItem?
+
+    static func setActiveTestToken(_ token: String?) {
+        lock.lock()
+        activeTestToken = token
+        lock.unlock()
+    }
 
     static func configure(handler: @escaping @Sendable (URLRequest) -> MockHttpStub) {
         lock.lock()
@@ -169,6 +178,7 @@ private final class MockURLProtocol: URLProtocol {
     static func reset() {
         lock.lock()
         requestHandler = nil
+        activeTestToken = nil
         requestedURLsList.removeAll()
         cancelledURLsList.removeAll()
         lock.unlock()
@@ -196,10 +206,24 @@ private final class MockURLProtocol: URLProtocol {
 
     override func startLoading() {
         let urlStr = request.url?.absoluteString ?? ""
+        let reqToken = request.value(forHTTPHeaderField: Self.testTokenHeader)
         Self.lock.lock()
-        Self.requestedURLsList.append(urlStr)
-        let handler = Self.requestHandler
+        let currentToken = Self.activeTestToken
+        let isStale = (reqToken != nil && reqToken != currentToken) ||
+            (currentToken == nil && Self.requestHandler == nil)
+        let handler = isStale ? nil : Self.requestHandler
+        if !isStale {
+            Self.requestedURLsList.append(urlStr)
+        }
         Self.lock.unlock()
+
+        if isStale {
+            instanceLock.lock()
+            ignoredStaleSession = true
+            instanceLock.unlock()
+            client?.urlProtocol(self, didFailWithError: URLError(.cancelled))
+            return
+        }
 
         let stub = handler?(request) ?? MockHttpStub(statusCode: 404, body: Data())
         let work = DispatchWorkItem { [weak self] in
@@ -274,15 +298,22 @@ private final class MockURLProtocol: URLProtocol {
 
     override func stopLoading() {
         let urlStr = request.url?.absoluteString ?? ""
+        let reqToken = request.value(forHTTPHeaderField: Self.testTokenHeader)
         instanceLock.lock()
         cancelled = true
+        let wasIgnored = ignoredStaleSession
         let work = scheduledWork
         scheduledWork = nil
         instanceLock.unlock()
         work?.cancel()
 
         Self.lock.lock()
-        Self.cancelledURLsList.append(urlStr)
+        let isCurrentTest = !wasIgnored &&
+            Self.activeTestToken != nil &&
+            (reqToken == nil || reqToken == Self.activeTestToken)
+        if isCurrentTest {
+            Self.cancelledURLsList.append(urlStr)
+        }
         Self.lock.unlock()
     }
 }
@@ -291,13 +322,25 @@ final class PlayerAndRacingTests: XCTestCase {
     private var tempDirs: [URL] = []
     private var userDefaultsSuites: [String] = []
     private var activeSessions: [URLSession] = []
+    private var currentTestToken: String = ""
+
+    override func setUp() {
+        super.setUp()
+        currentTestToken = UUID().uuidString
+        MockURLProtocol.setActiveTestToken(currentTestToken)
+    }
 
     override func tearDown() {
+        MockURLProtocol.reset()
         for session in activeSessions {
-            session.invalidateAndCancel()
+            session.getAllTasks { tasks in
+                for task in tasks {
+                    task.cancel()
+                }
+            }
         }
         activeSessions.removeAll()
-        MockURLProtocol.reset()
+        currentTestToken = ""
         for suite in userDefaultsSuites {
             UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite)
         }
@@ -335,6 +378,7 @@ final class PlayerAndRacingTests: XCTestCase {
 
         let cfg = URLSessionConfiguration.ephemeral
         cfg.protocolClasses = [MockURLProtocol.self]
+        cfg.httpAdditionalHeaders = [MockURLProtocol.testTokenHeader: currentTestToken]
         cfg.timeoutIntervalForRequest = 5
         cfg.timeoutIntervalForResource = 8
         let session = URLSession(configuration: cfg)

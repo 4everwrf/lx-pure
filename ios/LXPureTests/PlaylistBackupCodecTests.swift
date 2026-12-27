@@ -12,7 +12,7 @@ final class PlaylistBackupCodecTests: XCTestCase {
         )
         XCTAssertEqual(
             PlaylistBackupCodec.sanitizeFileName("A\u{0000}B\nC<>\"|D"),
-            "A_B_C___D"
+            "A_B_C____D"
         )
 
         let overlong = String(repeating: "A", count: 80)

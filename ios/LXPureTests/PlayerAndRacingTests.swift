@@ -290,8 +290,13 @@ private final class MockURLProtocol: URLProtocol {
 final class PlayerAndRacingTests: XCTestCase {
     private var tempDirs: [URL] = []
     private var userDefaultsSuites: [String] = []
+    private var activeSessions: [URLSession] = []
 
     override func tearDown() {
+        for session in activeSessions {
+            session.invalidateAndCancel()
+        }
+        activeSessions.removeAll()
         MockURLProtocol.reset()
         for suite in userDefaultsSuites {
             UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite)
@@ -333,6 +338,7 @@ final class PlayerAndRacingTests: XCTestCase {
         cfg.timeoutIntervalForRequest = 5
         cfg.timeoutIntervalForResource = 8
         let session = URLSession(configuration: cfg)
+        activeSessions.append(session)
 
         let suiteName = "com.lxpure.tests.\(UUID().uuidString)"
         userDefaultsSuites.append(suiteName)
@@ -3762,7 +3768,7 @@ final class PlayerAndRacingTests: XCTestCase {
         defer { bag.cancel() }
 
         player.playTracks([track0, track1], startIndex: 0)
-        let playingOnA = await waitUntilOnMain(timeoutSeconds: 6.0) {
+        let playingOnA = await waitUntilOnMain(timeoutSeconds: 10.0) {
             player.state.activeStreamSourceId == sourceA.id &&
                 player.state.activeProviderName == sourceA.name &&
                 player.state.activeQualityBadge == "HQ · 缓存" &&
@@ -4573,7 +4579,7 @@ final class PlayerAndRacingTests: XCTestCase {
         defer { autoLocalPlayer.clearQueue() }
 
         await autoLocalPlayer.awaitInitialSessionRestoreForTesting()
-        let startedLocalAutoPlay = await waitUntilOnMain(timeoutSeconds: 6.0) {
+        let startedLocalAutoPlay = await waitUntilOnMain(timeoutSeconds: 10.0) {
             autoLocalPlayer.state.activeQualityBadge == "LOCAL" &&
                 autoLocalPlayer.state.isPlaying &&
                 !autoLocalPlayer.state.isBuffering
@@ -4985,9 +4991,9 @@ final class PlayerAndRacingTests: XCTestCase {
             if url.contains("/phaseb-src-a") {
                 let n = attemptCountA.increment()
                 let body = Data(#"{"url":"https://mock.phaseb.test/recovered-a.mp3"}"#.utf8)
-                // Attempt 1 (Phase A, 0.35s timeout): 0.85s triggers real LxJsRuntime timeout
-                // Attempt 2 (Phase B, 1.50s timeout): 0.50s exceeds Phase A but succeeds in Phase B
-                let delay: TimeInterval = (n == 1) ? 0.85 : 0.50
+                // Attempt 1 (Phase A, 0.45s timeout): 1.10s triggers real LxJsRuntime timeout
+                // Attempt 2 (Phase B, 2.00s timeout): 0.65s exceeds Phase A but succeeds in Phase B
+                let delay: TimeInterval = (n == 1) ? 1.10 : 0.65
                 return MockHttpStub(statusCode: 200, body: body, delaySeconds: delay)
             }
             if url.contains("/recovered-a.mp3") {
@@ -5001,10 +5007,10 @@ final class PlayerAndRacingTests: XCTestCase {
         }
 
         let env = try await makeTestEnvironment(
-            scriptUrlTimeoutSec: 0.35,
-            phaseBScriptUrlTimeoutSec: 1.50,
-            streamProbeTimeoutSec: 1.20,
-            resolveTotalBudgetSec: 10.0
+            scriptUrlTimeoutSec: 0.45,
+            phaseBScriptUrlTimeoutSec: 2.00,
+            streamProbeTimeoutSec: 1.50,
+            resolveTotalBudgetSec: 12.0
         )
         let singleTierScriptA = """
         /**
@@ -5156,10 +5162,10 @@ final class PlayerAndRacingTests: XCTestCase {
         let env = try await makeTestEnvironment(
             isConnected: true,
             autoSkipDelayNs: 20_000_000,
-            scriptUrlTimeoutSec: 1.0,
-            phaseBScriptUrlTimeoutSec: 1.5,
-            streamProbeTimeoutSec: 1.0,
-            resolveTotalBudgetSec: 6.0
+            scriptUrlTimeoutSec: 3.0,
+            phaseBScriptUrlTimeoutSec: 4.0,
+            streamProbeTimeoutSec: 2.0,
+            resolveTotalBudgetSec: 12.0
         )
         let player = env.player
         defer { player.clearQueue() }

@@ -1956,6 +1956,9 @@ final class PlayerController: ObservableObject {
         }
 
         observeCurrentItem(item)
+        // Local/offline/disk-cached files never need network stall-minimization buffering,
+        // avoiding false waitingToPlayAtSpecifiedRate stalls on local WAV/FLAC/MP3 playback.
+        player.automaticallyWaitsToMinimizeStalling = isRemote
         player.replaceCurrentItem(with: item)
 
         // When resuming at a non-zero offset, wait for .readyToPlay to perform a single seek
@@ -1963,15 +1966,19 @@ final class PlayerController: ObservableObject {
         if effectiveSeekMs == 0 {
             player.play()
             if player.timeControlStatus == .playing {
-                if item.duration.seconds.isFinite && item.duration.seconds > 0 {
-                    let resolvedDur = Int64(item.duration.seconds * 1000.0)
-                    if maybeRecoverFromSuspectedPreviewDuration(item: item, actualDurationMs: resolvedDur) {
-                        return
+                if item.status == .readyToPlay {
+                    if item.duration.seconds.isFinite && item.duration.seconds > 0 {
+                        let resolvedDur = Int64(item.duration.seconds * 1000.0)
+                        if maybeRecoverFromSuspectedPreviewDuration(item: item, actualDurationMs: resolvedDur) {
+                            return
+                        }
                     }
+                    hasEnteredReadyForActiveMedia = true
+                    state.isBuffering = false
+                    startPendingBackgroundCacheIfNeeded()
+                } else if !isRemote {
+                    state.isBuffering = false
                 }
-                hasEnteredReadyForActiveMedia = true
-                state.isBuffering = false
-                startPendingBackgroundCacheIfNeeded()
             }
         }
         state.isPlaying = true
@@ -2975,7 +2982,9 @@ final class PlayerController: ObservableObject {
                         }
                     }
                     self.pendingNetworkRecovery = nil
-                    self.hasEnteredReadyForActiveMedia = true
+                    if self.player.currentItem?.status == .readyToPlay {
+                        self.hasEnteredReadyForActiveMedia = true
+                    }
                     self.bufferingWatchdogTask?.cancel()
                     self.bufferingWatchdogTask = nil
                     self.state.isPlaying = true

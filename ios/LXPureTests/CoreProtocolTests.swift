@@ -3787,9 +3787,10 @@ final class CoreProtocolTests: XCTestCase {
 
         // svcCode = 2001 MUST be rejected even if song.list were somehow populated
         let svc2001Json = validSearchJson.replacingOccurrences(
-            of: "\"music.search.SearchCgiService\": {\n            \"code\": 0,",
-            with: "\"music.search.SearchCgiService\": {\n            \"code\": 2001,"
+            of: "\"music.search.SearchCgiService\": {\n    \"code\": 0,",
+            with: "\"music.search.SearchCgiService\": {\n    \"code\": 2001,"
         )
+        XCTAssertNotEqual(svc2001Json, validSearchJson)
         XCTAssertTrue(provider.parseQqSearchBody(Data(svc2001Json.utf8)).isEmpty)
 
         // Smartbox fallback JSON

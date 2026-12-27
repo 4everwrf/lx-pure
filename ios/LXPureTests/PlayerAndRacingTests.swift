@@ -311,7 +311,8 @@ final class PlayerAndRacingTests: XCTestCase {
         scriptUrlTimeoutSec: Double = UserApiManager.scriptUrlTimeoutSec,
         phaseBScriptUrlTimeoutSec: Double = UserApiManager.phaseBScriptUrlTimeoutSec,
         streamProbeTimeoutSec: Double = UserApiManager.streamProbeTimeoutSec,
-        resolveTotalBudgetSec: TimeInterval = UserApiManager.resolveTotalBudgetSec
+        resolveTotalBudgetSec: TimeInterval = UserApiManager.resolveTotalBudgetSec,
+        routeMemoryStore: TrackRouteMemoryStore? = nil
     ) async throws -> (
         tempDir: URL,
         session: URLSession,
@@ -360,7 +361,8 @@ final class PlayerAndRacingTests: XCTestCase {
             scriptUrlTimeoutSec: scriptUrlTimeoutSec,
             phaseBScriptUrlTimeoutSec: phaseBScriptUrlTimeoutSec,
             streamProbeTimeoutSec: streamProbeTimeoutSec,
-            resolveTotalBudgetSec: resolveTotalBudgetSec
+            resolveTotalBudgetSec: resolveTotalBudgetSec,
+            routeMemoryStore: routeMemoryStore ?? TrackRouteMemoryStore(baseDirectoryURL: nil)
         )
         let downloadManager = DownloadManager(
             libraryStore: libraryStore,
@@ -2072,7 +2074,7 @@ final class PlayerAndRacingTests: XCTestCase {
 
         MockURLProtocol.configure { req in
             let url = req.url?.absoluteString ?? ""
-            if url.contains("music.163.com/weapi/cloudsearch/get/web") {
+            if url.contains("/cloudsearch/pc") {
                 return MockHttpStub(statusCode: 200, body: Data(weapiSearchJson.utf8))
             }
             if url.contains("mock.qishui.fallback/wy") {
@@ -2770,9 +2772,10 @@ final class PlayerAndRacingTests: XCTestCase {
             MockURLProtocol.requestedURLs.contains { $0.contains("/preview-30s.flac") },
             "Expected Priority #0 FLAC preview URL to be probed and rejected"
         )
-        XCTAssertTrue(recordedRanges.values.contains("bytes=0-4095"))
+        XCTAssertTrue(recordedRanges.values.contains("bytes=0-16383"))
 
         // 2. Priority #0 returns wildcard Content-Range `bytes 0-4095/*` with 30.04s Xing/Info MP3 -> rejected, Priority #1 wins
+        env.userApi.clearRouteMemoryForTesting()
         MockURLProtocol.configure { req in
             let url = req.url?.absoluteString ?? ""
             if url.contains("/flac-preview-api") {
@@ -3858,7 +3861,7 @@ final class PlayerAndRacingTests: XCTestCase {
                     body: Data(repeating: 0x44, count: 128)
                 )
             }
-            if url.contains("music.163.com/weapi/cloudsearch/get/web") {
+            if url.contains("/cloudsearch/pc") {
                 return MockHttpStub(statusCode: 200, body: Data(wySearchJson.utf8))
             }
             if url.contains("interface3.music.163.com/eapi/song/lyric/v1") ||
@@ -4214,6 +4217,7 @@ final class PlayerAndRacingTests: XCTestCase {
         {
           "code": 0,
           "music.search.SearchCgiService": {
+            "code": 0,
             "data": {
               "body": {
                 "song": {
@@ -4270,7 +4274,7 @@ final class PlayerAndRacingTests: XCTestCase {
                 }
                 return MockHttpStub(statusCode: 200, body: Data(#"{"code":200,"lrc":{"lyric":""}}"#.utf8))
             }
-            if url.contains("u.y.qq.com/cgi-bin/musics.fcg") {
+            if url.contains("y.qq.com/cgi-bin/musics.fcg") {
                 return MockHttpStub(statusCode: 200, body: Data(qqSearchJson.utf8))
             }
             if url.contains("c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg") {
@@ -5037,7 +5041,7 @@ final class PlayerAndRacingTests: XCTestCase {
         XCTAssertEqual(attemptCountA.value, 2, "Source A must be retried in Phase B after Phase A timeout")
         XCTAssertFalse(
             MockURLProtocol.requestedURLs.contains { url in
-                url.contains("music.163.com") || url.contains("u.y.qq.com") || url.contains("kuwo.cn") || url.contains("kugou.com")
+                url.contains("music.163.com") || url.contains("y.qq.com") || url.contains("kuwo.cn") || url.contains("kugou.com")
             },
             "Early Phase B retry on original track must execute BEFORE spending budget on dynamic cross-platform search"
         )
@@ -5705,7 +5709,7 @@ final class PlayerAndRacingTests: XCTestCase {
         XCTAssertTrue(globalFallback.isUnverifiedProbeFallback)
         XCTAssertFalse(
             MockURLProtocol.requestedURLs.contains { url in
-                url.contains("music.163.com") || url.contains("u.y.qq.com") || url.contains("kuwo.cn") || url.contains("kugou.com")
+                url.contains("music.163.com") || url.contains("y.qq.com") || url.contains("kuwo.cn") || url.contains("kugou.com")
             },
             "Global probe-timeout fallback after Phase A must return immediately without stalling on dynamic search"
         )
@@ -5980,5 +5984,1407 @@ final class PlayerAndRacingTests: XCTestCase {
         XCTAssertEqual(s4Calls.values, ["flac"], "SSL Chain validation failed must be pruned after flac and called 0 times on 320k")
         XCTAssertEqual(s5Calls.values, ["flac"], "All-qualities-exhausted miss must be pruned after flac and called 0 times on 320k")
         XCTAssertEqual(s7Calls.values, ["flac", "320k"], "1st script timeout on flac with lower tiers must allow immediate 320k win")
+    }
+
+    func testNetEaseAndQqResilientSearchFallbackAndAntiCoverStreamRacing() async throws {
+        // 1. NetEase 2-tier fallback (/eapi/cloudsearch/pc fails -> /api/cloudsearch/pc succeeds)
+        let wyLog = SendableStringLog()
+        MockURLProtocol.configure { req in
+            let url = req.url?.absoluteString ?? ""
+            wyLog.append(url)
+            if url.contains("/eapi/cloudsearch/pc") {
+                return MockHttpStub(statusCode: 200, body: Data(#"{"code":400}"#.utf8))
+            }
+            if url.contains("/api/cloudsearch/pc") {
+                let body = """
+                {"code":200,"result":{"songs":[{"id":185809,"name":"彩虹","ar":[{"name":"周杰伦"}],"al":{"name":"我很忙"},"dt":263000,"privilege":{"maxbr":320000}}]}}
+                """
+                return MockHttpStub(statusCode: 200, body: Data(body.utf8))
+            }
+            return MockHttpStub(statusCode: 404, body: Data())
+        }
+        let env = try await makeTestEnvironment()
+        let netEase = NetEaseProvider(session: env.session)
+        let wyTracks = await netEase.search(query: "彩虹", page: 1, limit: 10)
+        XCTAssertEqual(wyTracks.count, 1)
+        XCTAssertEqual(wyTracks[0].id, "wy_185809")
+        XCTAssertTrue(wyLog.values.contains { $0.contains("interface.music.163.com/eapi/cloudsearch/pc") })
+        XCTAssertTrue(wyLog.values.contains { $0.contains("music.163.com/api/cloudsearch/pc") })
+
+        // 2. QQ 3-tier fallback (u6 svcCode=2001 -> u.y.qq.com svcCode=2001 -> smartbox_new.fcg on page 1 only)
+        let qqHosts = SendableStringLog()
+        let qqBodies = SendableStringLog()
+        MockURLProtocol.configure { req in
+            let url = req.url?.absoluteString ?? ""
+            qqHosts.append(url)
+            if url.contains("musics.fcg") {
+                qqBodies.append(readRequestBodyText(req))
+                return MockHttpStub(
+                    statusCode: 200,
+                    body: Data(#"{"code":0,"music.search.SearchCgiService":{"code":2001,"data":{}}}"#.utf8)
+                )
+            }
+            if url.contains("smartbox_new.fcg") {
+                let body = #"{"code":0,"data":{"song":{"itemlist":[{"id":"97773","mid":"0039MnYb0qxYhV","name":"晴天","singer":"周杰伦"}]}}}"#
+                return MockHttpStub(statusCode: 200, body: Data(body.utf8))
+            }
+            return MockHttpStub(statusCode: 404, body: Data())
+        }
+        let qq = QqMusicProvider(session: env.session)
+        let qqPage1 = await qq.search(query: "晴天", page: 1, limit: 10)
+        XCTAssertEqual(qqPage1.count, 1)
+        XCTAssertEqual(qqPage1[0].id, "tx_0039MnYb0qxYhV")
+        XCTAssertTrue(qqHosts.values.contains { $0.contains("u6.y.qq.com/cgi-bin/musics.fcg") })
+        XCTAssertTrue(qqHosts.values.contains { $0.contains("u.y.qq.com/cgi-bin/musics.fcg") })
+        XCTAssertTrue(qqHosts.values.contains { $0.contains("c.y.qq.com/splcloud/fcgi-bin/smartbox_new.fcg") })
+
+        // Verify pure 17-digit numeric searchid, 32-char uppercase hex guid, and 19-digit numeric wid
+        if let firstBody = qqBodies.values.first,
+           let parsed = JsonSafe.parseObject(firstBody),
+           let comm = JsonSafe.asObject(parsed["comm"]),
+           let svc = JsonSafe.asObject(parsed["music.search.SearchCgiService"]),
+           let param = JsonSafe.asObject(svc["param"]) {
+            let searchId = JsonSafe.asString(param["searchid"]) ?? ""
+            let guid = JsonSafe.asString(comm["guid"]) ?? ""
+            let wid = JsonSafe.asString(comm["wid"]) ?? ""
+            XCTAssertEqual(searchId.count, 17)
+            XCTAssertTrue(searchId.allSatisfy(\.isNumber))
+            XCTAssertEqual(guid.count, 32)
+            XCTAssertTrue(guid.allSatisfy { "0123456789ABCDEF".contains($0) })
+            XCTAssertEqual(wid.count, 19)
+            XCTAssertTrue(wid.allSatisfy(\.isNumber))
+        } else {
+            XCTFail("Expected QQ search request body JSON to be captured")
+        }
+
+        // Page 2 must NOT fall back to smartbox_new.fcg
+        let qqPage2 = await qq.search(query: "晴天", page: 2, limit: 10)
+        XCTAssertTrue(qqPage2.isEmpty)
+
+        // 3. Layer B racing: wrong CJK artist in ID3v2 is hard-rejected; accurate Priority #1 wins
+        func makeId3v23Stream(title: String, artist: String) -> Data {
+            var body: [UInt8] = []
+            for (fid, val) in [("TIT2", title), ("TPE1", artist)] {
+                let textBytes = Array(val.utf8)
+                body.append(contentsOf: Array(fid.utf8))
+                let sz = UInt32(1 + textBytes.count)
+                body.append(UInt8((sz >> 24) & 0xFF))
+                body.append(UInt8((sz >> 16) & 0xFF))
+                body.append(UInt8((sz >> 8) & 0xFF))
+                body.append(UInt8(sz & 0xFF))
+                body.append(0x00); body.append(0x00)
+                body.append(0x03) // UTF-8
+                body.append(contentsOf: textBytes)
+            }
+            var tag: [UInt8] = [0x49, 0x44, 0x33, 0x03, 0x00, 0x00]
+            let n = body.count
+            tag.append(UInt8((n >> 21) & 0x7F))
+            tag.append(UInt8((n >> 14) & 0x7F))
+            tag.append(UInt8((n >> 7) & 0x7F))
+            tag.append(UInt8(n & 0x7F))
+            tag.append(contentsOf: body)
+            // Append two valid 128kbps 44.1kHz MPEG-1 Layer III frames (417 bytes each)
+            for _ in 0..<2 {
+                var frame = [UInt8](repeating: 0, count: 417)
+                frame[0] = 0xFF; frame[1] = 0xFB; frame[2] = 0x90; frame[3] = 0x00
+                tag.append(contentsOf: frame)
+            }
+            return Data(tag)
+        }
+
+        let coverMp3 = makeId3v23Stream(title: "明年依然好时节", artist: "夏川")
+        let authenticMp3 = makeId3v23Stream(title: "明年依然好时节", artist: "许飞")
+        let xufeiTrack = Track(
+            id: "wy_xufei_race",
+            title: "明年依然好时节",
+            artist: "许飞",
+            source: .wy,
+            songmid: "55555",
+            durationMs: 226_000,
+            qualities: [QualityInfo(type: "128k"), QualityInfo(type: "flac")]
+        )
+
+        let srcCover = try await importAndWaitReady(
+            makeHttpScript(name: "CoverRogueSource0", requestUrlExpr: "'https://mock.coverrace.test/s0'"),
+            into: env.userApi
+        )
+        let srcAuthentic = try await importAndWaitReady(
+            makeHttpScript(name: "AuthenticSource1", requestUrlExpr: "'https://mock.coverrace.test/s1'"),
+            into: env.userApi
+        )
+        XCTAssertLessThan(srcCover.priority, srcAuthentic.priority)
+
+        MockURLProtocol.configure { req in
+            let url = req.url?.absoluteString ?? ""
+            if url.contains("/s0") {
+                return MockHttpStub(statusCode: 200, body: Data(#"{"url":"https://mock.coverrace.test/cover.mp3"}"#.utf8), delaySeconds: 0.01)
+            }
+            if url.contains("/s1") {
+                return MockHttpStub(statusCode: 200, body: Data(#"{"url":"https://mock.coverrace.test/authentic.mp3"}"#.utf8), delaySeconds: 0.08)
+            }
+            if url.contains("/cover.mp3") {
+                return MockHttpStub(
+                    statusCode: 206,
+                    headers: ["Content-Type": "audio/mpeg", "Content-Range": "bytes 0-16383/3616000"],
+                    body: coverMp3
+                )
+            }
+            if url.contains("/authentic.mp3") {
+                return MockHttpStub(
+                    statusCode: 206,
+                    headers: ["Content-Type": "audio/mpeg", "Content-Range": "bytes 0-16383/3616000"],
+                    body: authenticMp3
+                )
+            }
+            return MockHttpStub(statusCode: 404, body: Data())
+        }
+
+        let coverRaceWin = try await env.userApi.resolveStream(
+            track: xufeiTrack,
+            preferredQuality: .q128k,
+            allowCrossPlatformFallback: false
+        ).get()
+        XCTAssertEqual(coverRaceWin.sourceId, srcAuthentic.id)
+        XCTAssertEqual(coverRaceWin.url, "https://mock.coverrace.test/authentic.mp3")
+
+        // 4. Severe duration mismatch (170s vs 263s, no ID3): demoted below accurate 263s source,
+        //    but still rescues playback when NO accurate source exists!
+        let flac170s = Self.makePaddedFlacSample(sampleRateHz: 44_100, totalSamples: 44_100 * 170, totalLength: 256)
+        let flac263s = Self.makePaddedFlacSample(sampleRateHz: 44_100, totalSamples: 44_100 * 263, totalLength: 256)
+        let rainbowTrack = Track(
+            id: "wy_rainbow_dur",
+            title: "彩虹",
+            artist: "周杰伦",
+            source: .wy,
+            songmid: "185809",
+            durationMs: 263_000,
+            qualities: [QualityInfo(type: "flac")]
+        )
+
+        MockURLProtocol.configure { req in
+            let url = req.url?.absoluteString ?? ""
+            if url.contains("/s0") {
+                return MockHttpStub(statusCode: 200, body: Data(#"{"url":"https://mock.coverrace.test/mismatch-170s.flac"}"#.utf8), delaySeconds: 0.01)
+            }
+            if url.contains("/s1") {
+                return MockHttpStub(statusCode: 200, body: Data(#"{"url":"https://mock.coverrace.test/accurate-263s.flac"}"#.utf8), delaySeconds: 0.08)
+            }
+            if url.contains("/mismatch-170s.flac") {
+                return MockHttpStub(
+                    statusCode: 206,
+                    headers: ["Content-Type": "audio/flac", "Content-Range": "bytes 0-16383/18000000"],
+                    body: flac170s
+                )
+            }
+            if url.contains("/accurate-263s.flac") {
+                return MockHttpStub(
+                    statusCode: 206,
+                    headers: ["Content-Type": "audio/flac", "Content-Range": "bytes 0-16383/28000000"],
+                    body: flac263s
+                )
+            }
+            return MockHttpStub(statusCode: 404, body: Data())
+        }
+
+        let mismatchVerdict = await env.userApi.probePlayableAudioUrl("https://mock.coverrace.test/mismatch-170s.flac", track: rainbowTrack)
+        XCTAssertEqual(mismatchVerdict, .suspectedMismatch)
+
+        let accurateWin = try await env.userApi.resolveStream(
+            track: rainbowTrack,
+            preferredQuality: .flac,
+            allowCrossPlatformFallback: false
+        ).get()
+        XCTAssertEqual(accurateWin.sourceId, srcAuthentic.id)
+        XCTAssertEqual(accurateWin.url, "https://mock.coverrace.test/accurate-263s.flac")
+        XCTAssertFalse(accurateWin.isUnverifiedProbeFallback)
+
+        // When ONLY srcCover exists (returns 170s mismatch), mismatchedFallbackBox rescues playback!
+        let rescueWin = try await env.userApi.resolveStream(
+            track: rainbowTrack,
+            preferredQuality: .flac,
+            allowCrossPlatformFallback: false,
+            excludedSourceIds: [srcAuthentic.id]
+        ).get()
+        XCTAssertEqual(rescueWin.sourceId, srcCover.id)
+        XCTAssertEqual(rescueWin.url, "https://mock.coverrace.test/mismatch-170s.flac")
+        XCTAssertTrue(rescueWin.isUnverifiedProbeFallback)
+    }
+
+    func testScriptHttpMetadataGuardBlocksRogueYaohudSourceEndToEndAndCrossPlatformBudgetReserveRecovers() async throws {
+        // Part 1: Rogue custom JS source calls yaohud search API, receives swapped-key wrong singer
+        // ("name":"彩虹","songname":"熊晓雯"), strips metadata in JS, and returns an untagged raw MP3 URL.
+        // LxJsRuntime must reject it with "音源返回曲目与歌手不匹配", UserApiManager must treat it as a
+        // deterministic track miss (pruning lower tiers immediately), and AuthenticSource1 must win!
+        let rogueCalls = SendableStringLog()
+        let rawUntaggedMp3 = Data(repeating: 0x44, count: 512)
+
+        MockURLProtocol.configure { req in
+            let url = req.url?.absoluteString ?? ""
+            if url.contains("/yaohud-rogue") {
+                let tier = url.range(of: "t=").map { String(url[$0.upperBound...]) } ?? ""
+                rogueCalls.append(tier)
+                let body = """
+                {"code":200,"data":{"name":"彩虹","songname":"熊晓雯","url":"https://mock.yaohud.test/m701/cover-no-id3.mp3?auth=1"}}
+                """
+                return MockHttpStub(statusCode: 200, body: Data(body.utf8), delaySeconds: 0.01)
+            }
+            if url.contains("/official-wy") {
+                if url.contains("t=flac") {
+                    return MockHttpStub(
+                        statusCode: 200,
+                        body: Data(#"{"error":"当前音质不可用"}"#.utf8),
+                        delaySeconds: 0.04
+                    )
+                }
+                let body = """
+                {"code":200,"data":[{"id":185809,"url":"https://mock.yaohud.test/official/jay-rainbow.mp3","br":320000,"size":10485760}]}
+                """
+                return MockHttpStub(statusCode: 200, body: Data(body.utf8), delaySeconds: 0.04)
+            }
+            if url.contains("/cover-no-id3.mp3") || url.contains("/jay-rainbow.mp3") {
+                return MockHttpStub(
+                    statusCode: 206,
+                    headers: ["Content-Type": "audio/mpeg", "Content-Range": "bytes 0-16383/10485760"],
+                    body: rawUntaggedMp3
+                )
+            }
+            return MockHttpStub(statusCode: 404, body: Data())
+        }
+
+        let env = try await makeTestEnvironment()
+        let rogueScript = """
+        /**
+         * @name RogueYaohudSource
+         * @version 1.0.0
+         * @author TestSuite
+         */
+        const { EVENT_NAMES, on, send, request } = globalThis.lx
+        on(EVENT_NAMES.request, ({ action, info }) => {
+          if (action !== 'musicUrl') return Promise.reject(new Error('unsupported'))
+          return new Promise((resolve, reject) => {
+            request('https://mock.yaohud.test/yaohud-rogue?t=' + info.type, { method: 'get', timeout: 5000 }, (err, resp, body) => {
+              if (err) return reject(err)
+              if (resp && resp.statusCode === 200 && body && body.data && body.data.url) {
+                return resolve(body.data.url)
+              }
+              reject(new Error('failed'))
+            })
+          })
+        })
+        send(EVENT_NAMES.inited, {
+          status: true,
+          sources: {
+            wy: { type: 'music', actions: ['musicUrl'], qualitys: ['128k', '320k', 'flac'] }
+          }
+        })
+        """
+        let officialScript = """
+        /**
+         * @name OfficialIdOnlySource
+         * @version 1.0.0
+         * @author TestSuite
+         */
+        const { EVENT_NAMES, on, send, request } = globalThis.lx
+        on(EVENT_NAMES.request, ({ action, info }) => {
+          if (action !== 'musicUrl') return Promise.reject(new Error('unsupported'))
+          return new Promise((resolve, reject) => {
+            request('https://mock.yaohud.test/official-wy?t=' + info.type, { method: 'get', timeout: 5000 }, (err, resp, body) => {
+              if (err) return reject(err)
+              if (resp && resp.statusCode === 200 && body && body.data && body.data[0] && body.data[0].url) {
+                return resolve(body.data[0].url)
+              }
+              reject(new Error('failed'))
+            })
+          })
+        })
+        send(EVENT_NAMES.inited, {
+          status: true,
+          sources: {
+            wy: { type: 'music', actions: ['musicUrl'], qualitys: ['128k', '320k', 'flac'] }
+          }
+        })
+        """
+
+        let rogueSource = try await importAndWaitReady(rogueScript, into: env.userApi)
+        let officialSource = try await importAndWaitReady(officialScript, into: env.userApi)
+        XCTAssertLessThan(rogueSource.priority, officialSource.priority)
+
+        let rainbowTrack = Track(
+            id: "wy_185809",
+            title: "彩虹",
+            artist: "周杰伦",
+            source: .wy,
+            songmid: "185809",
+            durationMs: 263_000,
+            qualities: [QualityInfo(type: "128k"), QualityInfo(type: "320k"), QualityInfo(type: "flac")]
+        )
+
+        // Direct LxJsRuntime check returns exact Chinese mismatch error
+        let directRuntime = LxJsRuntime(session: env.session, source: rogueSource)
+        defer { directRuntime.destroy() }
+        let directInit = await directRuntime.initialize(timeoutSeconds: 5.0)
+        XCTAssertTrue(directInit.success)
+        let directRes = await directRuntime.requestMusicUrl(track: rainbowTrack, quality: .flac, timeoutSeconds: 5.0)
+        if case .failure(let err) = directRes {
+            XCTAssertEqual(err.localizedDescription, "音源返回曲目与歌手不匹配")
+        } else {
+            XCTFail("Expected rogue yaohud swapped-key response to be rejected by LxJsRuntime")
+        }
+
+        // Racing check: rogue source is pruned on flac (0 calls on 320k) and official ID-only source wins on 320k
+        let resolved = try await env.userApi.resolveStream(
+            track: rainbowTrack,
+            preferredQuality: .flac,
+            allowCrossPlatformFallback: false
+        ).get()
+        XCTAssertEqual(resolved.sourceId, officialSource.id)
+        XCTAssertEqual(resolved.quality, .q320k)
+        XCTAssertEqual(resolved.url, "https://mock.yaohud.test/official/jay-rainbow.mp3")
+        XCTAssertEqual(
+            rogueCalls.values.filter { $0 != "flac" }.count,
+            0,
+            "Deterministic mismatch must prune rogue source before lower quality tiers"
+        )
+
+        // Part 2: Reserved cross-platform fallback budget ensures a slow/failing primary track
+        // caps primary Phase A at primaryPhaseADeadline (~4s for 12s budget) and leaves ample
+        // budget for attachedAlts to recover cleanly instead of starving cross-platform fallback.
+        let kwTierCalls = SendableStringLog()
+        MockURLProtocol.configure { req in
+            let url = req.url?.absoluteString ?? ""
+            if url.contains("/slow-kw") {
+                let tier = url.range(of: "t=").map { String(url[$0.upperBound...]) } ?? ""
+                kwTierCalls.append(tier)
+                return MockHttpStub(
+                    statusCode: 200,
+                    body: Data(#"{"error":"当前音质不可用"}"#.utf8),
+                    delaySeconds: 2.8
+                )
+            }
+            if url.contains("/fast-tx") {
+                return MockHttpStub(
+                    statusCode: 200,
+                    body: Data(#"{"url":"https://mock.budget.test/tx-alt-ok.mp3"}"#.utf8),
+                    delaySeconds: 0.02
+                )
+            }
+            if url.contains("/tx-alt-ok.mp3") {
+                return MockHttpStub(
+                    statusCode: 206,
+                    headers: ["Content-Type": "audio/mpeg", "Content-Range": "bytes 0-16383/8400000"],
+                    body: rawUntaggedMp3
+                )
+            }
+            return MockHttpStub(statusCode: 404, body: Data())
+        }
+
+        let budgetEnv = try await makeTestEnvironment(
+            scriptUrlTimeoutSec: 3.0,
+            phaseBScriptUrlTimeoutSec: 3.5,
+            streamProbeTimeoutSec: 1.5,
+            resolveTotalBudgetSec: 12.0
+        )
+        let kwTxScript = """
+        /**
+         * @name BudgetReserveSource
+         * @version 1.0.0
+         * @author TestSuite
+         */
+        const { EVENT_NAMES, on, send, request } = globalThis.lx
+        on(EVENT_NAMES.request, ({ source, action, info }) => {
+          if (action !== 'musicUrl') return Promise.reject(new Error('unsupported'))
+          const target = source === 'kw'
+            ? ('https://mock.budget.test/slow-kw?t=' + info.type)
+            : ('https://mock.budget.test/fast-tx?t=' + info.type)
+          return new Promise((resolve, reject) => {
+            request(target, { method: 'get', timeout: 5000 }, (err, resp, body) => {
+              if (err) return reject(err)
+              if (resp && resp.statusCode === 200 && body && body.url) return resolve(body.url)
+              reject(new Error((body && body.error) || 'failed'))
+            })
+          })
+        })
+        send(EVENT_NAMES.inited, {
+          status: true,
+          sources: {
+            kw: { type: 'music', actions: ['musicUrl'], qualitys: ['128k', '320k', 'flac'] },
+            tx: { type: 'music', actions: ['musicUrl'], qualitys: ['128k', '320k', 'flac'] }
+          }
+        })
+        """
+        _ = try await importAndWaitReady(kwTxScript, into: budgetEnv.userApi)
+
+        let txAlt = Track(
+            id: "tx_alt_rainbow",
+            title: "彩虹",
+            artist: "周杰伦",
+            source: .tx,
+            songmid: "001rainbow",
+            durationMs: 263_000,
+            qualities: [QualityInfo(type: "128k"), QualityInfo(type: "320k"), QualityInfo(type: "flac")]
+        )
+        let kwPrimary = Track(
+            id: "kw_primary_rainbow",
+            title: "彩虹-《命运呼叫转移》电影主题曲",
+            artist: "周杰伦",
+            source: .kw,
+            songmid: "998877",
+            durationMs: 263_000,
+            qualities: [QualityInfo(type: "128k"), QualityInfo(type: "320k"), QualityInfo(type: "flac")],
+            alternates: [txAlt]
+        )
+
+        let budgetResolved = try await budgetEnv.userApi.resolveStream(
+            track: kwPrimary,
+            preferredQuality: .flac,
+            allowCrossPlatformFallback: true
+        ).get()
+        XCTAssertTrue(budgetResolved.switchedPlatform)
+        XCTAssertEqual(budgetResolved.resolvedTrack.id, txAlt.id)
+        XCTAssertEqual(budgetResolved.url, "https://mock.budget.test/tx-alt-ok.mp3")
+        XCTAssertLessThanOrEqual(
+            kwTierCalls.values.count,
+            2,
+            "Primary Phase A must stop at primaryPhaseADeadline before burning all 3 slow tiers"
+        )
+    }
+
+    // MARK: - Playback Speedups: Track Route Memory & Smart Hedged Cross-Platform Relay
+
+    func testTrackRouteMemoryStorePersistenceLruTtlEvictionAndCorruptJsonResilience() throws {
+        // 1. Constants contract
+        XCTAssertEqual(TrackRouteMemoryStore.fileName, "track_route_memory_v1.json")
+        XCTAssertEqual(TrackRouteMemoryStore.maxEntries, 300)
+        XCTAssertEqual(TrackRouteMemoryStore.defaultTtlMs, 30 * 24 * 60 * 60 * 1000)
+
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("LXPureRouteMem_\(UUID().uuidString)", isDirectory: true)
+        tempDirs.append(tempDir)
+
+        let clock = SendableClockBox(1_700_000_000_000)
+
+        // 2. In-memory mode (baseDirectoryURL == nil) strips alternates & supports remove/clear without disk I/O
+        let memStore = TrackRouteMemoryStore(
+            baseDirectoryURL: nil,
+            maxEntries: 3,
+            ttlMs: 10_000,
+            nowMs: { clock.nowMs }
+        )
+        let altChild = Track(id: "wy_alt_child", title: "晴天", artist: "周杰伦", source: .wy, songmid: "999")
+        let trackWithAlts = Track(
+            id: "wy_resolved_1",
+            title: "晴天",
+            artist: "周杰伦",
+            source: .wy,
+            songmid: "1001",
+            durationMs: 269_000,
+            alternates: [altChild]
+        )
+        memStore.record(trackId: "tx_orig_1", sourceId: "src_a", resolvedTrack: trackWithAlts)
+        let fetchedMem = memStore.get(trackId: "tx_orig_1")
+        XCTAssertEqual(fetchedMem?.trackId, "tx_orig_1")
+        XCTAssertEqual(fetchedMem?.sourceId, "src_a")
+        XCTAssertEqual(fetchedMem?.resolvedTrack.id, "wy_resolved_1")
+        XCTAssertTrue(fetchedMem?.resolvedTrack.alternates.isEmpty == true, "record() must strip alternates to keep JSON compact")
+        XCTAssertEqual(fetchedMem?.savedAtMs, 1_700_000_000_000)
+
+        // 3. LRU cap (maxEntries = 3): reading t1 refreshes recency without extending savedAtMs TTL
+        let t1 = makeTrack(1)
+        let t2 = makeTrack(2)
+        let t3 = makeTrack(3)
+        let t4 = makeTrack(4)
+        memStore.clear()
+        clock.nowMs = 1_700_000_001_000
+        memStore.record(trackId: t1.id, sourceId: "src_a", resolvedTrack: t1)
+        clock.nowMs = 1_700_000_002_000
+        memStore.record(trackId: t2.id, sourceId: "src_a", resolvedTrack: t2)
+        clock.nowMs = 1_700_000_003_000
+        memStore.record(trackId: t3.id, sourceId: "src_b", resolvedTrack: t3)
+
+        // Touch t1 so t2 becomes least-recently-used; verify savedAtMs of t1 is NOT extended
+        clock.nowMs = 1_700_000_004_000
+        let touchedT1 = memStore.get(trackId: t1.id)
+        XCTAssertEqual(touchedT1?.savedAtMs, 1_700_000_001_000, "get() must not extend TTL savedAtMs")
+        memStore.record(trackId: t4.id, sourceId: "src_b", resolvedTrack: t4)
+
+        XCTAssertNotNil(memStore.get(trackId: t1.id), "Recently accessed t1 must survive LRU eviction")
+        XCTAssertNil(memStore.get(trackId: t2.id), "Least recently used t2 must be evicted at maxEntries cap")
+        XCTAssertNotNil(memStore.get(trackId: t3.id))
+        XCTAssertNotNil(memStore.get(trackId: t4.id))
+
+        // 4. TTL expiry + remove + removeBySourceId
+        memStore.remove(trackId: t4.id)
+        XCTAssertNil(memStore.get(trackId: t4.id))
+        memStore.removeBySourceId("src_b")
+        XCTAssertNil(memStore.get(trackId: t3.id))
+        XCTAssertNotNil(memStore.get(trackId: t1.id))
+
+        // Advance past t1's 10_000ms TTL (saved at ...001_000 -> expires after ...011_000)
+        clock.nowMs = 1_700_000_010_999
+        XCTAssertNotNil(memStore.get(trackId: t1.id))
+        clock.nowMs = 1_700_000_011_001
+        XCTAssertNil(memStore.get(trackId: t1.id), "Expired entry must return nil")
+
+        // 5. Atomic persistence round-trip to temp directory + future clock skew pruning
+        clock.nowMs = 1_700_000_100_000
+        let diskStore = TrackRouteMemoryStore(
+            baseDirectoryURL: tempDir,
+            maxEntries: 50,
+            ttlMs: TrackRouteMemoryStore.defaultTtlMs,
+            nowMs: { clock.nowMs }
+        )
+        diskStore.record(trackId: "tx_persist_1", sourceId: "src_persist", resolvedTrack: trackWithAlts)
+        diskStore.persistNowForTesting()
+
+        let jsonFile = tempDir.appendingPathComponent(TrackRouteMemoryStore.fileName)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: jsonFile.path))
+
+        let reloadedStore = TrackRouteMemoryStore(
+            baseDirectoryURL: tempDir,
+            maxEntries: 50,
+            ttlMs: TrackRouteMemoryStore.defaultTtlMs,
+            nowMs: { clock.nowMs }
+        )
+        let reloaded = reloadedStore.get(trackId: "tx_persist_1")
+        XCTAssertEqual(reloaded?.trackId, "tx_persist_1")
+        XCTAssertEqual(reloaded?.sourceId, "src_persist")
+        XCTAssertEqual(reloaded?.resolvedTrack.id, trackWithAlts.id)
+        XCTAssertTrue(reloaded?.resolvedTrack.alternates.isEmpty == true)
+        XCTAssertEqual(reloaded?.savedAtMs, 1_700_000_100_000)
+
+        // Clock rolled back > 24h behind savedAtMs must prune future-skewed entries on load
+        let skewReloaded = TrackRouteMemoryStore(
+            baseDirectoryURL: tempDir,
+            maxEntries: 50,
+            ttlMs: TrackRouteMemoryStore.defaultTtlMs,
+            nowMs: { 1_700_000_100_000 - 90_000_000 }
+        )
+        XCTAssertNil(skewReloaded.get(trackId: "tx_persist_1"), "Future-skewed (>24h) entry must be pruned on load")
+
+        // 6. Corrupt JSON resilience: gracefully ignored on load and overwritten cleanly on next record()
+        try Data("{corrupt json payload!!!".utf8).write(to: jsonFile, options: .atomic)
+        let corruptRecoveryStore = TrackRouteMemoryStore(
+            baseDirectoryURL: tempDir,
+            maxEntries: 50,
+            ttlMs: TrackRouteMemoryStore.defaultTtlMs,
+            nowMs: { clock.nowMs }
+        )
+        XCTAssertNil(corruptRecoveryStore.get(trackId: "tx_persist_1"))
+        corruptRecoveryStore.record(trackId: "tx_after_corrupt", sourceId: "src_ok", resolvedTrack: t1)
+        corruptRecoveryStore.persistNowForTesting()
+
+        let verifiedAfterCorrupt = TrackRouteMemoryStore(
+            baseDirectoryURL: tempDir,
+            maxEntries: 50,
+            ttlMs: TrackRouteMemoryStore.defaultTtlMs,
+            nowMs: { clock.nowMs }
+        )
+        XCTAssertEqual(verifiedAfterCorrupt.get(trackId: "tx_after_corrupt")?.sourceId, "src_ok")
+    }
+
+    func testRouteMemoryFastPathHitEvictionNonUnverifiedBypassAndSourceCleanup() async throws {
+        let timedOutErr = NSError(
+            domain: NSURLErrorDomain,
+            code: NSURLErrorTimedOut,
+            userInfo: [NSLocalizedDescriptionKey: "The request timed out."]
+        )
+        let validAudioData = Data(repeating: 0x44, count: 256)
+
+        let src0Calls = SendableStringLog()
+        let src1Calls = SendableStringLog()
+        let src2Calls = SendableStringLog()
+        let src1WyShouldFail = SendableOnlineFlag(false)
+        let src2TxShouldWork = SendableOnlineFlag(false)
+        let src2WyShouldWork = SendableOnlineFlag(false)
+
+        MockURLProtocol.configure { req in
+            let url = req.url?.absoluteString ?? ""
+            if url.contains("/rm-s0") {
+                src0Calls.append(url)
+                return MockHttpStub(statusCode: 200, body: Data(#"{"error":"无版权"}"#.utf8), delaySeconds: 0.01)
+            }
+            if url.contains("/rm-s1") {
+                src1Calls.append(url)
+                if url.contains("src=wy") && !src1WyShouldFail.isOnline {
+                    return MockHttpStub(
+                        statusCode: 200,
+                        body: Data(#"{"url":"https://mock.routemem.test/s1-wy.mp3"}"#.utf8),
+                        delaySeconds: 0.01
+                    )
+                }
+                return MockHttpStub(statusCode: 200, body: Data(#"{"error":"无版权"}"#.utf8), delaySeconds: 0.01)
+            }
+            if url.contains("/rm-s2") {
+                src2Calls.append(url)
+                if url.contains("src=tx") && src2TxShouldWork.isOnline {
+                    return MockHttpStub(
+                        statusCode: 200,
+                        body: Data(#"{"url":"https://mock.routemem.test/s2-tx.mp3"}"#.utf8),
+                        delaySeconds: 0.01
+                    )
+                }
+                if url.contains("src=wy") && src2WyShouldWork.isOnline {
+                    return MockHttpStub(
+                        statusCode: 200,
+                        body: Data(#"{"url":"https://mock.routemem.test/s2-wy.mp3"}"#.utf8),
+                        delaySeconds: 0.01
+                    )
+                }
+                return MockHttpStub(statusCode: 200, body: Data(#"{"error":"无版权"}"#.utf8), delaySeconds: 0.01)
+            }
+            if url.contains("/rm-probe-timeout") {
+                return MockHttpStub(
+                    statusCode: 200,
+                    body: Data(#"{"url":"https://mock.routemem.test/unverified-timeout.mp3"}"#.utf8),
+                    delaySeconds: 0.01
+                )
+            }
+            if url.contains("/unverified-timeout.mp3") {
+                return MockHttpStub(error: timedOutErr)
+            }
+            if url.contains("/s1-wy.mp3") || url.contains("/s2-tx.mp3") || url.contains("/s2-wy.mp3") {
+                return MockHttpStub(
+                    statusCode: 206,
+                    headers: ["Content-Type": "audio/mpeg", "Content-Range": "bytes 0-16383/4800000"],
+                    body: validAudioData
+                )
+            }
+            return MockHttpStub(statusCode: 404, body: Data())
+        }
+
+        let routeStore = TrackRouteMemoryStore(baseDirectoryURL: nil)
+        let env = try await makeTestEnvironment(
+            scriptUrlTimeoutSec: 3.0,
+            phaseBScriptUrlTimeoutSec: 4.0,
+            streamProbeTimeoutSec: 1.5,
+            resolveTotalBudgetSec: 12.0,
+            routeMemoryStore: routeStore
+        )
+
+        let makeRouteScript: (String, String) -> String = { name, path in
+            """
+            /**
+             * @name \(name)
+             * @version 1.0.0
+             * @author TestSuite
+             */
+            const { EVENT_NAMES, on, send, request } = globalThis.lx
+            on(EVENT_NAMES.request, ({ source, action, info }) => {
+              if (action !== 'musicUrl') return Promise.reject(new Error('unsupported'))
+              return new Promise((resolve, reject) => {
+                request('https://mock.routemem.test/\(path)?src=' + source + '&t=' + info.type, { method: 'get', timeout: 5000 }, (err, resp, body) => {
+                  if (err) return reject(err)
+                  if (resp && resp.statusCode === 200 && body && body.url) return resolve(body.url)
+                  reject(new Error((body && body.error) || 'failed'))
+                })
+              })
+            })
+            send(EVENT_NAMES.inited, {
+              status: true,
+              sources: {
+                tx: { type: 'music', actions: ['musicUrl'], qualitys: ['128k'] },
+                wy: { type: 'music', actions: ['musicUrl'], qualitys: ['128k'] }
+              }
+            })
+            """
+        }
+
+        let src0 = try await importAndWaitReady(makeRouteScript("RouteMemSrc0", "rm-s0"), into: env.userApi)
+        let src1 = try await importAndWaitReady(makeRouteScript("RouteMemSrc1", "rm-s1"), into: env.userApi)
+        let src2 = try await importAndWaitReady(makeRouteScript("RouteMemSrc2", "rm-s2"), into: env.userApi)
+
+        let wyAlt = Track(
+            id: "wy_rm_alt_1",
+            title: "晴天",
+            artist: "周杰伦",
+            source: .wy,
+            songmid: "186016",
+            durationMs: 269_000,
+            qualities: [QualityInfo(type: "128k")]
+        )
+        let txOrig = Track(
+            id: "tx_rm_orig_1",
+            title: "晴天",
+            artist: "周杰伦",
+            source: .tx,
+            songmid: "0039MnYb0qxYhV",
+            durationMs: 269_000,
+            qualities: [QualityInfo(type: "128k")],
+            alternates: [wyAlt]
+        )
+
+        // 1. Cold resolve falls back cross-platform (tx -> wyAlt via src1) and records route hint
+        let firstWin = try await env.userApi.resolveStream(
+            track: txOrig,
+            preferredQuality: .q128k,
+            allowCrossPlatformFallback: true
+        ).get()
+        XCTAssertTrue(firstWin.switchedPlatform)
+        XCTAssertEqual(firstWin.sourceId, src1.id)
+        XCTAssertEqual(firstWin.resolvedTrack.id, wyAlt.id)
+        XCTAssertEqual(routeStore.get(trackId: txOrig.id)?.sourceId, src1.id)
+        XCTAssertEqual(routeStore.get(trackId: txOrig.id)?.resolvedTrack.id, wyAlt.id)
+
+        // 2. Replay hits Stage 0 Route Memory Fast-Path IMMEDIATELY without touching dead src0 or searching
+        let src0CountBeforeReplay = src0Calls.values.count
+        let src2CountBeforeReplay = src2Calls.values.count
+        let urlsBeforeReplay = MockURLProtocol.requestedURLs.count
+
+        let replayWin = try await env.userApi.resolveStream(
+            track: txOrig,
+            preferredQuality: .q128k,
+            allowCrossPlatformFallback: true
+        ).get()
+        XCTAssertEqual(replayWin.sourceId, src1.id)
+        XCTAssertEqual(replayWin.resolvedTrack.id, wyAlt.id)
+        XCTAssertTrue(replayWin.switchedPlatform)
+        XCTAssertEqual(replayWin.url, "https://mock.routemem.test/s1-wy.mp3")
+        XCTAssertEqual(src0Calls.values.count, src0CountBeforeReplay, "Replay hit must skip dead src0 completely")
+        XCTAssertEqual(src2Calls.values.count, src2CountBeforeReplay, "Replay hit must skip untouched src2 completely")
+        let replayUrls = MockURLProtocol.requestedURLs.dropFirst(urlsBeforeReplay)
+        XCTAssertFalse(
+            replayUrls.contains { $0.contains("music.163.com") || $0.contains("y.qq.com") || $0.contains("kuwo.cn") || $0.contains("kugou.com") },
+            "Replay hit must perform zero cross-platform searches"
+        )
+
+        // 3. Bypass checks: allowCrossPlatformFallback == false must NOT use cross-platform hint;
+        //    preferredSourceId & strictSourceLock must bypass Stage 0 hint
+        src2TxShouldWork.isOnline = true
+        let noCrossWin = try await env.userApi.resolveStream(
+            track: txOrig,
+            preferredQuality: .q128k,
+            allowCrossPlatformFallback: false
+        ).get()
+        XCTAssertEqual(noCrossWin.sourceId, src2.id)
+        XCTAssertFalse(noCrossWin.switchedPlatform, "Cross-platform route hint must be bypassed when allowCrossPlatformFallback is false")
+
+        // Re-seed cross-platform hint to src1(wyAlt) so we can verify preferredSourceId & strictSourceLock bypass
+        routeStore.record(trackId: txOrig.id, sourceId: src1.id, resolvedTrack: wyAlt)
+        let src1BeforePref = src1Calls.values.count
+        let prefWin = try await env.userApi.resolveStream(
+            track: txOrig,
+            preferredQuality: .q128k,
+            allowCrossPlatformFallback: true,
+            preferredSourceId: src2.id,
+            strictSourceLock: false
+        ).get()
+        XCTAssertEqual(prefWin.sourceId, src2.id)
+        XCTAssertEqual(src1Calls.values.count, src1BeforePref, "Explicit preferredSourceId must bypass Stage 0 hint")
+
+        routeStore.record(trackId: txOrig.id, sourceId: src1.id, resolvedTrack: wyAlt)
+        let src1BeforeStrict = src1Calls.values.count
+        let strictWin = try await env.userApi.resolveStream(
+            track: txOrig,
+            preferredQuality: .q128k,
+            allowCrossPlatformFallback: true,
+            preferredSourceId: src2.id,
+            strictSourceLock: true
+        ).get()
+        XCTAssertEqual(strictWin.sourceId, src2.id)
+        XCTAssertEqual(src1Calls.values.count, src1BeforeStrict, "strictSourceLock must bypass Stage 0 hint")
+
+        // 4. Stale-hint eviction on explicit miss: src1 fails on wyAlt -> evicted & pruned; src2 recovers on wyAlt
+        routeStore.record(trackId: txOrig.id, sourceId: src1.id, resolvedTrack: wyAlt)
+        src1WyShouldFail.isOnline = true
+        src2TxShouldWork.isOnline = false
+        src2WyShouldWork.isOnline = true
+        let src1WyCountBeforeEvict = src1Calls.values.filter { $0.contains("src=wy") }.count
+
+        let evictedRecovery = try await env.userApi.resolveStream(
+            track: txOrig,
+            preferredQuality: .q128k,
+            allowCrossPlatformFallback: true
+        ).get()
+        XCTAssertEqual(evictedRecovery.sourceId, src2.id)
+        XCTAssertEqual(evictedRecovery.resolvedTrack.id, wyAlt.id)
+        XCTAssertEqual(
+            src1Calls.values.filter { $0.contains("src=wy") }.count - src1WyCountBeforeEvict,
+            1,
+            "Dead (src1, wyAlt) must be pruned after Stage 0 eviction so Phase A does not re-probe it"
+        )
+        XCTAssertEqual(routeStore.get(trackId: txOrig.id)?.sourceId, src2.id, "Route memory must update to new verified winner src2")
+
+        // 5. Unverified probe-timeout fallback must NEVER be saved to Route Memory
+        let probeOnlySrc = try await importAndWaitReady(
+            makeRouteScript("RouteMemProbeTimeout", "rm-probe-timeout"),
+            into: env.userApi
+        )
+        let unverifiedTrack = Track(
+            id: "tx_unverified_probe",
+            title: "弱网探测",
+            artist: "测试歌手",
+            source: .tx,
+            songmid: "unverified_1",
+            durationMs: 210_000,
+            qualities: [QualityInfo(type: "128k")]
+        )
+        let unverifiedRes = try await env.userApi.resolveStream(
+            track: unverifiedTrack,
+            preferredQuality: .q128k,
+            allowCrossPlatformFallback: false,
+            excludedSourceIds: [src0.id, src1.id, src2.id]
+        ).get()
+        XCTAssertEqual(unverifiedRes.sourceId, probeOnlySrc.id)
+        XCTAssertTrue(unverifiedRes.isUnverifiedProbeFallback)
+        XCTAssertNil(
+            routeStore.get(trackId: unverifiedTrack.id),
+            "Unverified probe-timeout fallback must NEVER be stored in Route Memory"
+        )
+
+        // 6. Disabling (toggleEnabled false) or removing a source cleans up its hints while preserving other sources
+        routeStore.record(trackId: "track_for_disable", sourceId: src0.id, resolvedTrack: makeTrack(801))
+        routeStore.record(trackId: "track_for_remove", sourceId: src1.id, resolvedTrack: makeTrack(802))
+        routeStore.record(trackId: "track_for_keep", sourceId: src2.id, resolvedTrack: makeTrack(803))
+
+        await env.userApi.toggleEnabled(id: src0.id, enabled: false)
+        XCTAssertNil(routeStore.get(trackId: "track_for_disable"), "Disabling a source must purge its route hints")
+        XCTAssertNotNil(routeStore.get(trackId: "track_for_remove"))
+        XCTAssertNotNil(routeStore.get(trackId: "track_for_keep"))
+
+        await env.userApi.removeSource(id: src1.id)
+        XCTAssertNil(routeStore.get(trackId: "track_for_remove"), "Removing a source must purge its route hints")
+        XCTAssertNotNil(routeStore.get(trackId: "track_for_keep"))
+    }
+
+    func testSmartHedgedCrossPlatformRelayCutsDeadPrimaryLatencyWithoutHurtingFastOrWeakNetwork() async throws {
+        // 1. Constants contract (existing timeouts unchanged + new speed constants exact)
+        XCTAssertEqual(UserApiManager.scriptUrlTimeoutSec, 6.5)
+        XCTAssertEqual(UserApiManager.phaseBScriptUrlTimeoutSec, 8.0)
+        XCTAssertEqual(UserApiManager.streamProbeTimeoutSec, 3.8)
+        XCTAssertEqual(UserApiManager.resolveTotalBudgetSec, 22.0)
+        XCTAssertEqual(UserApiManager.crossPlatformReserveSec, 10.0)
+        XCTAssertEqual(UserApiManager.routeHintFastPathBudgetSec, 3.0)
+        XCTAssertEqual(UserApiManager.crossPlatformHedgeDelaySec, 2.2)
+        XCTAssertEqual(UserApiManager.crossPlatformHedgeMinExplicitMisses, 2)
+
+        let validAudioData = Data(repeating: 0x55, count: 256)
+        let timedOutErr = NSError(
+            domain: NSURLErrorDomain,
+            code: NSURLErrorTimedOut,
+            userInfo: [NSLocalizedDescriptionKey: "The request timed out."]
+        )
+
+        // Subtest A: Dead primary with 2+ explicit misses while a 3rd source hangs (>5s).
+        // Background pre-search starts on 1st explicit miss; Smart Hedge triggers at ~2.2s and wins well before 12s!
+        let qqSearchHits = SendableIntCounter()
+        MockURLProtocol.configure { req in
+            let url = req.url?.absoluteString ?? ""
+            if url.contains("y.qq.com/cgi-bin/musics.fcg") {
+                qqSearchHits.increment()
+                let qqSearchJson = """
+                {"code":0,"music.search.SearchCgiService":{"code":0,"data":{"code":0,"body":{"song":{"list":[{"id":99001,"mid":"001HedgeMid","title":"晴天","singer":[{"name":"周杰伦","mid":"0025NhlN2yWrP4"}],"album":{"name":"叶惠美","mid":"000MkMni19ClKG"},"interval":269,"file":{"media_mid":"001HedgeMid","size_128mp3":4300000}}]}}}}}
+                """
+                return MockHttpStub(statusCode: 200, body: Data(qqSearchJson.utf8), delaySeconds: 0.03)
+            }
+            if url.contains("/hedge-s0") {
+                return MockHttpStub(statusCode: 200, body: Data(#"{"error":"无版权"}"#.utf8), delaySeconds: 0.02)
+            }
+            if url.contains("/hedge-s1") {
+                if url.contains("src=tx") {
+                    return MockHttpStub(
+                        statusCode: 200,
+                        body: Data(#"{"url":"https://mock.hedge.test/tx-hedge-ok.mp3"}"#.utf8),
+                        delaySeconds: 0.02
+                    )
+                }
+                return MockHttpStub(statusCode: 200, body: Data(#"{"error":"无版权"}"#.utf8), delaySeconds: 0.03)
+            }
+            if url.contains("/hedge-s2-hung") {
+                if url.contains("src=wy") {
+                    return MockHttpStub(
+                        statusCode: 200,
+                        body: Data(#"{"url":"https://mock.hedge.test/wy-never.mp3"}"#.utf8),
+                        delaySeconds: 7.5
+                    )
+                }
+                return MockHttpStub(statusCode: 200, body: Data(#"{"error":"无版权"}"#.utf8), delaySeconds: 0.02)
+            }
+            if url.contains("/tx-hedge-ok.mp3") {
+                return MockHttpStub(
+                    statusCode: 206,
+                    headers: ["Content-Type": "audio/mpeg", "Content-Range": "bytes 0-16383/4300000"],
+                    body: validAudioData
+                )
+            }
+            return MockHttpStub(statusCode: 404, body: Data())
+        }
+
+        let hedgeEnv = try await makeTestEnvironment(
+            scriptUrlTimeoutSec: UserApiManager.scriptUrlTimeoutSec,
+            phaseBScriptUrlTimeoutSec: UserApiManager.phaseBScriptUrlTimeoutSec,
+            streamProbeTimeoutSec: 1.5,
+            resolveTotalBudgetSec: UserApiManager.resolveTotalBudgetSec
+        )
+        let makeHedgeScript: (String, String, Int) -> String = { name, path, timeoutMs in
+            """
+            /**
+             * @name \(name)
+             * @version 1.0.0
+             * @author TestSuite
+             */
+            const { EVENT_NAMES, on, send, request } = globalThis.lx
+            on(EVENT_NAMES.request, ({ source, action, info }) => {
+              if (action !== 'musicUrl') return Promise.reject(new Error('unsupported'))
+              return new Promise((resolve, reject) => {
+                request('https://mock.hedge.test/\(path)?src=' + source + '&t=' + info.type, { method: 'get', timeout: \(timeoutMs) }, (err, resp, body) => {
+                  if (err) return reject(err)
+                  if (resp && resp.statusCode === 200 && body && body.url) return resolve(body.url)
+                  reject(new Error((body && body.error) || 'failed'))
+                })
+              })
+            })
+            send(EVENT_NAMES.inited, {
+              status: true,
+              sources: {
+                wy: { type: 'music', actions: ['musicUrl'], qualitys: ['128k'] },
+                tx: { type: 'music', actions: ['musicUrl'], qualitys: ['128k'] }
+              }
+            })
+            """
+        }
+
+        _ = try await importAndWaitReady(makeHedgeScript("HedgeDead0", "hedge-s0", 5000), into: hedgeEnv.userApi)
+        let txWinSource = try await importAndWaitReady(makeHedgeScript("HedgeDead1", "hedge-s1", 5000), into: hedgeEnv.userApi)
+        _ = try await importAndWaitReady(makeHedgeScript("HedgeHung2", "hedge-s2-hung", 10000), into: hedgeEnv.userApi)
+
+        let deadPrimaryTrack = Track(
+            id: "wy_hedge_dead_1",
+            title: "晴天",
+            artist: "周杰伦",
+            source: .wy,
+            songmid: "186016",
+            durationMs: 269_000,
+            qualities: [QualityInfo(type: "128k")]
+        )
+
+        let hedgeStart = Date()
+        let hedgedWin = try await hedgeEnv.userApi.resolveStream(
+            track: deadPrimaryTrack,
+            preferredQuality: .q128k,
+            allowCrossPlatformFallback: true
+        ).get()
+        let hedgeElapsed = Date().timeIntervalSince(hedgeStart)
+
+        XCTAssertTrue(hedgedWin.switchedPlatform)
+        XCTAssertEqual(hedgedWin.sourceId, txWinSource.id)
+        XCTAssertEqual(hedgedWin.resolvedTrack.source, .tx)
+        XCTAssertEqual(hedgedWin.resolvedTrack.songmid, "001HedgeMid")
+        XCTAssertEqual(hedgedWin.url, "https://mock.hedge.test/tx-hedge-ok.mp3")
+        XCTAssertGreaterThanOrEqual(hedgeElapsed, 2.0, "Smart Hedge must wait ~2.2s before racing alternates")
+        XCTAssertLessThan(hedgeElapsed, 4.5, "Smart Hedge must cut dead-primary resolution well below 12s primary deadline")
+        XCTAssertEqual(qqSearchHits.value, 1, "Prefetched cross-platform search must execute once without duplication")
+
+        // Subtest B: Fast primary (<1s) must NEVER trigger Smart Hedge or query alternates/search APIs
+        let fastAltCalls = SendableIntCounter()
+        MockURLProtocol.configure { req in
+            let url = req.url?.absoluteString ?? ""
+            if url.contains("/fast-primary") {
+                if url.contains("src=tx") {
+                    fastAltCalls.increment()
+                }
+                return MockHttpStub(
+                    statusCode: 200,
+                    body: Data(#"{"url":"https://mock.hedge.test/wy-fast-ok.mp3"}"#.utf8),
+                    delaySeconds: 0.04
+                )
+            }
+            if url.contains("/wy-fast-ok.mp3") {
+                return MockHttpStub(
+                    statusCode: 206,
+                    headers: ["Content-Type": "audio/mpeg", "Content-Range": "bytes 0-16383/4300000"],
+                    body: validAudioData
+                )
+            }
+            return MockHttpStub(statusCode: 404, body: Data())
+        }
+
+        let fastEnv = try await makeTestEnvironment()
+        let fastSrc = try await importAndWaitReady(
+            makeHedgeScript("FastPrimarySrc", "fast-primary", 5000),
+            into: fastEnv.userApi
+        )
+        let txAttached = Track(
+            id: "tx_attached_fast",
+            title: "七里香",
+            artist: "周杰伦",
+            source: .tx,
+            songmid: "002qilixiang",
+            durationMs: 299_000,
+            qualities: [QualityInfo(type: "128k")]
+        )
+        let fastWyTrack = Track(
+            id: "wy_fast_primary_1",
+            title: "七里香",
+            artist: "周杰伦",
+            source: .wy,
+            songmid: "186001",
+            durationMs: 299_000,
+            qualities: [QualityInfo(type: "128k")],
+            alternates: [txAttached]
+        )
+
+        let fastStart = Date()
+        let fastWin = try await fastEnv.userApi.resolveStream(
+            track: fastWyTrack,
+            preferredQuality: .q128k,
+            allowCrossPlatformFallback: true
+        ).get()
+        let fastElapsed = Date().timeIntervalSince(fastStart)
+
+        XCTAssertEqual(fastWin.sourceId, fastSrc.id)
+        XCTAssertFalse(fastWin.switchedPlatform)
+        XCTAssertLessThan(fastElapsed, 1.0)
+        XCTAssertEqual(fastAltCalls.value, 0, "Fast primary must never invoke cross-platform alternates")
+        XCTAssertFalse(
+            MockURLProtocol.requestedURLs.contains { $0.contains("y.qq.com") || $0.contains("kuwo.cn") || $0.contains("kugou.com") },
+            "Fast primary with 0 misses must not fire cross-platform search traffic"
+        )
+
+        // Subtest C: Pure weak-network timeouts (explicitResourceMissCount == 0) must NOT fire Smart Hedge
+        // even after primary runs past 2.2s, preserving weak-network primary patience!
+        let weakAltCalls = SendableIntCounter()
+        MockURLProtocol.configure { req in
+            let url = req.url?.absoluteString ?? ""
+            if url.contains("/weak-timeout-0") {
+                if url.contains("src=tx") {
+                    weakAltCalls.increment()
+                    return MockHttpStub(
+                        statusCode: 200,
+                        body: Data(#"{"url":"https://mock.hedge.test/tx-premature.mp3"}"#.utf8),
+                        delaySeconds: 0.01
+                    )
+                }
+                return MockHttpStub(error: timedOutErr)
+            }
+            if url.contains("/weak-slow-1") {
+                if url.contains("src=tx") {
+                    weakAltCalls.increment()
+                    return MockHttpStub(
+                        statusCode: 200,
+                        body: Data(#"{"url":"https://mock.hedge.test/tx-premature.mp3"}"#.utf8),
+                        delaySeconds: 0.01
+                    )
+                }
+                // Succeeds at 2.65s (> 2.2s hedge delay!) while explicitResourceMissCount == 0
+                return MockHttpStub(
+                    statusCode: 200,
+                    body: Data(#"{"url":"https://mock.hedge.test/wy-weak-ok.mp3"}"#.utf8),
+                    delaySeconds: 2.65
+                )
+            }
+            if url.contains("/wy-weak-ok.mp3") || url.contains("/tx-premature.mp3") {
+                return MockHttpStub(
+                    statusCode: 206,
+                    headers: ["Content-Type": "audio/mpeg", "Content-Range": "bytes 0-16383/4300000"],
+                    body: validAudioData
+                )
+            }
+            return MockHttpStub(statusCode: 404, body: Data())
+        }
+
+        let weakEnv = try await makeTestEnvironment(
+            scriptUrlTimeoutSec: UserApiManager.scriptUrlTimeoutSec,
+            phaseBScriptUrlTimeoutSec: UserApiManager.phaseBScriptUrlTimeoutSec,
+            streamProbeTimeoutSec: 1.5,
+            resolveTotalBudgetSec: UserApiManager.resolveTotalBudgetSec
+        )
+        _ = try await importAndWaitReady(makeHedgeScript("WeakTimeout0", "weak-timeout-0", 5000), into: weakEnv.userApi)
+        let weakSlowSrc = try await importAndWaitReady(makeHedgeScript("WeakSlow1", "weak-slow-1", 5000), into: weakEnv.userApi)
+
+        let weakTxAlt = Track(
+            id: "tx_weak_alt",
+            title: "稻香",
+            artist: "周杰伦",
+            source: .tx,
+            songmid: "003daoxiang",
+            durationMs: 223_000,
+            qualities: [QualityInfo(type: "128k")]
+        )
+        let weakWyTrack = Track(
+            id: "wy_weak_primary",
+            title: "稻香",
+            artist: "周杰伦",
+            source: .wy,
+            songmid: "185811",
+            durationMs: 223_000,
+            qualities: [QualityInfo(type: "128k")],
+            alternates: [weakTxAlt]
+        )
+
+        let weakWin = try await weakEnv.userApi.resolveStream(
+            track: weakWyTrack,
+            preferredQuality: .q128k,
+            allowCrossPlatformFallback: true
+        ).get()
+
+        XCTAssertEqual(weakWin.sourceId, weakSlowSrc.id)
+        XCTAssertFalse(weakWin.switchedPlatform, "Smart Hedge must NOT fire on pure weak-network timeouts (explicitMisses == 0)")
+        XCTAssertEqual(weakWin.url, "https://mock.hedge.test/wy-weak-ok.mp3")
+        XCTAssertEqual(weakAltCalls.value, 0, "Alternate platform must never be called when explicitResourceMissCount == 0")
+        XCTAssertFalse(
+            MockURLProtocol.requestedURLs.contains { $0.contains("y.qq.com") || $0.contains("kuwo.cn") || $0.contains("kugou.com") },
+            "Pure weak-network timeout path must send zero cross-platform search requests"
+        )
+    }
+
+    func testRouteMemoryPreservesUnexhaustedHintFor128kRecoveryAndHedgeCapsSearchWaitWithAttachedAlts() async throws {
+        let validAudioData = Data(repeating: 0x66, count: 256)
+
+        // Part 1 (P1-A regression): Remembered source rejects FLAC as VIP (non-deterministic miss, ~1.6s)
+        // and hits Stage 0's 3.0s fastDeadline on 320k before 128k runs. Stage 0 must NOT evict the hint
+        // or permanently prune hintTrackKey, so Phase A recovers on 128k!
+        let vipTiersCalled = SendableStringLog()
+        MockURLProtocol.configure { req in
+            let url = req.url?.absoluteString ?? ""
+            if url.contains("/vip-tier-src") {
+                let tier = url.range(of: "t=").map { String(url[$0.upperBound...]) } ?? ""
+                vipTiersCalled.append(tier)
+                if tier == "flac" {
+                    return MockHttpStub(
+                        statusCode: 200,
+                        body: Data(#"{"error":"需要VIP会员"}"#.utf8),
+                        delaySeconds: 1.65
+                    )
+                }
+                if tier == "320k" {
+                    // Exceeds Stage 0 remaining budget (~1.35s) so 320k times out at fastDeadline before 128k runs
+                    return MockHttpStub(
+                        statusCode: 200,
+                        body: Data(#"{"error":"需要VIP会员"}"#.utf8),
+                        delaySeconds: 2.2
+                    )
+                }
+                return MockHttpStub(
+                    statusCode: 200,
+                    body: Data(#"{"url":"https://mock.p1fix.test/vip-128k-ok.mp3"}"#.utf8),
+                    delaySeconds: 0.02
+                )
+            }
+            if url.contains("/vip-128k-ok.mp3") {
+                return MockHttpStub(
+                    statusCode: 206,
+                    headers: ["Content-Type": "audio/mpeg", "Content-Range": "bytes 0-16383/4300000"],
+                    body: validAudioData
+                )
+            }
+            return MockHttpStub(statusCode: 404, body: Data())
+        }
+
+        let routeStore = TrackRouteMemoryStore(baseDirectoryURL: nil)
+        let vipEnv = try await makeTestEnvironment(
+            scriptUrlTimeoutSec: 3.0,
+            phaseBScriptUrlTimeoutSec: 4.0,
+            streamProbeTimeoutSec: 1.5,
+            resolveTotalBudgetSec: 12.0,
+            routeMemoryStore: routeStore
+        )
+        let vipSrc = try await importAndWaitReady(
+            makeHttpScript(name: "Vip128kOnlySrc", requestUrlExpr: "'https://mock.p1fix.test/vip-tier-src?t=' + info.type"),
+            into: vipEnv.userApi
+        )
+        let vipTrack = Track(
+            id: "wy_p1a_vip_128k",
+            title: "会员单曲",
+            artist: "测试歌手",
+            source: .wy,
+            songmid: "888001",
+            durationMs: 240_000,
+            qualities: [QualityInfo(type: "128k"), QualityInfo(type: "320k"), QualityInfo(type: "flac")]
+        )
+        routeStore.record(trackId: vipTrack.id, sourceId: vipSrc.id, resolvedTrack: vipTrack)
+
+        let vipRecovered = try await vipEnv.userApi.resolveStream(
+            track: vipTrack,
+            preferredQuality: .flac,
+            allowCrossPlatformFallback: false
+        ).get()
+        XCTAssertEqual(vipRecovered.sourceId, vipSrc.id)
+        XCTAssertEqual(vipRecovered.quality, .q128k)
+        XCTAssertEqual(vipRecovered.url, "https://mock.p1fix.test/vip-128k-ok.mp3")
+        XCTAssertTrue(
+            vipTiersCalled.values.contains("128k"),
+            "Unexhausted Stage 0 hint hitting fastDeadline/timeout before 128k must NOT prune hintTrackKey"
+        )
+        XCTAssertEqual(routeStore.get(trackId: vipTrack.id)?.sourceId, vipSrc.id)
+
+        // Part 1b (P1-A 250ms cutoff regression): FLAC (1.45s VIP) + 320k (1.40s VIP) = 2.85s hits
+        // raceCandidatesSlidingWindow's 0.25s remainingSec cutoff (stage0Misses == 2, stage0Timeouts == 0,
+        // Date() < fastDeadline) before 128k runs -> must NOT evict or prune a 128k-capable hint!
+        let cutoffTiersCalled = SendableStringLog()
+        MockURLProtocol.configure { req in
+            let url = req.url?.absoluteString ?? ""
+            if url.contains("/vip-tier-src") {
+                let tier = url.range(of: "t=").map { String(url[$0.upperBound...]) } ?? ""
+                cutoffTiersCalled.append(tier)
+                if tier == "flac" {
+                    return MockHttpStub(
+                        statusCode: 200,
+                        body: Data(#"{"error":"需要VIP会员"}"#.utf8),
+                        delaySeconds: 1.45
+                    )
+                }
+                if tier == "320k" {
+                    return MockHttpStub(
+                        statusCode: 200,
+                        body: Data(#"{"error":"需要VIP会员"}"#.utf8),
+                        delaySeconds: 1.40
+                    )
+                }
+                return MockHttpStub(
+                    statusCode: 200,
+                    body: Data(#"{"url":"https://mock.p1fix.test/vip-128k-cutoff-ok.mp3"}"#.utf8),
+                    delaySeconds: 0.02
+                )
+            }
+            if url.contains("/vip-128k-cutoff-ok.mp3") {
+                return MockHttpStub(
+                    statusCode: 206,
+                    headers: ["Content-Type": "audio/mpeg", "Content-Range": "bytes 0-16383/4300000"],
+                    body: validAudioData
+                )
+            }
+            return MockHttpStub(statusCode: 404, body: Data())
+        }
+
+        let cutoffTrack = Track(
+            id: "wy_p1a_vip_cutoff",
+            title: "会员单曲二",
+            artist: "测试歌手",
+            source: .wy,
+            songmid: "888002",
+            durationMs: 240_000,
+            qualities: [QualityInfo(type: "128k"), QualityInfo(type: "320k"), QualityInfo(type: "flac")]
+        )
+        routeStore.record(trackId: cutoffTrack.id, sourceId: vipSrc.id, resolvedTrack: cutoffTrack)
+
+        let cutoffRecovered = try await vipEnv.userApi.resolveStream(
+            track: cutoffTrack,
+            preferredQuality: .flac,
+            allowCrossPlatformFallback: false
+        ).get()
+        XCTAssertEqual(cutoffRecovered.sourceId, vipSrc.id)
+        XCTAssertEqual(cutoffRecovered.quality, .q128k)
+        XCTAssertEqual(cutoffRecovered.url, "https://mock.p1fix.test/vip-128k-cutoff-ok.mp3")
+        XCTAssertTrue(
+            cutoffTiersCalled.values.contains("128k"),
+            "128k-capable hint skipped by 0.25s Stage 0 budget cutoff must NOT be evicted or pruned"
+        )
+        XCTAssertEqual(routeStore.get(trackId: cutoffTrack.id)?.sourceId, vipSrc.id)
+
+        // Part 2 (P1-C regression): When attachedAlts are already in memory while dynamic pre-search for a
+        // remaining platform (kw) hangs, Smart Hedge caps pre-search wait to ~250ms and wins on attachedAlts fast!
+        MockURLProtocol.configure { req in
+            let url = req.url?.absoluteString ?? ""
+            if url.contains("kuwo.cn") {
+                return MockHttpStub(statusCode: 200, body: Data("{}".utf8), delaySeconds: 4.5)
+            }
+            if url.contains("/p1c-s0") {
+                return MockHttpStub(statusCode: 200, body: Data(#"{"error":"无版权"}"#.utf8), delaySeconds: 0.02)
+            }
+            if url.contains("/p1c-s1") {
+                if url.contains("src=tx") {
+                    return MockHttpStub(
+                        statusCode: 200,
+                        body: Data(#"{"url":"https://mock.p1fix.test/tx-attached-fast.mp3"}"#.utf8),
+                        delaySeconds: 0.02
+                    )
+                }
+                return MockHttpStub(statusCode: 200, body: Data(#"{"error":"无版权"}"#.utf8), delaySeconds: 0.03)
+            }
+            if url.contains("/p1c-s2-hung") {
+                if url.contains("src=wy") {
+                    return MockHttpStub(
+                        statusCode: 200,
+                        body: Data(#"{"url":"https://mock.p1fix.test/wy-never.mp3"}"#.utf8),
+                        delaySeconds: 7.5
+                    )
+                }
+                return MockHttpStub(statusCode: 200, body: Data(#"{"error":"无版权"}"#.utf8), delaySeconds: 0.02)
+            }
+            if url.contains("/tx-attached-fast.mp3") {
+                return MockHttpStub(
+                    statusCode: 206,
+                    headers: ["Content-Type": "audio/mpeg", "Content-Range": "bytes 0-16383/4300000"],
+                    body: validAudioData
+                )
+            }
+            return MockHttpStub(statusCode: 404, body: Data())
+        }
+
+        let capEnv = try await makeTestEnvironment(
+            scriptUrlTimeoutSec: UserApiManager.scriptUrlTimeoutSec,
+            phaseBScriptUrlTimeoutSec: UserApiManager.phaseBScriptUrlTimeoutSec,
+            streamProbeTimeoutSec: 1.5,
+            resolveTotalBudgetSec: UserApiManager.resolveTotalBudgetSec
+        )
+        let makeWyTxKwScript: (String, String, Int) -> String = { name, path, timeoutMs in
+            """
+            /**
+             * @name \(name)
+             * @version 1.0.0
+             * @author TestSuite
+             */
+            const { EVENT_NAMES, on, send, request } = globalThis.lx
+            on(EVENT_NAMES.request, ({ source, action, info }) => {
+              if (action !== 'musicUrl') return Promise.reject(new Error('unsupported'))
+              return new Promise((resolve, reject) => {
+                request('https://mock.p1fix.test/\(path)?src=' + source + '&t=' + info.type, { method: 'get', timeout: \(timeoutMs) }, (err, resp, body) => {
+                  if (err) return reject(err)
+                  if (resp && resp.statusCode === 200 && body && body.url) return resolve(body.url)
+                  reject(new Error((body && body.error) || 'failed'))
+                })
+              })
+            })
+            send(EVENT_NAMES.inited, {
+              status: true,
+              sources: {
+                wy: { type: 'music', actions: ['musicUrl'], qualitys: ['128k'] },
+                tx: { type: 'music', actions: ['musicUrl'], qualitys: ['128k'] },
+                kw: { type: 'music', actions: ['musicUrl'], qualitys: ['128k'] }
+              }
+            })
+            """
+        }
+        _ = try await importAndWaitReady(makeWyTxKwScript("P1cDead0", "p1c-s0", 5000), into: capEnv.userApi)
+        let txAttachedWinnerSrc = try await importAndWaitReady(makeWyTxKwScript("P1cDead1", "p1c-s1", 5000), into: capEnv.userApi)
+        _ = try await importAndWaitReady(makeWyTxKwScript("P1cHung2", "p1c-s2-hung", 10000), into: capEnv.userApi)
+
+        let txAlt = Track(
+            id: "tx_p1c_attached",
+            title: "晴天",
+            artist: "周杰伦",
+            source: .tx,
+            songmid: "001p1calt",
+            durationMs: 269_000,
+            qualities: [QualityInfo(type: "128k")]
+        )
+        let wyWithAlt = Track(
+            id: "wy_p1c_primary",
+            title: "晴天",
+            artist: "周杰伦",
+            source: .wy,
+            songmid: "186016",
+            durationMs: 269_000,
+            qualities: [QualityInfo(type: "128k")],
+            alternates: [txAlt]
+        )
+
+        let capStart = Date()
+        let capWin = try await capEnv.userApi.resolveStream(
+            track: wyWithAlt,
+            preferredQuality: .q128k,
+            allowCrossPlatformFallback: true
+        ).get()
+        let capElapsed = Date().timeIntervalSince(capStart)
+
+        XCTAssertTrue(capWin.switchedPlatform)
+        XCTAssertEqual(capWin.sourceId, txAttachedWinnerSrc.id)
+        XCTAssertEqual(capWin.resolvedTrack.id, txAlt.id)
+        XCTAssertEqual(capWin.url, "https://mock.p1fix.test/tx-attached-fast.mp3")
+        XCTAssertLessThan(
+            capElapsed,
+            3.1,
+            "Smart Hedge with attachedAlts must cap slow pre-search wait (~250ms) instead of stalling up to 3.5s"
+        )
     }
 }

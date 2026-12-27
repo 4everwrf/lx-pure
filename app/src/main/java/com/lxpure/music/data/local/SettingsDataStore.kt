@@ -11,8 +11,10 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.lxpure.music.domain.model.AppIconTier
 import com.lxpure.music.domain.model.AppSettings
 import com.lxpure.music.domain.model.AudioQuality
+import com.lxpure.music.domain.model.DynamicIconMode
 import com.lxpure.music.domain.model.ThemeMode
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
@@ -41,6 +43,9 @@ class SettingsDataStore internal constructor(
         val SHOW_TRANSLATION = booleanPreferencesKey("show_translation")
         val WIFI_ONLY_HQ = booleanPreferencesKey("wifi_only_hq")
         val DISABLE_AUTO_PLAY_ON_LAUNCH = booleanPreferencesKey("disable_auto_play_on_launch")
+        val DYNAMIC_ICON_MODE = stringPreferencesKey("dynamic_icon_mode")
+        val DYNAMIC_ICON_FROST_DORMANCY = booleanPreferencesKey("dynamic_icon_frost_dormancy")
+        val MANUAL_ICON_TIER = stringPreferencesKey("manual_icon_tier")
     }
 
     val settings: Flow<AppSettings> = dataStore.data
@@ -61,7 +66,10 @@ class SettingsDataStore internal constructor(
                 fluidAmbientBackground = prefs[Keys.FLUID_AMBIENT] ?: true,
                 showTranslationLyrics = prefs[Keys.SHOW_TRANSLATION] ?: true,
                 wifiOnlyHighQuality = prefs[Keys.WIFI_ONLY_HQ] ?: true,
-                disableAutoPlayOnLaunch = prefs[Keys.DISABLE_AUTO_PLAY_ON_LAUNCH] ?: true
+                disableAutoPlayOnLaunch = prefs[Keys.DISABLE_AUTO_PLAY_ON_LAUNCH] ?: true,
+                dynamicIconMode = DynamicIconMode.fromId(prefs[Keys.DYNAMIC_ICON_MODE]),
+                dynamicIconFrostDormancy = prefs[Keys.DYNAMIC_ICON_FROST_DORMANCY] ?: true,
+                manualIconTier = AppIconTier.fromId(prefs[Keys.MANUAL_ICON_TIER])
             )
         }
 
@@ -101,5 +109,17 @@ class SettingsDataStore internal constructor(
 
     suspend fun setDisableAutoPlayOnLaunch(disabled: Boolean) {
         safeEdit { it[Keys.DISABLE_AUTO_PLAY_ON_LAUNCH] = disabled }
+    }
+
+    suspend fun setDynamicIconMode(mode: DynamicIconMode) {
+        safeEdit { it[Keys.DYNAMIC_ICON_MODE] = mode.id }
+    }
+
+    suspend fun setDynamicIconFrostDormancy(enabled: Boolean) {
+        safeEdit { it[Keys.DYNAMIC_ICON_FROST_DORMANCY] = enabled }
+    }
+
+    suspend fun setManualIconTier(tier: AppIconTier) {
+        safeEdit { it[Keys.MANUAL_ICON_TIER] = tier.id }
     }
 }

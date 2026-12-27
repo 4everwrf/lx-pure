@@ -5,6 +5,7 @@ import android.util.Log
 import com.lxpure.music.core.musicsdk.MusicAggregator
 import com.lxpure.music.core.network.NetworkQualityAdvisor
 import com.lxpure.music.core.player.PlaybackRecoveryPolicy
+import com.lxpure.music.core.player.StreamTrackMatchVerdict
 import com.lxpure.music.data.local.UserApiDao
 import com.lxpure.music.data.local.UserApiEntity
 import com.lxpure.music.domain.model.AudioQuality
@@ -15,12 +16,14 @@ import com.lxpure.music.domain.model.UserApiSource
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -129,8 +132,13 @@ class UserApiManager private constructor(
     private val fetchStreamUrlOverride: (suspend (ResolveCandidate, Long) -> Result<String>)? = null,
     private val verifyStreamUrlOverride: (suspend (String, Long) -> Boolean)? = null,
     private val probeStreamUrlOverride: (suspend (String, Long) -> StreamProbeVerdict)? = null,
+    private val probeStreamUrlForTrackOverride: (suspend (String, Track) -> StreamProbeVerdict)? = null,
+    private val resolveTotalBudgetMs: Long = RESOLVE_TOTAL_BUDGET_MS,
+    private val crossPlatformReserveMs: Long = CROSS_PLATFORM_RESERVE_MS,
+    private val minPrimaryPhaseABudgetMs: Long = MIN_PRIMARY_PHASE_A_BUDGET_MS,
     private val loggerDebug: (String) -> Unit = { msg -> Log.d(TAG, msg) },
-    private val loggerWarn: (String) -> Unit = { msg -> Log.w(TAG, msg) }
+    private val loggerWarn: (String) -> Unit = { msg -> Log.w(TAG, msg) },
+    private val routeMemoryStore: TrackRouteMemoryStore = TrackRouteMemoryStore(baseDir = null)
 ) {
     constructor(
         context: Context,
@@ -149,7 +157,9 @@ class UserApiManager private constructor(
         initialSourcesOverride = null,
         fetchStreamUrlOverride = null,
         verifyStreamUrlOverride = null,
-        probeStreamUrlOverride = null
+        probeStreamUrlOverride = null,
+        probeStreamUrlForTrackOverride = null,
+        routeMemoryStore = TrackRouteMemoryStore(baseDir = context.filesDir)
     )
     class UnsupportedSourcePlatformException(
         val source: MusicSource,
@@ -162,6 +172,7 @@ class UserApiManager private constructor(
     internal enum class StreamProbeVerdict {
         PLAYABLE,
         TIMED_OUT,
+        SUSPECTED_MISMATCH,
         REJECTED
     }
 
@@ -171,6 +182,11 @@ class UserApiManager private constructor(
         internal const val PHASE_B_SCRIPT_URL_TIMEOUT_MS = 8_000L
         internal const val STREAM_PROBE_TIMEOUT_MS = 3_800L
         internal const val RESOLVE_TOTAL_BUDGET_MS = 22_000L
+        internal const val CROSS_PLATFORM_RESERVE_MS = 10_000L
+        internal const val MIN_PRIMARY_PHASE_A_BUDGET_MS = 4_000L
+        internal const val ROUTE_HINT_FAST_PATH_BUDGET_MS = 3_000L
+        internal const val CROSS_PLATFORM_HEDGE_DELAY_MS = 2_200L
+        internal const val CROSS_PLATFORM_HEDGE_MIN_EXPLICIT_MISSES = 2
         internal const val INITIAL_PRIMARY_GRACE_MS = 600L
         internal const val TIMEOUT_COOLDOWN_MS = 15_000L
         private const val COOLDOWN_MS = 45_000L
@@ -196,7 +212,12 @@ class UserApiManager private constructor(
             fetchStreamUrl: suspend (ResolveCandidate, Long) -> Result<String>,
             verifyStreamUrl: (suspend (String) -> Boolean)? = { true },
             verifyStreamUrlWithDuration: (suspend (String, Long) -> Boolean)? = null,
-            probeStreamUrlWithDuration: (suspend (String, Long) -> StreamProbeVerdict)? = null
+            probeStreamUrlWithDuration: (suspend (String, Long) -> StreamProbeVerdict)? = null,
+            probeStreamUrlForTrack: (suspend (String, Track) -> StreamProbeVerdict)? = null,
+            resolveTotalBudgetMs: Long = RESOLVE_TOTAL_BUDGET_MS,
+            crossPlatformReserveMs: Long = CROSS_PLATFORM_RESERVE_MS,
+            minPrimaryPhaseABudgetMs: Long = MIN_PRIMARY_PHASE_A_BUDGET_MS,
+            routeMemoryStore: TrackRouteMemoryStore? = null
         ): UserApiManager = UserApiManager(
             context = null,
             dao = null,
@@ -209,9 +230,30 @@ class UserApiManager private constructor(
             verifyStreamUrlOverride = verifyStreamUrlWithDuration
                 ?: verifyStreamUrl?.let { fn -> { url, _ -> fn(url) } },
             probeStreamUrlOverride = probeStreamUrlWithDuration,
+            probeStreamUrlForTrackOverride = probeStreamUrlForTrack,
+            resolveTotalBudgetMs = resolveTotalBudgetMs,
+            crossPlatformReserveMs = crossPlatformReserveMs,
+            minPrimaryPhaseABudgetMs = minPrimaryPhaseABudgetMs,
             loggerDebug = {},
-            loggerWarn = {}
+            loggerWarn = {},
+            routeMemoryStore = routeMemoryStore ?: TrackRouteMemoryStore(baseDir = null)
         )
+
+        internal fun computePrimaryPhaseADeadlineMs(
+            nowMs: Long,
+            deadlineMs: Long,
+            allowCrossPlatformFallback: Boolean,
+            strictSourceLock: Boolean,
+            crossPlatformReserveMs: Long = CROSS_PLATFORM_RESERVE_MS,
+            minPrimaryPhaseABudgetMs: Long = MIN_PRIMARY_PHASE_A_BUDGET_MS
+        ): Long = if (allowCrossPlatformFallback && !strictSourceLock) {
+            minOf(
+                deadlineMs,
+                maxOf(nowMs + minPrimaryPhaseABudgetMs, deadlineMs - crossPlatformReserveMs)
+            )
+        } else {
+            deadlineMs
+        }
 
         internal fun hasReadySourceSupportingPlatform(
             readySources: List<UserApiSource>,
@@ -326,7 +368,10 @@ class UserApiManager private constructor(
                 lower.contains("不存在") ||
                 lower.contains("not found") ||
                 lower.contains("404") ||
-                lower.contains("所有音质")
+                lower.contains("所有音质") ||
+                lower.contains("曲目与歌手不匹配") ||
+                lower.contains("歌手不匹配") ||
+                lower.contains("曲目不匹配")
         }
 
         internal suspend fun awaitInitialSourcesReady(
@@ -366,7 +411,7 @@ class UserApiManager private constructor(
                 .followSslRedirects(true)
                 .build()
 
-        private enum class ProbeOutcome { PLAYABLE, RETRY_WITHOUT_RANGE, TIMED_OUT, REJECTED }
+        private enum class ProbeOutcome { PLAYABLE, RETRY_WITHOUT_RANGE, TIMED_OUT, SUSPECTED_MISMATCH, REJECTED }
 
         private fun isTimeoutIOException(e: IOException, cancelledByCoroutine: Boolean): Boolean {
             if (cancelledByCoroutine) return false
@@ -378,7 +423,10 @@ class UserApiManager private constructor(
         internal suspend fun probePlayableAudioUrlWithClient(
             client: OkHttpClient,
             url: String,
-            expectedDurationMs: Long = 0L
+            expectedDurationMs: Long = 0L,
+            expectedTitle: String = "",
+            expectedArtist: String = "",
+            onWarn: ((String) -> Unit)? = null
         ): StreamProbeVerdict {
             val safeUrl = LxQuickJsRuntime.sanitizeRequestUrl(url)
             if (safeUrl.isEmpty()) return StreamProbeVerdict.REJECTED
@@ -386,11 +434,15 @@ class UserApiManager private constructor(
                 client = client,
                 safeUrl = safeUrl,
                 useRange = true,
-                expectedDurationMs = expectedDurationMs
+                expectedDurationMs = expectedDurationMs,
+                expectedTitle = expectedTitle,
+                expectedArtist = expectedArtist,
+                onWarn = onWarn
             )
             return when (rangeStatus) {
                 ProbeOutcome.PLAYABLE -> StreamProbeVerdict.PLAYABLE
                 ProbeOutcome.TIMED_OUT -> StreamProbeVerdict.TIMED_OUT
+                ProbeOutcome.SUSPECTED_MISMATCH -> StreamProbeVerdict.SUSPECTED_MISMATCH
                 ProbeOutcome.REJECTED -> StreamProbeVerdict.REJECTED
                 ProbeOutcome.RETRY_WITHOUT_RANGE -> {
                     when (
@@ -398,11 +450,15 @@ class UserApiManager private constructor(
                             client = client,
                             safeUrl = safeUrl,
                             useRange = false,
-                            expectedDurationMs = expectedDurationMs
+                            expectedDurationMs = expectedDurationMs,
+                            expectedTitle = expectedTitle,
+                            expectedArtist = expectedArtist,
+                            onWarn = onWarn
                         )
                     ) {
                         ProbeOutcome.PLAYABLE -> StreamProbeVerdict.PLAYABLE
                         ProbeOutcome.TIMED_OUT -> StreamProbeVerdict.TIMED_OUT
+                        ProbeOutcome.SUSPECTED_MISMATCH -> StreamProbeVerdict.SUSPECTED_MISMATCH
                         ProbeOutcome.REJECTED, ProbeOutcome.RETRY_WITHOUT_RANGE -> StreamProbeVerdict.REJECTED
                     }
                 }
@@ -438,7 +494,10 @@ class UserApiManager private constructor(
             client: OkHttpClient,
             safeUrl: String,
             useRange: Boolean,
-            expectedDurationMs: Long = 0L
+            expectedDurationMs: Long = 0L,
+            expectedTitle: String = "",
+            expectedArtist: String = "",
+            onWarn: ((String) -> Unit)? = null
         ): ProbeOutcome = suspendCancellableCoroutine { cont ->
             val req = runCatching {
                 Request.Builder()
@@ -504,7 +563,11 @@ class UserApiManager private constructor(
                             contentRangeHeader = resp.header("Content-Range"),
                             contentLengthHeader = resp.header("Content-Length")
                         )
-                        if (expectedDurationMs >= PlaybackRecoveryPolicy.MIN_EXPECTED_DURATION_FOR_PREVIEW_CHECK_MS) {
+                        val shouldInspectHeader =
+                            expectedDurationMs >= PlaybackRecoveryPolicy.MIN_EXPECTED_DURATION_FOR_PREVIEW_CHECK_MS ||
+                                expectedTitle.isNotBlank() ||
+                                expectedArtist.isNotBlank()
+                        if (shouldInspectHeader) {
                             var timedOutDuringBodyRead = false
                             val headerBytes = if (useRange) {
                                 val partialBuf = ByteArray(PlaybackRecoveryPolicy.STREAM_PROBE_RANGE_BYTES)
@@ -535,6 +598,32 @@ class UserApiManager private constructor(
                                 )
                             ) {
                                 return@use ProbeOutcome.REJECTED
+                            }
+                            when (
+                                PlaybackRecoveryPolicy.evaluateStreamTrackMatch(
+                                    expectedTitle = expectedTitle,
+                                    expectedArtist = expectedArtist,
+                                    expectedDurationMs = expectedDurationMs,
+                                    inspection = inspection
+                                )
+                            ) {
+                                StreamTrackMatchVerdict.WRONG_ARTIST_OR_VARIANT -> {
+                                    onWarn?.invoke(
+                                        "Stream probe rejected track mismatch [$expectedTitle - $expectedArtist]: " +
+                                            "embeddedTitle=${inspection.embeddedTitle}, embeddedArtist=${inspection.embeddedArtist}, " +
+                                            "durationMs=${inspection.durationMs}, expectedMs=$expectedDurationMs"
+                                    )
+                                    return@use ProbeOutcome.REJECTED
+                                }
+                                StreamTrackMatchVerdict.SEVERE_DURATION_MISMATCH -> {
+                                    onWarn?.invoke(
+                                        "Stream probe demoted duration mismatch [$expectedTitle - $expectedArtist]: " +
+                                            "actualMs=${inspection.durationMs}, expectedMs=$expectedDurationMs, " +
+                                            "container=${inspection.container}, bitrateKbps=${inspection.bitrateKbps}"
+                                    )
+                                    return@use ProbeOutcome.SUSPECTED_MISMATCH
+                                }
+                                StreamTrackMatchVerdict.MATCH_OR_UNKNOWN -> Unit
                             }
                             if (timedOutDuringBodyRead) {
                                 return@use ProbeOutcome.TIMED_OUT
@@ -611,6 +700,14 @@ class UserApiManager private constructor(
                     if (fn(url, expectedDurationMs)) StreamProbeVerdict.PLAYABLE else StreamProbeVerdict.REJECTED
                 }
                 ?: probePlayableAudioUrl(url, expectedDurationMs)
+        },
+        probeStreamUrlForTrack = { url, track ->
+            probeStreamUrlForTrackOverride?.invoke(url, track)
+                ?: probeStreamUrlOverride?.invoke(url, track.durationMs)
+                ?: verifyStreamUrlOverride?.let { fn ->
+                    if (fn(url, track.durationMs)) StreamProbeVerdict.PLAYABLE else StreamProbeVerdict.REJECTED
+                }
+                ?: probePlayableAudioUrl(url, track)
         },
         logDebug = loggerDebug,
         logWarn = loggerWarn
@@ -996,10 +1093,11 @@ class UserApiManager private constructor(
 
     suspend fun toggleEnabled(id: String, enabled: Boolean) {
         bumpGeneration(id)
-        requireDao().setEnabled(id, enabled)
+        dao?.setEnabled(id, enabled)
         if (!enabled) {
             runtimes.remove(id)?.destroy()
             clearCooldownsForSource(id)
+            routeMemoryStore.removeBySourceId(id)
             updateSourceState(id) {
                 it.copy(enabled = false, status = UserApiRuntimeStatus.IDLE, errorMessage = null, latencyMs = null)
             }
@@ -1027,7 +1125,8 @@ class UserApiManager private constructor(
         bumpGeneration(id)
         runtimes.remove(id)?.destroy()
         clearCooldownsForSource(id)
-        requireDao().delete(id)
+        routeMemoryStore.removeBySourceId(id)
+        dao?.delete(id)
         _sources.update { list -> list.filterNot { it.id == id } }
     }
 
@@ -1344,7 +1443,7 @@ class UserApiManager private constructor(
             return@withContext Result.failure(IllegalStateException("未指定有效音源"))
         }
         awaitInitialLoadIfNeeded(preferredSourceId = preferredSourceId)
-        val deadlineMs = System.currentTimeMillis() + RESOLVE_TOTAL_BUDGET_MS
+        val deadlineMs = System.currentTimeMillis() + resolveTotalBudgetMs
         val allSources = _sources.value
         val targetSource = if (strictSourceLock) {
             allSources.firstOrNull { it.id == preferredSourceId }
@@ -1410,6 +1509,7 @@ class UserApiManager private constructor(
         val timeoutOrNetworkFailureCount = AtomicInteger(0)
         val explicitResourceMissCount = AtomicInteger(0)
         val timedOutFallback = AtomicReference<ResolvedStream?>(null)
+        val mismatchedFallback = AtomicReference<ResolvedStream?>(null)
         val platformScriptTimeoutCounts = ConcurrentHashMap<String, AtomicInteger>()
 
         val allowedPlatformsForStrict = if (strictSourceLock && targetSource != null) {
@@ -1430,113 +1530,293 @@ class UserApiManager private constructor(
         }
         var matchedCrossPlatformCount = attachedAlts.size
 
-        // Phase A: Healthy (non-cooling) sources — Primary -> Attached Alts
-        if (track.id !in excludedTrackIds && (!strictSourceLock || hasPlatformSupport)) {
-            attemptedTrackIds.add(track.id)
-            tryResolveTracks(
-                tracks = listOf(track),
-                preferredQuality = preferredQuality,
-                sources = readySources,
-                switchedPlatform = false,
-                preferredSourceId = preferredSourceId,
-                prunedSourcePlatforms = prunedSourcePlatforms,
-                prunedSourceTracks = prunedSourceTracks,
-                trackMissCounts = trackMissCounts,
-                includeCooling = false,
-                deadlineMs = deadlineMs,
-                strictSourceLock = strictSourceLock,
-                timeoutOrNetworkFailureCount = timeoutOrNetworkFailureCount,
-                explicitResourceMissCount = explicitResourceMissCount,
-                timedOutFallbackHolder = timedOutFallback,
-                platformScriptTimeoutCounts = platformScriptTimeoutCounts
-            )?.let { return@withContext Result.success(it) }
+        fun succeed(resolved: ResolvedStream): Result<ResolvedStream> {
+            recordRouteHintIfVerified(track, resolved)
+            return Result.success(resolved)
         }
 
-        if (allowCrossPlatformFallback && attachedAlts.isNotEmpty() && System.currentTimeMillis() < deadlineMs) {
-            attachedAlts.forEach { attemptedTrackIds.add(it.id) }
-            tryResolveTracks(
-                tracks = attachedAlts,
-                preferredQuality = preferredQuality,
-                sources = readySources,
-                switchedPlatform = true,
-                preferredSourceId = preferredSourceId,
-                prunedSourcePlatforms = prunedSourcePlatforms,
-                prunedSourceTracks = prunedSourceTracks,
-                trackMissCounts = trackMissCounts,
-                includeCooling = false,
-                deadlineMs = deadlineMs,
-                strictSourceLock = strictSourceLock,
-                timeoutOrNetworkFailureCount = timeoutOrNetworkFailureCount,
-                explicitResourceMissCount = explicitResourceMissCount,
-                timedOutFallbackHolder = timedOutFallback,
-                platformScriptTimeoutCounts = platformScriptTimeoutCounts
-            )?.let { return@withContext Result.success(it) }
-        }
-
-        // After ALL healthy non-cooling sources across waves/tiers on original track + attachedAlts
-        // have been given a chance to return a verified PLAYABLE stream, hand off any saved
-        // probe-timed-out URL right away instead of burning 10+ seconds on cross-platform search / Phase B.
-        timedOutFallback.get()?.let { return@withContext Result.success(it) }
-
-        // Weak-network ordering fix: when Phase A failed purely due to timeout/network errors
-        // (zero explicit resource misses), give the original track a calm serial Phase B retry
-        // BEFORE spending remaining budget on cross-platform search.
-        var phaseBPrimaryRetried = false
-        if (!strictSourceLock &&
-            track.id !in excludedTrackIds &&
-            timeoutOrNetworkFailureCount.get() > 0 &&
-            explicitResourceMissCount.get() == 0 &&
-            System.currentTimeMillis() < deadlineMs
-        ) {
-            phaseBPrimaryRetried = true
-            tryResolveTracks(
-                tracks = listOf(track),
-                preferredQuality = preferredQuality,
-                sources = readySources,
-                switchedPlatform = false,
-                preferredSourceId = preferredSourceId,
-                prunedSourcePlatforms = prunedSourcePlatforms,
-                prunedSourceTracks = prunedSourceTracks,
-                trackMissCounts = trackMissCounts,
-                includeCooling = true,
-                deadlineMs = deadlineMs,
-                strictSourceLock = false,
-                timeoutOrNetworkFailureCount = timeoutOrNetworkFailureCount,
-                explicitResourceMissCount = explicitResourceMissCount,
-                timedOutFallbackHolder = timedOutFallback,
-                platformScriptTimeoutCounts = platformScriptTimeoutCounts
-            )?.let { return@withContext Result.success(it) }
-        }
-
-        var dynamicCandidates: List<Track> = emptyList()
-        if (allowCrossPlatformFallback && System.currentTimeMillis() < deadlineMs) {
-            val triedPlatformCodes = (listOf(track) + attachedAlts).map { it.source.code }.toSet()
-            val searchableSupported = readySources
-                .flatMap { it.supportedPlatforms.keys }
-                .map { it.lowercase(Locale.ROOT) }
-                .filter { it in SEARCHABLE_PLATFORM_CODES }
-                .toSet()
-            val remainingPlatformCodes = searchableSupported.filter { it !in triedPlatformCodes }.toSet()
-            val searchPlatformCodes = remainingPlatformCodes.ifEmpty { searchableSupported }
-
-            val searchBudgetMs = minOf(3_500L, (deadlineMs - System.currentTimeMillis()).coerceAtLeast(500L))
-            val dynamicAlts = if (searchPlatformCodes.isNotEmpty()) {
-                withTimeoutOrNull(searchBudgetMs) {
-                    aggregator.findAlternativeTracks(track, searchPlatformCodes)
-                }.orEmpty().filter { cand ->
-                    cand.id !in attemptedTrackIds &&
-                        (allowedPlatformsForStrict == null || cand.source.code.lowercase(Locale.ROOT) in allowedPlatformsForStrict)
+        // Stage 0: Route Memory Fast-Path — replay verified winning (resolvedTrack, sourceId) first
+        if (!strictSourceLock && preferredSourceId == null && System.currentTimeMillis() < deadlineMs) {
+            val hint = routeMemoryStore.get(track.id)
+            if (hint != null) {
+                val hintSource = readySources.firstOrNull { it.id == hint.sourceId }
+                val hintSwitchedPlatform = hint.resolvedTrack.source != track.source
+                val hintPlatformCode = hint.resolvedTrack.source.code.lowercase(Locale.ROOT)
+                val hintPlatKey = sourcePlatformKey(hint.sourceId, hintPlatformCode)
+                val hintTrackKey = sourceTrackKey(hint.sourceId, hint.resolvedTrack.id)
+                if (hintSource != null &&
+                    hintSource.supportedPlatforms.containsKey(hintPlatformCode) &&
+                    hint.resolvedTrack.id !in excludedTrackIds &&
+                    (!hintSwitchedPlatform || allowCrossPlatformFallback) &&
+                    hintPlatKey !in prunedSourcePlatforms &&
+                    !isInCooldown(hintPlatKey) &&
+                    hintTrackKey !in prunedSourceTracks &&
+                    (
+                        hint.resolvedTrack.id == track.id ||
+                            MusicAggregator.isTrackMatch(track, hint.resolvedTrack, maxDurationDiffMs = 12_000L)
+                        )
+                ) {
+                    val fastDeadline = minOf(deadlineMs, System.currentTimeMillis() + ROUTE_HINT_FAST_PATH_BUDGET_MS)
+                    val stage0Timeouts = AtomicInteger(0)
+                    val stage0Misses = AtomicInteger(0)
+                    val fastRes = tryResolveTracks(
+                        tracks = listOf(hint.resolvedTrack),
+                        preferredQuality = preferredQuality,
+                        sources = listOf(hintSource),
+                        switchedPlatform = hintSwitchedPlatform,
+                        preferredSourceId = hint.sourceId,
+                        prunedSourcePlatforms = prunedSourcePlatforms,
+                        prunedSourceTracks = prunedSourceTracks,
+                        trackMissCounts = trackMissCounts,
+                        includeCooling = false,
+                        deadlineMs = fastDeadline,
+                        strictSourceLock = false,
+                        timeoutOrNetworkFailureCount = stage0Timeouts,
+                        explicitResourceMissCount = stage0Misses,
+                        timedOutFallbackHolder = timedOutFallback,
+                        mismatchedFallbackHolder = mismatchedFallback,
+                        platformScriptTimeoutCounts = platformScriptTimeoutCounts
+                    )
+                    if (fastRes != null && !fastRes.isUnverifiedProbeFallback) {
+                        return@withContext succeed(fastRes)
+                    }
+                    val supportedHintQualities = hintSource.supportedPlatforms[hintPlatformCode].orEmpty()
+                    val hintSupports128k = supportedHintQualities.isEmpty() ||
+                        AudioQuality.Q128K.lxType in supportedHintQualities
+                    val hintExhausted = (hintTrackKey in prunedSourceTracks) ||
+                        (
+                            !hintSupports128k &&
+                                stage0Misses.get() > 0 &&
+                                stage0Timeouts.get() == 0 &&
+                                System.currentTimeMillis() + 300L < fastDeadline
+                            )
+                    if (hintExhausted) {
+                        routeMemoryStore.remove(track.id)
+                        prunedSourceTracks.add(hintTrackKey)
+                    } else if (stage0Timeouts.get() > 0) {
+                        timeoutOrNetworkFailureCount.addAndGet(stage0Timeouts.get())
+                    }
                 }
-            } else {
-                emptyList()
             }
-            matchedCrossPlatformCount += dynamicAlts.size
+        }
 
-            if (dynamicAlts.isNotEmpty()) {
-                dynamicCandidates = dynamicAlts.distinctBy { it.source }.take(3)
-                dynamicCandidates.forEach { attemptedTrackIds.add(it.id) }
+        val triedPlatformCodes = (listOf(track) + attachedAlts)
+            .map { it.source.code.lowercase(Locale.ROOT) }
+            .toSet()
+        val searchableSupported = readySources
+            .flatMap { it.supportedPlatforms.keys }
+            .map { it.lowercase(Locale.ROOT) }
+            .filter { it in SEARCHABLE_PLATFORM_CODES }
+            .toSet()
+        val remainingPlatformCodes = searchableSupported.filter { it !in triedPlatformCodes }.toSet()
+
+        val prefetchJob = SupervisorJob(coroutineContext[Job])
+        val prefetchScope = CoroutineScope(coroutineContext + prefetchJob)
+        val prefetchLock = Any()
+        var prefetchedAltsDeferred: Deferred<List<Track>>? = null
+        val hedgedAltTracks = Collections.synchronizedList(mutableListOf<Track>())
+
+        fun getOrStartCrossPlatformPrefetch(): Deferred<List<Track>>? {
+            if (!allowCrossPlatformFallback || strictSourceLock || remainingPlatformCodes.isEmpty()) return null
+            synchronized(prefetchLock) {
+                prefetchedAltsDeferred?.let { return it }
+                val searchBudgetMs = minOf(3_500L, (deadlineMs - System.currentTimeMillis()).coerceAtLeast(500L))
+                val deferred = prefetchScope.async {
+                    withTimeoutOrNull(searchBudgetMs) {
+                        aggregator.findAlternativeTracks(track, remainingPlatformCodes)
+                    }.orEmpty()
+                }
+                prefetchedAltsDeferred = deferred
+                return deferred
+            }
+        }
+
+        fun currentCrossPlatformPrefetch(): Deferred<List<Track>>? =
+            synchronized(prefetchLock) { prefetchedAltsDeferred }
+
+        try {
+            // Stage 1: Healthy (non-cooling) sources — Primary with miss-triggered pre-search & Smart Hedged Relay
+            if (track.id !in excludedTrackIds && (!strictSourceLock || hasPlatformSupport)) {
+                attemptedTrackIds.add(track.id)
+                val primaryPhaseADeadlineMs = computePrimaryPhaseADeadlineMs(
+                    nowMs = System.currentTimeMillis(),
+                    deadlineMs = deadlineMs,
+                    allowCrossPlatformFallback = allowCrossPlatformFallback,
+                    strictSourceLock = strictSourceLock,
+                    crossPlatformReserveMs = crossPlatformReserveMs,
+                    minPrimaryPhaseABudgetMs = minPrimaryPhaseABudgetMs
+                )
+                if (allowCrossPlatformFallback &&
+                    !strictSourceLock &&
+                    hasPlatformSupport &&
+                    System.currentTimeMillis() < deadlineMs
+                ) {
+                    val phaseAStartMs = System.currentTimeMillis()
+                    val phaseABaseMisses = explicitResourceMissCount.get()
+                    val raceWinner = CompletableDeferred<ResolvedStream?>()
+                    val primaryDone = AtomicBoolean(false)
+                    val hedgeStarted = AtomicBoolean(false)
+                    val hedgeDone = AtomicBoolean(false)
+                    val hedgedTrackIds = Collections.newSetFromMap(ConcurrentHashMap<String, Boolean>())
+                    val raceJob = SupervisorJob(coroutineContext[Job])
+                    val raceScope = CoroutineScope(coroutineContext + raceJob)
+
+                    fun completeNullIfBothDone() {
+                        if (primaryDone.get() && (!hedgeStarted.get() || hedgeDone.get()) && !raceWinner.isCompleted) {
+                            raceWinner.complete(null)
+                        }
+                    }
+
+                    raceScope.launch {
+                        try {
+                            val res = tryResolveTracks(
+                                tracks = listOf(track),
+                                preferredQuality = preferredQuality,
+                                sources = readySources,
+                                switchedPlatform = false,
+                                preferredSourceId = preferredSourceId,
+                                prunedSourcePlatforms = prunedSourcePlatforms,
+                                prunedSourceTracks = prunedSourceTracks,
+                                trackMissCounts = trackMissCounts,
+                                includeCooling = false,
+                                deadlineMs = primaryPhaseADeadlineMs,
+                                strictSourceLock = false,
+                                timeoutOrNetworkFailureCount = timeoutOrNetworkFailureCount,
+                                explicitResourceMissCount = explicitResourceMissCount,
+                                timedOutFallbackHolder = timedOutFallback,
+                                mismatchedFallbackHolder = mismatchedFallback,
+                                platformScriptTimeoutCounts = platformScriptTimeoutCounts
+                            )
+                            if (res != null && raceWinner.complete(res)) {
+                                raceJob.cancel()
+                            }
+                        } finally {
+                            primaryDone.set(true)
+                            completeNullIfBothDone()
+                        }
+                    }
+
+                    raceScope.launch {
+                        try {
+                            while (!primaryDone.get() &&
+                                !raceWinner.isCompleted &&
+                                System.currentTimeMillis() < deadlineMs
+                            ) {
+                                val currentMissDelta = explicitResourceMissCount.get() - phaseABaseMisses
+                                if (currentMissDelta >= 1) {
+                                    getOrStartCrossPlatformPrefetch()
+                                }
+                                val elapsedMs = System.currentTimeMillis() - phaseAStartMs
+                                if (elapsedMs >= CROSS_PLATFORM_HEDGE_DELAY_MS &&
+                                    currentMissDelta >= CROSS_PLATFORM_HEDGE_MIN_EXPLICIT_MISSES
+                                ) {
+                                    break
+                                }
+                                delay(50L)
+                            }
+                            if (primaryDone.get() ||
+                                raceWinner.isCompleted ||
+                                System.currentTimeMillis() >= deadlineMs
+                            ) {
+                                return@launch
+                            }
+                            if (!hedgeStarted.compareAndSet(false, true)) return@launch
+                            try {
+                                if (primaryDone.get() || raceWinner.isCompleted) return@launch
+                                val prefetched = getOrStartCrossPlatformPrefetch()?.let { deferred ->
+                                    val waitCapMs = if (attachedAlts.isNotEmpty()) 250L else 3_500L
+                                    val waitMs = minOf(
+                                        waitCapMs,
+                                        (deadlineMs - System.currentTimeMillis()).coerceAtLeast(1L)
+                                    )
+                                    withTimeoutOrNull(waitMs) { deferred.await() }.orEmpty()
+                                }.orEmpty()
+                                if (raceWinner.isCompleted || System.currentTimeMillis() >= deadlineMs) return@launch
+
+                                val prefetchedFiltered = prefetched.filter { cand ->
+                                    cand.id !in excludedTrackIds && cand.id != track.id
+                                }
+                                val hedgeTracks = (attachedAlts + prefetchedFiltered)
+                                    .filter { cand -> cand.id !in excludedTrackIds && cand.id != track.id }
+                                    .distinctBy { it.source }
+                                    .take(3)
+                                if (hedgeTracks.isEmpty()) return@launch
+
+                                hedgeTracks.forEach { alt ->
+                                    hedgedTrackIds.add(alt.id)
+                                    hedgedAltTracks.add(alt)
+                                }
+                                val hedgeRes = tryResolveTracks(
+                                    tracks = hedgeTracks,
+                                    preferredQuality = preferredQuality,
+                                    sources = readySources,
+                                    switchedPlatform = true,
+                                    preferredSourceId = preferredSourceId,
+                                    prunedSourcePlatforms = prunedSourcePlatforms,
+                                    prunedSourceTracks = prunedSourceTracks,
+                                    trackMissCounts = trackMissCounts,
+                                    includeCooling = false,
+                                    deadlineMs = deadlineMs,
+                                    strictSourceLock = false,
+                                    timeoutOrNetworkFailureCount = timeoutOrNetworkFailureCount,
+                                    explicitResourceMissCount = explicitResourceMissCount,
+                                    timedOutFallbackHolder = timedOutFallback,
+                                    mismatchedFallbackHolder = mismatchedFallback,
+                                    platformScriptTimeoutCounts = platformScriptTimeoutCounts
+                                )
+                                if (hedgeRes != null && raceWinner.complete(hedgeRes)) {
+                                    raceJob.cancel()
+                                }
+                            } finally {
+                                hedgeDone.set(true)
+                                completeNullIfBothDone()
+                            }
+                        } catch (ce: CancellationException) {
+                            throw ce
+                        } catch (t: Throwable) {
+                            loggerWarn("Cross-platform smart hedge error: ${t.message}")
+                        }
+                    }
+
+                    val won = try {
+                        raceWinner.await()
+                    } finally {
+                        raceJob.cancel()
+                    }
+                    if (won != null) {
+                        return@withContext succeed(won)
+                    }
+                    attemptedTrackIds.addAll(hedgedTrackIds)
+                } else {
+                    tryResolveTracks(
+                        tracks = listOf(track),
+                        preferredQuality = preferredQuality,
+                        sources = readySources,
+                        switchedPlatform = false,
+                        preferredSourceId = preferredSourceId,
+                        prunedSourcePlatforms = prunedSourcePlatforms,
+                        prunedSourceTracks = prunedSourceTracks,
+                        trackMissCounts = trackMissCounts,
+                        includeCooling = false,
+                        deadlineMs = primaryPhaseADeadlineMs,
+                        strictSourceLock = strictSourceLock,
+                        timeoutOrNetworkFailureCount = timeoutOrNetworkFailureCount,
+                        explicitResourceMissCount = explicitResourceMissCount,
+                        timedOutFallbackHolder = timedOutFallback,
+                        mismatchedFallbackHolder = mismatchedFallback,
+                        platformScriptTimeoutCounts = platformScriptTimeoutCounts
+                    )?.let { return@withContext succeed(it) }
+                }
+            }
+
+            val remainingAttachedAlts = attachedAlts.filter { it.id !in attemptedTrackIds }
+            if (allowCrossPlatformFallback &&
+                remainingAttachedAlts.isNotEmpty() &&
+                System.currentTimeMillis() < deadlineMs
+            ) {
+                remainingAttachedAlts.forEach { attemptedTrackIds.add(it.id) }
                 tryResolveTracks(
-                    tracks = dynamicCandidates,
+                    tracks = remainingAttachedAlts,
                     preferredQuality = preferredQuality,
                     sources = readySources,
                     switchedPlatform = true,
@@ -1550,15 +1830,27 @@ class UserApiManager private constructor(
                     timeoutOrNetworkFailureCount = timeoutOrNetworkFailureCount,
                     explicitResourceMissCount = explicitResourceMissCount,
                     timedOutFallbackHolder = timedOutFallback,
+                    mismatchedFallbackHolder = mismatchedFallback,
                     platformScriptTimeoutCounts = platformScriptTimeoutCounts
-                )?.let { return@withContext Result.success(it) }
+                )?.let { return@withContext succeed(it) }
             }
-        }
 
-        // Phase B: Cooling sources fallback ONLY after healthy primary & cross-platform alternates are exhausted
-        // (Skipped when strictSourceLock == true because Phase A already bypassed cooldown for targetSource.)
-        if (!strictSourceLock && System.currentTimeMillis() < deadlineMs) {
-            if (!phaseBPrimaryRetried && track.id !in excludedTrackIds) {
+            // After ALL healthy non-cooling sources across waves/tiers on original track + attachedAlts
+            // have been given a chance to return a verified PLAYABLE stream, hand off any saved
+            // probe-timed-out URL right away instead of burning 10+ seconds on cross-platform search / Phase B.
+            timedOutFallback.get()?.let { return@withContext succeed(it) }
+
+            // Weak-network ordering fix: when Phase A failed purely due to timeout/network errors
+            // (zero explicit resource misses), give the original track a calm serial Phase B retry
+            // BEFORE spending remaining budget on cross-platform search.
+            var phaseBPrimaryRetried = false
+            if (!strictSourceLock &&
+                track.id !in excludedTrackIds &&
+                timeoutOrNetworkFailureCount.get() > 0 &&
+                explicitResourceMissCount.get() == 0 &&
+                System.currentTimeMillis() < deadlineMs
+            ) {
+                phaseBPrimaryRetried = true
                 tryResolveTracks(
                     tracks = listOf(track),
                     preferredQuality = preferredQuality,
@@ -1574,52 +1866,146 @@ class UserApiManager private constructor(
                     timeoutOrNetworkFailureCount = timeoutOrNetworkFailureCount,
                     explicitResourceMissCount = explicitResourceMissCount,
                     timedOutFallbackHolder = timedOutFallback,
+                    mismatchedFallbackHolder = mismatchedFallback,
                     platformScriptTimeoutCounts = platformScriptTimeoutCounts
-                )?.let { return@withContext Result.success(it) }
+                )?.let { return@withContext succeed(it) }
             }
-            val allAlts = (attachedAlts + dynamicCandidates).distinctBy { it.id }
-            if (allowCrossPlatformFallback && allAlts.isNotEmpty() && System.currentTimeMillis() < deadlineMs) {
-                tryResolveTracks(
-                    tracks = allAlts,
-                    preferredQuality = preferredQuality,
-                    sources = readySources,
-                    switchedPlatform = true,
-                    preferredSourceId = preferredSourceId,
-                    prunedSourcePlatforms = prunedSourcePlatforms,
-                    prunedSourceTracks = prunedSourceTracks,
-                    trackMissCounts = trackMissCounts,
-                    includeCooling = true,
-                    deadlineMs = deadlineMs,
-                    strictSourceLock = false,
-                    timeoutOrNetworkFailureCount = timeoutOrNetworkFailureCount,
-                    explicitResourceMissCount = explicitResourceMissCount,
-                    timedOutFallbackHolder = timedOutFallback,
-                    platformScriptTimeoutCounts = platformScriptTimeoutCounts
-                )?.let { return@withContext Result.success(it) }
-            }
-        }
 
-        timedOutFallback.get()?.let { return@withContext Result.success(it) }
+            var dynamicCandidates: List<Track> = emptyList()
+            if (allowCrossPlatformFallback && System.currentTimeMillis() < deadlineMs) {
+                val searchPlatformCodes = remainingPlatformCodes.ifEmpty { searchableSupported }
+                val searchBudgetMs = minOf(3_500L, (deadlineMs - System.currentTimeMillis()).coerceAtLeast(500L))
+                val existingPrefetch = currentCrossPlatformPrefetch()
+                val rawDynamicAlts = when {
+                    existingPrefetch != null -> {
+                        withTimeoutOrNull(searchBudgetMs) { existingPrefetch.await() }.orEmpty()
+                    }
+                    searchPlatformCodes.isNotEmpty() -> {
+                        withTimeoutOrNull(searchBudgetMs) {
+                            aggregator.findAlternativeTracks(track, searchPlatformCodes)
+                        }.orEmpty()
+                    }
+                    else -> emptyList()
+                }
+                val validDynamicAlts = rawDynamicAlts.filter { cand ->
+                    cand.id !in excludedTrackIds &&
+                        cand.id != track.id &&
+                        (allowedPlatformsForStrict == null || cand.source.code.lowercase(Locale.ROOT) in allowedPlatformsForStrict)
+                }
+                matchedCrossPlatformCount += validDynamicAlts.count { alt ->
+                    attachedAlts.none { it.id == alt.id }
+                }
 
-        if (strictSourceLock && targetSource != null) {
-            val msg = if (!hasPlatformSupport && matchedCrossPlatformCount == 0) {
-                "「${targetSource.name}」暂不支持${track.source.displayName}，且未匹配到其他可播平台，可点自动换源重试"
-            } else {
-                "「${targetSource.name}」暂不支持或无法解析《${track.title}》，可点自动换源重试"
+                val untriedDynamicAlts = validDynamicAlts.filter { it.id !in attemptedTrackIds }
+                if (untriedDynamicAlts.isNotEmpty()) {
+                    dynamicCandidates = untriedDynamicAlts.distinctBy { it.source }.take(3)
+                    dynamicCandidates.forEach { attemptedTrackIds.add(it.id) }
+                    tryResolveTracks(
+                        tracks = dynamicCandidates,
+                        preferredQuality = preferredQuality,
+                        sources = readySources,
+                        switchedPlatform = true,
+                        preferredSourceId = preferredSourceId,
+                        prunedSourcePlatforms = prunedSourcePlatforms,
+                        prunedSourceTracks = prunedSourceTracks,
+                        trackMissCounts = trackMissCounts,
+                        includeCooling = false,
+                        deadlineMs = deadlineMs,
+                        strictSourceLock = strictSourceLock,
+                        timeoutOrNetworkFailureCount = timeoutOrNetworkFailureCount,
+                        explicitResourceMissCount = explicitResourceMissCount,
+                        timedOutFallbackHolder = timedOutFallback,
+                        mismatchedFallbackHolder = mismatchedFallback,
+                        platformScriptTimeoutCounts = platformScriptTimeoutCounts
+                    )?.let { return@withContext succeed(it) }
+                }
             }
-            return@withContext Result.failure(IllegalStateException(msg))
+
+            // Phase B: Cooling sources fallback ONLY after healthy primary & cross-platform alternates are exhausted
+            // (Skipped when strictSourceLock == true because Phase A already bypassed cooldown for targetSource.)
+            if (!strictSourceLock && System.currentTimeMillis() < deadlineMs) {
+                if (!phaseBPrimaryRetried && track.id !in excludedTrackIds) {
+                    tryResolveTracks(
+                        tracks = listOf(track),
+                        preferredQuality = preferredQuality,
+                        sources = readySources,
+                        switchedPlatform = false,
+                        preferredSourceId = preferredSourceId,
+                        prunedSourcePlatforms = prunedSourcePlatforms,
+                        prunedSourceTracks = prunedSourceTracks,
+                        trackMissCounts = trackMissCounts,
+                        includeCooling = true,
+                        deadlineMs = deadlineMs,
+                        strictSourceLock = false,
+                        timeoutOrNetworkFailureCount = timeoutOrNetworkFailureCount,
+                        explicitResourceMissCount = explicitResourceMissCount,
+                        timedOutFallbackHolder = timedOutFallback,
+                        mismatchedFallbackHolder = mismatchedFallback,
+                        platformScriptTimeoutCounts = platformScriptTimeoutCounts
+                    )?.let { return@withContext succeed(it) }
+                }
+                val hedgedSnapshot = synchronized(hedgedAltTracks) { hedgedAltTracks.toList() }
+                val allAlts = (attachedAlts + hedgedSnapshot + dynamicCandidates).distinctBy { it.id }
+                if (allowCrossPlatformFallback && allAlts.isNotEmpty() && System.currentTimeMillis() < deadlineMs) {
+                    tryResolveTracks(
+                        tracks = allAlts,
+                        preferredQuality = preferredQuality,
+                        sources = readySources,
+                        switchedPlatform = true,
+                        preferredSourceId = preferredSourceId,
+                        prunedSourcePlatforms = prunedSourcePlatforms,
+                        prunedSourceTracks = prunedSourceTracks,
+                        trackMissCounts = trackMissCounts,
+                        includeCooling = true,
+                        deadlineMs = deadlineMs,
+                        strictSourceLock = false,
+                        timeoutOrNetworkFailureCount = timeoutOrNetworkFailureCount,
+                        explicitResourceMissCount = explicitResourceMissCount,
+                        timedOutFallbackHolder = timedOutFallback,
+                        mismatchedFallbackHolder = mismatchedFallback,
+                        platformScriptTimeoutCounts = platformScriptTimeoutCounts
+                    )?.let { return@withContext succeed(it) }
+                }
+            }
+
+            timedOutFallback.get()?.let { return@withContext succeed(it) }
+            mismatchedFallback.get()?.let { return@withContext succeed(it) }
+
+            if (strictSourceLock && targetSource != null) {
+                val msg = if (!hasPlatformSupport && matchedCrossPlatformCount == 0) {
+                    "「${targetSource.name}」暂不支持${track.source.displayName}，且未匹配到其他可播平台，可点自动换源重试"
+                } else {
+                    "「${targetSource.name}」暂不支持或无法解析《${track.title}》，可点自动换源重试"
+                }
+                return@withContext Result.failure(IllegalStateException(msg))
+            }
+            if (!hasPlatformSupport && matchedCrossPlatformCount == 0) {
+                return@withContext Result.failure(
+                    buildUnsupportedPlatformFailure(track, allowCrossPlatformFallback = allowCrossPlatformFallback)
+                )
+            }
+            if (timeoutOrNetworkFailureCount.get() > 0 && explicitResourceMissCount.get() == 0) {
+                return@withContext Result.failure(
+                    WeakNetworkResolveException("网络信号较弱，解析《${track.title}》超时，点击播放重试")
+                )
+            }
+            Result.failure(IllegalStateException("所有音源与平台均无法获取《${track.title}》的可用音频流"))
+        } finally {
+            prefetchJob.cancel()
         }
-        if (!hasPlatformSupport && matchedCrossPlatformCount == 0) {
-            return@withContext Result.failure(
-                buildUnsupportedPlatformFailure(track, allowCrossPlatformFallback = allowCrossPlatformFallback)
+    }
+
+    private fun recordRouteHintIfVerified(originalTrack: Track, resolved: ResolvedStream) {
+        if (!resolved.isUnverifiedProbeFallback &&
+            originalTrack.id.isNotBlank() &&
+            resolved.sourceId.isNotBlank()
+        ) {
+            routeMemoryStore.record(
+                trackId = originalTrack.id,
+                sourceId = resolved.sourceId,
+                resolvedTrack = resolved.resolvedTrack
             )
         }
-        if (timeoutOrNetworkFailureCount.get() > 0 && explicitResourceMissCount.get() == 0) {
-            return@withContext Result.failure(
-                WeakNetworkResolveException("网络信号较弱，解析《${track.title}》超时，点击播放重试")
-            )
-        }
-        Result.failure(IllegalStateException("所有音源与平台均无法获取《${track.title}》的可用音频流"))
     }
 
     private suspend fun tryResolveTracks(
@@ -1637,6 +2023,7 @@ class UserApiManager private constructor(
         timeoutOrNetworkFailureCount: AtomicInteger? = null,
         explicitResourceMissCount: AtomicInteger? = null,
         timedOutFallbackHolder: AtomicReference<ResolvedStream?>? = null,
+        mismatchedFallbackHolder: AtomicReference<ResolvedStream?>? = null,
         platformScriptTimeoutCounts: ConcurrentHashMap<String, AtomicInteger>? = null
     ): ResolvedStream? = raceCoordinator.tryResolveTracks(
         tracks = tracks,
@@ -1653,11 +2040,22 @@ class UserApiManager private constructor(
         timeoutOrNetworkFailureCount = timeoutOrNetworkFailureCount,
         explicitResourceMissCount = explicitResourceMissCount,
         timedOutFallbackHolder = timedOutFallbackHolder,
+        mismatchedFallbackHolder = mismatchedFallbackHolder,
         platformScriptTimeoutCounts = platformScriptTimeoutCounts
     )
 
     private suspend fun probePlayableAudioUrl(url: String, expectedDurationMs: Long = 0L): StreamProbeVerdict =
         probePlayableAudioUrlWithClient(probeClient, url, expectedDurationMs)
+
+    private suspend fun probePlayableAudioUrl(url: String, track: Track): StreamProbeVerdict =
+        probePlayableAudioUrlWithClient(
+            client = probeClient,
+            url = url,
+            expectedDurationMs = track.durationMs,
+            expectedTitle = track.title,
+            expectedArtist = track.artist,
+            onWarn = loggerWarn
+        )
 
     private suspend fun verifyPlayableAudioUrl(url: String, expectedDurationMs: Long = 0L): Boolean =
         verifyPlayableAudioUrlWithClient(probeClient, url, expectedDurationMs)
@@ -1780,7 +2178,8 @@ internal class SourceRaceCoordinator(
     private val nowMs: () -> Long = System::currentTimeMillis,
     private val phaseBScriptUrlTimeoutMs: Long = UserApiManager.PHASE_B_SCRIPT_URL_TIMEOUT_MS,
     private val markTimeoutCooldown: (sourceId: String, platformCode: String) -> Unit = markCooldown,
-    private val probeStreamUrl: (suspend (String, Long) -> UserApiManager.StreamProbeVerdict)? = null
+    private val probeStreamUrl: (suspend (String, Long) -> UserApiManager.StreamProbeVerdict)? = null,
+    private val probeStreamUrlForTrack: (suspend (String, Track) -> UserApiManager.StreamProbeVerdict)? = null
 ) {
     constructor(
         isMeteredNetwork: () -> Boolean,
@@ -1815,12 +2214,14 @@ internal class SourceRaceCoordinator(
         nowMs = nowMs,
         phaseBScriptUrlTimeoutMs = phaseBScriptUrlTimeoutMs,
         markTimeoutCooldown = markTimeoutCooldown,
-        probeStreamUrl = probeStreamUrl
+        probeStreamUrl = probeStreamUrl,
+        probeStreamUrlForTrack = null
     )
 
-    private suspend fun probeUrl(url: String, expectedDurationMs: Long): UserApiManager.StreamProbeVerdict =
-        probeStreamUrl?.invoke(url, expectedDurationMs)
-            ?: if (verifyStreamUrl(url, expectedDurationMs)) {
+    private suspend fun probeUrl(url: String, track: Track): UserApiManager.StreamProbeVerdict =
+        probeStreamUrlForTrack?.invoke(url, track)
+            ?: probeStreamUrl?.invoke(url, track.durationMs)
+            ?: if (verifyStreamUrl(url, track.durationMs)) {
                 UserApiManager.StreamProbeVerdict.PLAYABLE
             } else {
                 UserApiManager.StreamProbeVerdict.REJECTED
@@ -1851,13 +2252,22 @@ internal class SourceRaceCoordinator(
         timeoutOrNetworkFailureCount: AtomicInteger? = null,
         explicitResourceMissCount: AtomicInteger? = null,
         timedOutFallbackHolder: AtomicReference<ResolvedStream?>? = null,
+        mismatchedFallbackHolder: AtomicReference<ResolvedStream?>? = null,
         platformScriptTimeoutCounts: ConcurrentHashMap<String, AtomicInteger>? = null
     ): ResolvedStream? {
         val qualityChain = AudioQuality.fallbackChain(preferredQuality)
         val effectiveTimeouts = timeoutOrNetworkFailureCount ?: AtomicInteger(0)
         val effectiveFallbackHolder = timedOutFallbackHolder ?: AtomicReference<ResolvedStream?>(null)
         val ownsFallbackHolder = timedOutFallbackHolder == null
+        val effectiveMismatchedHolder = mismatchedFallbackHolder ?: AtomicReference<ResolvedStream?>(null)
+        val ownsMismatchedHolder = mismatchedFallbackHolder == null
         val effectivePlatformTimeouts = platformScriptTimeoutCounts ?: ConcurrentHashMap()
+
+        fun resolveOwnedFallback(): ResolvedStream? {
+            val timedOut = if (ownsFallbackHolder) effectiveFallbackHolder.get() else null
+            val mismatched = if (ownsMismatchedHolder) effectiveMismatchedHolder.get() else null
+            return timedOut ?: mismatched
+        }
 
         if (strictSourceLock) {
             val preferredSources = if (!preferredSourceId.isNullOrBlank()) {
@@ -1868,7 +2278,7 @@ internal class SourceRaceCoordinator(
             if (preferredSources.isEmpty() || includeCooling) return null
             var hitTimeout = false
             for (quality in qualityChain) {
-                if (nowMs() >= deadlineMs) return if (ownsFallbackHolder) effectiveFallbackHolder.get() else null
+                if (nowMs() >= deadlineMs) return resolveOwnedFallback()
                 val candidates = buildTierCandidates(
                     tracks = tracks,
                     quality = quality,
@@ -1893,6 +2303,7 @@ internal class SourceRaceCoordinator(
                     timeoutOrNetworkFailureCount = effectiveTimeouts,
                     explicitResourceMissCount = explicitResourceMissCount,
                     timedOutFallbackHolder = effectiveFallbackHolder,
+                    mismatchedFallbackHolder = effectiveMismatchedHolder,
                     qualityChain = qualityChain,
                     includeCooling = false,
                     platformScriptTimeoutCounts = effectivePlatformTimeouts,
@@ -1932,13 +2343,14 @@ internal class SourceRaceCoordinator(
                         timeoutOrNetworkFailureCount = effectiveTimeouts,
                         explicitResourceMissCount = explicitResourceMissCount,
                         timedOutFallbackHolder = effectiveFallbackHolder,
+                        mismatchedFallbackHolder = effectiveMismatchedHolder,
                         qualityChain = qualityChain,
                         includeCooling = true,
                         platformScriptTimeoutCounts = effectivePlatformTimeouts
                     )?.let { return it }
                 }
             }
-            return if (ownsFallbackHolder) effectiveFallbackHolder.get() else null
+            return resolveOwnedFallback()
         }
 
         // When user explicitly selected a source, honor it across its full downward quality chain first
@@ -1949,7 +2361,7 @@ internal class SourceRaceCoordinator(
             if (preferredSources.isNotEmpty()) {
                 if (!includeCooling) {
                     for (quality in qualityChain) {
-                        if (nowMs() >= deadlineMs) return if (ownsFallbackHolder) effectiveFallbackHolder.get() else null
+                        if (nowMs() >= deadlineMs) return resolveOwnedFallback()
                         val candidates = buildTierCandidates(
                             tracks = tracks,
                             quality = quality,
@@ -1974,6 +2386,7 @@ internal class SourceRaceCoordinator(
                             timeoutOrNetworkFailureCount = effectiveTimeouts,
                             explicitResourceMissCount = explicitResourceMissCount,
                             timedOutFallbackHolder = effectiveFallbackHolder,
+                            mismatchedFallbackHolder = effectiveMismatchedHolder,
                             qualityChain = qualityChain,
                             includeCooling = false,
                             platformScriptTimeoutCounts = effectivePlatformTimeouts,
@@ -1998,10 +2411,11 @@ internal class SourceRaceCoordinator(
                         timeoutOrNetworkFailureCount = effectiveTimeouts,
                         explicitResourceMissCount = explicitResourceMissCount,
                         timedOutFallbackHolder = effectiveFallbackHolder,
+                        mismatchedFallbackHolder = effectiveMismatchedHolder,
                         platformScriptTimeoutCounts = effectivePlatformTimeouts
                     )?.let { return it }
                 }
-                if (otherSources.isEmpty()) return if (ownsFallbackHolder) effectiveFallbackHolder.get() else null
+                if (otherSources.isEmpty()) return resolveOwnedFallback()
                 tryResolveQualityTiersOrdered(
                     tracks = tracks,
                     qualityChain = qualityChain,
@@ -2016,9 +2430,10 @@ internal class SourceRaceCoordinator(
                     timeoutOrNetworkFailureCount = effectiveTimeouts,
                     explicitResourceMissCount = explicitResourceMissCount,
                     timedOutFallbackHolder = effectiveFallbackHolder,
+                    mismatchedFallbackHolder = effectiveMismatchedHolder,
                     platformScriptTimeoutCounts = effectivePlatformTimeouts
                 )?.let { return it }
-                return if (ownsFallbackHolder) effectiveFallbackHolder.get() else null
+                return resolveOwnedFallback()
             }
         }
 
@@ -2036,9 +2451,10 @@ internal class SourceRaceCoordinator(
             timeoutOrNetworkFailureCount = effectiveTimeouts,
             explicitResourceMissCount = explicitResourceMissCount,
             timedOutFallbackHolder = effectiveFallbackHolder,
+            mismatchedFallbackHolder = effectiveMismatchedHolder,
             platformScriptTimeoutCounts = effectivePlatformTimeouts
         )?.let { return it }
-        return if (ownsFallbackHolder) effectiveFallbackHolder.get() else null
+        return resolveOwnedFallback()
     }
 
     suspend fun tryResolveQualityTiersOrdered(
@@ -2055,14 +2471,23 @@ internal class SourceRaceCoordinator(
         timeoutOrNetworkFailureCount: AtomicInteger? = null,
         explicitResourceMissCount: AtomicInteger? = null,
         timedOutFallbackHolder: AtomicReference<ResolvedStream?>? = null,
+        mismatchedFallbackHolder: AtomicReference<ResolvedStream?>? = null,
         platformScriptTimeoutCounts: ConcurrentHashMap<String, AtomicInteger>? = null
     ): ResolvedStream? {
         val effectiveFallbackHolder = timedOutFallbackHolder ?: AtomicReference<ResolvedStream?>(null)
         val ownsFallbackHolder = timedOutFallbackHolder == null
+        val effectiveMismatchedHolder = mismatchedFallbackHolder ?: AtomicReference<ResolvedStream?>(null)
+        val ownsMismatchedHolder = mismatchedFallbackHolder == null
         val effectivePlatformTimeouts = platformScriptTimeoutCounts ?: ConcurrentHashMap()
 
+        fun resolveOwnedFallback(): ResolvedStream? {
+            val timedOut = if (ownsFallbackHolder) effectiveFallbackHolder.get() else null
+            val mismatched = if (ownsMismatchedHolder) effectiveMismatchedHolder.get() else null
+            return timedOut ?: mismatched
+        }
+
         for (quality in qualityChain) {
-            if (nowMs() >= deadlineMs) return if (ownsFallbackHolder) effectiveFallbackHolder.get() else null
+            if (nowMs() >= deadlineMs) return resolveOwnedFallback()
             val candidates = buildTierCandidates(
                 tracks = tracks,
                 quality = quality,
@@ -2090,10 +2515,11 @@ internal class SourceRaceCoordinator(
                 timeoutOrNetworkFailureCount = timeoutOrNetworkFailureCount,
                 explicitResourceMissCount = explicitResourceMissCount,
                 timedOutFallbackHolder = effectiveFallbackHolder,
+                mismatchedFallbackHolder = effectiveMismatchedHolder,
                 platformScriptTimeoutCounts = effectivePlatformTimeouts
             )?.let { return it }
         }
-        return if (ownsFallbackHolder) effectiveFallbackHolder.get() else null
+        return resolveOwnedFallback()
     }
 
     private fun buildTierCandidates(
@@ -2151,6 +2577,7 @@ internal class SourceRaceCoordinator(
         timeoutOrNetworkFailureCount: AtomicInteger? = null,
         explicitResourceMissCount: AtomicInteger? = null,
         timedOutFallbackHolder: AtomicReference<ResolvedStream?>? = null,
+        mismatchedFallbackHolder: AtomicReference<ResolvedStream?>? = null,
         platformScriptTimeoutCounts: ConcurrentHashMap<String, AtomicInteger>? = null
     ): ResolvedStream? {
         val maxConcurrency = when {
@@ -2170,6 +2597,7 @@ internal class SourceRaceCoordinator(
             timeoutOrNetworkFailureCount = timeoutOrNetworkFailureCount,
             explicitResourceMissCount = explicitResourceMissCount,
             timedOutFallbackHolder = timedOutFallbackHolder,
+            mismatchedFallbackHolder = mismatchedFallbackHolder,
             maxConcurrency = maxConcurrency,
             qualityChain = qualityChain,
             includeCooling = includeCooling,
@@ -2189,6 +2617,7 @@ internal class SourceRaceCoordinator(
         timeoutOrNetworkFailureCount: AtomicInteger? = null,
         explicitResourceMissCount: AtomicInteger? = null,
         timedOutFallbackHolder: AtomicReference<ResolvedStream?>? = null,
+        mismatchedFallbackHolder: AtomicReference<ResolvedStream?>? = null,
         maxConcurrency: Int = candidates.size.coerceAtLeast(1),
         qualityChain: List<AudioQuality> = emptyList(),
         includeCooling: Boolean = false,
@@ -2203,6 +2632,7 @@ internal class SourceRaceCoordinator(
         val semaphore = Semaphore(effectiveConcurrency)
         val winner = CompletableDeferred<ResolvedStream?>()
         val localTimedOutFallback = AtomicReference<ResolvedStream?>(null)
+        val localMismatchedFallback = AtomicReference<ResolvedStream?>(null)
         val inFlight = AtomicInteger(0)
         val feedFinished = AtomicBoolean(false)
         val effectiveTimeoutCounts = platformScriptTimeoutCounts ?: ConcurrentHashMap()
@@ -2233,7 +2663,7 @@ internal class SourceRaceCoordinator(
                             val res = fetchStreamUrl(candidate, reqBudget)
                             if (res.isSuccess) {
                                 val url = res.getOrThrow()
-                                when (probeUrl(url, candidate.track.durationMs)) {
+                                when (probeUrl(url, candidate.track)) {
                                     UserApiManager.StreamProbeVerdict.PLAYABLE -> {
                                         val elapsed = (nowMs() - startMs).coerceAtLeast(1L)
                                         clearCooldown(platKey)
@@ -2281,9 +2711,35 @@ internal class SourceRaceCoordinator(
                                             localTimedOutFallback.compareAndSet(null, fallback)
                                         }
                                     }
+                                    UserApiManager.StreamProbeVerdict.SUSPECTED_MISMATCH -> {
+                                        logWarn(
+                                            "Stream probe detected severe duration mismatch for ${candidate.source.name} ($platformCode/${candidate.quality.lxType}); demoting to lowest-priority fallback"
+                                        )
+                                        explicitResourceMissCount?.incrementAndGet()
+                                        trackMissCounts.computeIfAbsent(trackKey) { AtomicInteger(0) }.incrementAndGet()
+                                        if (candidate.quality == AudioQuality.Q128K) {
+                                            prunedSourceTracks.add(trackKey)
+                                        }
+                                        val fallback = ResolvedStream(
+                                            url = url,
+                                            quality = candidate.quality,
+                                            resolvedTrack = candidate.track,
+                                            sourceId = candidate.source.id,
+                                            providerName = candidate.source.name,
+                                            switchedPlatform = candidate.switchedPlatform,
+                                            switchedSource = candidateSwitchedSource,
+                                            sourceRevision = UserApiManager.computeSourceRevision(candidate.source),
+                                            isUnverifiedProbeFallback = true
+                                        )
+                                        if (mismatchedFallbackHolder != null) {
+                                            mismatchedFallbackHolder.compareAndSet(null, fallback)
+                                        } else {
+                                            localMismatchedFallback.compareAndSet(null, fallback)
+                                        }
+                                    }
                                     UserApiManager.StreamProbeVerdict.REJECTED -> {
                                         logWarn(
-                                            "Stream probe rejected dead/invalid URL from ${candidate.source.name} ($platformCode/${candidate.quality.lxType})"
+                                            "Stream probe rejected dead/invalid/wrong-track URL from ${candidate.source.name} ($platformCode/${candidate.quality.lxType})"
                                         )
                                         explicitResourceMissCount?.incrementAndGet()
                                         trackMissCounts.computeIfAbsent(trackKey) { AtomicInteger(0) }.incrementAndGet()
@@ -2382,10 +2838,10 @@ internal class SourceRaceCoordinator(
             val directWinner = withTimeoutOrNull(raceTimeoutMs) {
                 winner.await()
             }
-            if (timedOutFallbackHolder != null) {
+            if (timedOutFallbackHolder != null || mismatchedFallbackHolder != null) {
                 directWinner
             } else {
-                directWinner ?: localTimedOutFallback.get()
+                directWinner ?: localTimedOutFallback.get() ?: localMismatchedFallback.get()
             }
         } finally {
             raceJob.cancel()

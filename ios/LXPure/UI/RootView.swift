@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 
 private enum BottomTab: Int, CaseIterable, Identifiable {
     case library
@@ -49,6 +50,7 @@ struct RootView: View {
     @EnvironmentObject private var appUpdateManager: AppUpdateManager
 
     @Environment(\.colorScheme) private var systemColorScheme
+    @Environment(\.scenePhase) private var scenePhase
     @Environment(\.openURL) private var openURL
 
     @State private var activeTab: BottomTab = .library
@@ -57,12 +59,25 @@ struct RootView: View {
     @StateObject private var discoverState = DiscoverState()
     @State private var isPlayerExpanded = false
     @State private var showListeningReport = false
+    @State private var showAppIconPicker = false
+    @State private var listeningIconSummary = ListeningIconSummary()
+    @State private var dynamicIconStatus = DynamicIconEvaluator.evaluate(
+        summary: ListeningIconSummary(),
+        mode: .auto,
+        frostDormancyEnabled: true,
+        manualTier: .default
+    )
     @State private var showQueueSheet = false
     @State private var actionSheetTrack: Track?
     @State private var addToPlaylistTrack: Track?
     @State private var pendingAddToPlaylistTrack: Track?
     @State private var playerAddToPlaylistTrack: Track?
     @State private var isImportingPlaylist = false
+    @State private var isProcessingPlaylistBackup = false
+    @State private var showFullBackupExporter = false
+    @State private var fullBackupExportDocument: ExportTextFileDocument?
+    @State private var fullBackupExportFilename = PlaylistBackupCodec.defaultFullBackupFileName()
+    @State private var showBackupFileImporter = false
     @State private var downloadedBytes: Int64 = 0
     @State private var cacheBytes: Int64 = 0
     @State private var shareFileItem: ShareFileItem?
@@ -74,7 +89,7 @@ struct RootView: View {
     @State private var toastDismissTask: Task<Void, Never>?
 
     private var hasBlockingModalForUpdateSheet: Bool {
-        isPlayerExpanded || showListeningReport || showQueueSheet || actionSheetTrack != nil || addToPlaylistTrack != nil || playerAddToPlaylistTrack != nil
+        isPlayerExpanded || showListeningReport || showAppIconPicker || showQueueSheet || showFullBackupExporter || showBackupFileImporter || actionSheetTrack != nil || addToPlaylistTrack != nil || playerAddToPlaylistTrack != nil
     }
 
     private var isUpdateSheetPresented: Bool {
@@ -299,6 +314,37 @@ struct RootView: View {
                     .animation(.easeInOut(duration: 0.22), value: activeToast?.id)
                     .environment(\.lxPalette, effectivePalette)
                 }
+
+            PlaylistBackupTransferHost(
+                showExporter: $showFullBackupExporter,
+                exportDocument: $fullBackupExportDocument,
+                exportFilename: fullBackupExportFilename,
+                showImporter: $showBackupFileImporter,
+                onExportCompleted: { result in
+                    switch result {
+                    case .success:
+                        showToast("已导出歌单备份文件")
+                    case .failure(let err):
+                        let nsErr = err as NSError
+                        let isCancel = (nsErr.domain == NSCocoaErrorDomain && nsErr.code == NSUserCancelledError)
+                        if !isCancel {
+                            showToast("导出备份失败：\(err.localizedDescription)")
+                        }
+                    }
+                },
+                onImportUrlSelected: { result in
+                    switch result {
+                    case .success(let url):
+                        importPlaylistBackupFromFile(url)
+                    case .failure(let err):
+                        let nsErr = err as NSError
+                        let isCancel = (nsErr.domain == NSCocoaErrorDomain && nsErr.code == NSUserCancelledError)
+                        if !isCancel {
+                            showToast("文件选择失败：\(err.localizedDescription)")
+                        }
+                    }
+                }
+            )
         }
         .sheet(isPresented: Binding(
             get: { showQueueSheet && !isPlayerExpanded },
@@ -375,6 +421,97 @@ struct RootView: View {
         }
         .task {
             appUpdateManager.checkOnStartupOnce()
+        }
+        .task(id: "\(libraryStore.listeningEventsVersion)|\(settingsStore.settings.dynamicIconMode.rawValue)|\(settingsStore.settings.dynamicIconFrostDormancy)|\(settingsStore.settings.manualIconTier.rawValue)|\(scenePhase == .active)") {
+            guard scenePhase == .active else { return }
+            let summary = await libraryStore.loadListeningIconSummaryAsync()
+            let curSettings = settingsStore.settings
+            let evaluated = DynamicIconEvaluator.evaluate(
+                summary: summary,
+                mode: curSettings.dynamicIconMode,
+                frostDormancyEnabled: curSettings.dynamicIconFrostDormancy,
+                manualTier: curSettings.manualIconTier
+            )
+            listeningIconSummary = summary
+            dynamicIconStatus = evaluated
+            if curSettings.dynamicIconMode == .auto {
+                container.appIconManager.syncAutoTierIfNeeded(evaluated.activeTier)
+            }
+        }
+        .sheet(isPresented: $showAppIconPicker) {
+            AppIconPickerSheetView(
+                mode: settingsStore.settings.dynamicIconMode,
+                frostDormancyEnabled: settingsStore.settings.dynamicIconFrostDormancy,
+                status: dynamicIconStatus,
+                onSelectMode: { newMode in
+                    settingsStore.update { $0.dynamicIconMode = newMode }
+                    let cur = settingsStore.settings
+                    let updated = DynamicIconEvaluator.evaluate(
+                        summary: listeningIconSummary,
+                        mode: newMode,
+                        frostDormancyEnabled: cur.dynamicIconFrostDormancy,
+                        manualTier: cur.manualIconTier
+                    )
+                    dynamicIconStatus = updated
+                    if newMode == .auto {
+                        Task {
+                            let res = await container.appIconManager.applyTier(updated.activeTier)
+                            switch res {
+                            case .success:
+                                showToast("已开启自动演化 · 当前图标：\(updated.activeTier.title)")
+                            case .failure(let err):
+                                showToast(err.localizedDescription)
+                            }
+                        }
+                    } else {
+                        showToast("已切换为手动固定模式，点击下方图标即可应用")
+                    }
+                },
+                onToggleFrostDormancy: { enabled in
+                    settingsStore.update { $0.dynamicIconFrostDormancy = enabled }
+                    let cur = settingsStore.settings
+                    let updated = DynamicIconEvaluator.evaluate(
+                        summary: listeningIconSummary,
+                        mode: cur.dynamicIconMode,
+                        frostDormancyEnabled: enabled,
+                        manualTier: cur.manualIconTier
+                    )
+                    dynamicIconStatus = updated
+                    if cur.dynamicIconMode == .auto {
+                        Task {
+                            _ = await container.appIconManager.applyTier(updated.activeTier)
+                        }
+                    }
+                },
+                onSelectTier: { tier in
+                    settingsStore.update {
+                        $0.dynamicIconMode = .manual
+                        $0.manualIconTier = tier
+                    }
+                    let updated = DynamicIconEvaluator.evaluate(
+                        summary: listeningIconSummary,
+                        mode: .manual,
+                        frostDormancyEnabled: settingsStore.settings.dynamicIconFrostDormancy,
+                        manualTier: tier
+                    )
+                    dynamicIconStatus = updated
+                    Task {
+                        let res = await container.appIconManager.applyTier(tier)
+                        switch res {
+                        case .success:
+                            showToast("已切换应用图标为「\(tier.title)」")
+                        case .failure(let err):
+                            showToast(err.localizedDescription)
+                        }
+                    }
+                },
+                onLockedTierTap: { tier in
+                    showToast("「\(tier.title)」尚未解锁：\(tier.unlockHint)")
+                },
+                onDismiss: { showAppIconPicker = false }
+            )
+            .environment(\.lxPalette, effectivePalette)
+            .preferredColorScheme(effectivePalette.isDark ? .dark : .light)
         }
         .sheet(isPresented: Binding(
             get: { isUpdateSheetPresented },
@@ -470,6 +607,9 @@ struct RootView: View {
                     onImportExternalPlaylist: { input in
                         importExternalPlaylist(input)
                     },
+                    onImportBackupFile: {
+                        requestPlaylistBackupImport()
+                    },
                     onDeletePlaylist: { pl in
                         libraryStore.deletePlaylist(id: pl.id)
                         path.removeAll { $0 == .userPlaylist(pl.id) }
@@ -554,6 +694,7 @@ struct RootView: View {
                     canClearHistory: false,
                     canDeleteTracks: true,
                     bottomInset: bottomContentInset,
+                    enableExportAction: true,
                     onPlayTracks: {
                         playerController.playTracks(
                             $0,
@@ -565,7 +706,22 @@ struct RootView: View {
                     onRemoveTrack: { track in
                         libraryStore.toggleFavorite(track)
                         showToast("已移出我喜欢的")
-                    }
+                    },
+                    onBuildExportJson: {
+                        if libraryStore.favorites.isEmpty {
+                            return libraryStore.exportFavoritesPlaylistJson().map {
+                                (PlaylistBackupCodec.defaultSinglePlaylistJsonFileName(playlistName: "我喜欢的"), $0)
+                            }
+                        }
+                        let favSnapshot = libraryStore.favorites
+                        let res = await Task.detached(priority: .userInitiated) {
+                            PlaylistBackupCodec.buildFavoritesPlaylistJson(favorites: favSnapshot)
+                        }.value
+                        return res.map { json in
+                            (PlaylistBackupCodec.defaultSinglePlaylistJsonFileName(playlistName: "我喜欢的"), json)
+                        }
+                    },
+                    onMessage: { showToast($0) }
                 )
 
             case .local:
@@ -685,7 +841,8 @@ struct RootView: View {
                     libraryStore.deletePlaylist(id: playlistId)
                     path.removeAll { $0 == .userPlaylist(playlistId) }
                     showToast("已删除歌单《\(playlistName)》")
-                }
+                },
+                onMessage: { showToast($0) }
             )
 
         case .onlinePlaylist(let playlist):
@@ -765,6 +922,8 @@ struct RootView: View {
                     settingsStore.update { $0.disableAutoPlayOnLaunch = val }
                 },
                 onSelectTheme: { mode in settingsStore.update { $0.themeMode = mode } },
+                dynamicIconStatus: dynamicIconStatus,
+                onOpenAppIconPicker: { showAppIconPicker = true },
                 onToggleFluidAmbient: { val in settingsStore.update { $0.fluidAmbientBackground = val } },
                 onToggleTranslation: { val in settingsStore.update { $0.showTranslationLyrics = val } },
                 onScanLocalMusic: {
@@ -779,6 +938,13 @@ struct RootView: View {
                         await refreshStorageStatsAsync()
                         showToast("已清理音频与封面缓存")
                     }
+                },
+                isProcessingPlaylistBackup: isProcessingPlaylistBackup,
+                onExportPlaylistBackup: {
+                    exportAllPlaylistsBackup()
+                },
+                onImportPlaylistBackup: {
+                    requestPlaylistBackupImport()
                 },
                 onClearListeningData: {
                     playerController.discardActiveListeningSession()
@@ -1076,6 +1242,145 @@ struct RootView: View {
         cacheBytes = await container.audioCacheManager.calculateTotalCacheBytesAsync()
     }
 
+    @MainActor
+    private func exportAllPlaylistsBackup() {
+        guard !isProcessingPlaylistBackup else { return }
+        isProcessingPlaylistBackup = true
+        Task { @MainActor in
+            defer { isProcessingPlaylistBackup = false }
+            let res = await libraryStore.exportAllPlaylistsBackupJson()
+            switch res {
+            case .success(let json):
+                fullBackupExportDocument = ExportTextFileDocument(text: json)
+                fullBackupExportFilename = PlaylistBackupCodec.defaultFullBackupFileName()
+                showFullBackupExporter = true
+            case .failure(let err):
+                showToast(err.localizedDescription)
+            }
+        }
+    }
+
+    @MainActor
+    private func requestPlaylistBackupImport() {
+        guard !isProcessingPlaylistBackup && !isImportingPlaylist else { return }
+        DispatchQueue.main.async {
+            if !isProcessingPlaylistBackup && !isImportingPlaylist {
+                showBackupFileImporter = true
+            }
+        }
+    }
+
+    @MainActor
+    private func importPlaylistBackupFromFile(_ url: URL) {
+        guard !isProcessingPlaylistBackup else { return }
+        isProcessingPlaylistBackup = true
+        Task { @MainActor in
+            defer { isProcessingPlaylistBackup = false }
+            let parsedResult: Result<ParsedPlaylistBackup, Error> = await Task.detached(priority: .userInitiated) {
+                switch RootView.readBoundedBackupFile(
+                    url: url,
+                    maxCompressedBytes: PlaylistBackupCodec.maxImportCompressedBytes,
+                    maxPlainJsonBytes: PlaylistBackupCodec.maxImportPlainJsonBytes
+                ) {
+                case .success(let rawData):
+                    return PlaylistBackupCodec.parseBackupPayload(rawData)
+                case .failure(let err):
+                    return .failure(err)
+                }
+            }.value
+
+            switch parsedResult {
+            case .success(let parsed):
+                let summary = await libraryStore.importPlaylistBackupAsync(parsed)
+                showToast(summary.formatUserMessage())
+            case .failure(let err):
+                showToast("导入备份失败：\(err.localizedDescription)")
+            }
+        }
+    }
+
+    private nonisolated static func readBoundedBackupFile(
+        url: URL,
+        maxCompressedBytes: Int,
+        maxPlainJsonBytes: Int
+    ) -> Result<Data, Error> {
+        let accessed = url.startAccessingSecurityScopedResource()
+        defer {
+            if accessed { url.stopAccessingSecurityScopedResource() }
+        }
+        let hardMax = max(maxCompressedBytes, maxPlainJsonBytes)
+        if let values = try? url.resourceValues(forKeys: [.fileSizeKey]),
+           let fileSize = values.fileSize,
+           fileSize > hardMax {
+            return .failure(PlaylistBackupError.message("备份文件过大（JSON 上限 16 MB / 压缩备份上限 8 MB）"))
+        }
+
+        var coordError: NSError?
+        var readResult: Result<Data, Error>?
+        NSFileCoordinator().coordinate(readingItemAt: url, options: [], error: &coordError) { readableUrl in
+            readResult = readAtMostBytes(
+                from: readableUrl,
+                maxCompressedBytes: maxCompressedBytes,
+                maxPlainJsonBytes: maxPlainJsonBytes
+            )
+        }
+        if let readResult {
+            return readResult
+        }
+        return readAtMostBytes(
+            from: url,
+            maxCompressedBytes: maxCompressedBytes,
+            maxPlainJsonBytes: maxPlainJsonBytes
+        )
+    }
+
+    private nonisolated static func readAtMostBytes(
+        from url: URL,
+        maxCompressedBytes: Int,
+        maxPlainJsonBytes: Int
+    ) -> Result<Data, Error> {
+        let hardMax = max(maxCompressedBytes, maxPlainJsonBytes)
+        if let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+           let sizeNum = attrs[.size] as? NSNumber,
+           sizeNum.int64Value > Int64(hardMax) {
+            return .failure(PlaylistBackupError.message("备份文件过大（JSON 上限 16 MB / 压缩备份上限 8 MB）"))
+        }
+        do {
+            let handle = try FileHandle(forReadingFrom: url)
+            defer { try? handle.close() }
+            let header = (try handle.read(upToCount: 2)) ?? Data()
+            if header.isEmpty {
+                return .success(Data())
+            }
+            let isGzip = PlaylistBackupCodec.isGzipPayload(header)
+            let effectiveMax = isGzip ? maxCompressedBytes : maxPlainJsonBytes
+            let remainingLimit = max(effectiveMax - header.count, 0) + 1
+            let rest = (try handle.read(upToCount: remainingLimit)) ?? Data()
+            var data = Data()
+            data.reserveCapacity(header.count + rest.count)
+            data.append(header)
+            data.append(rest)
+            if data.count > effectiveMax {
+                let errMsg = isGzip ? "压缩备份文件过大（上限 8 MB）" : "JSON 备份文件过大（上限 16 MB）"
+                return .failure(PlaylistBackupError.message(errMsg))
+            }
+            return .success(data)
+        } catch {
+            do {
+                let data = try Data(contentsOf: url, options: .mappedIfSafe)
+                let isGzip = PlaylistBackupCodec.isGzipPayload(data)
+                let effectiveMax = isGzip ? maxCompressedBytes : maxPlainJsonBytes
+                if data.count > effectiveMax {
+                    let errMsg = isGzip ? "压缩备份文件过大（上限 8 MB）" : "JSON 备份文件过大（上限 16 MB）"
+                    return .failure(PlaylistBackupError.message(errMsg))
+                }
+                return .success(data)
+            } catch {
+                return .failure(PlaylistBackupError.message("读取备份文件失败：\(error.localizedDescription)"))
+            }
+        }
+    }
+
     private func showToast(_ msg: String) {
         showEvent(PlayerUiEvent(message: msg))
     }
@@ -1092,6 +1397,66 @@ struct RootView: View {
     }
 }
 
+private struct PlaylistBackupTransferHost: View {
+    @Binding var showExporter: Bool
+    @Binding var exportDocument: ExportTextFileDocument?
+    let exportFilename: String
+    @Binding var showImporter: Bool
+    let onExportCompleted: (Result<URL, Error>) -> Void
+    let onImportUrlSelected: (Result<URL, Error>) -> Void
+
+    private static let allowedImportTypes: [UTType] = {
+        var types: [UTType] = [.json]
+        if let lxmcType = UTType(filenameExtension: "lxmc"), !types.contains(lxmcType) {
+            types.append(lxmcType)
+        }
+        for extra in [UTType.gzip, UTType.data, UTType.item] where !types.contains(extra) {
+            types.append(extra)
+        }
+        return types
+    }()
+
+    var body: some View {
+        ZStack {
+            Color.clear
+                .fileExporter(
+                    isPresented: $showExporter,
+                    document: exportDocument,
+                    contentType: .json,
+                    defaultFilename: exportFilename
+                ) { result in
+                    exportDocument = nil
+                    onExportCompleted(result)
+                }
+                .onChange(of: showExporter) { presented in
+                    if !presented {
+                        DispatchQueue.main.async {
+                            if !showExporter {
+                                exportDocument = nil
+                            }
+                        }
+                    }
+                }
+
+            Color.clear
+                .fileImporter(
+                    isPresented: $showImporter,
+                    allowedContentTypes: Self.allowedImportTypes,
+                    allowsMultipleSelection: false
+                ) { result in
+                    switch result {
+                    case .success(let urls):
+                        if let first = urls.first {
+                            onImportUrlSelected(.success(first))
+                        }
+                    case .failure(let err):
+                        onImportUrlSelected(.failure(err))
+                    }
+                }
+        }
+    }
+}
+
 private struct UserPlaylistDetailHost: View {
     let playlistId: Int64
     @ObservedObject var libraryStore: LibraryStore
@@ -1102,6 +1467,7 @@ private struct UserPlaylistDetailHost: View {
     let onTrackMore: (Track) -> Void
     let onRemoveTrack: (Track) -> Void
     let onDeletePlaylist: (String) -> Void
+    let onMessage: (String) -> Void
 
     @State private var loadedTracks: [Track]?
 
@@ -1109,6 +1475,7 @@ private struct UserPlaylistDetailHost: View {
         let playlist = libraryStore.userPlaylists.first(where: { $0.id == playlistId })
         let playlistName = playlist?.name ?? "歌单"
         let displayTracks = libraryStore.cachedTracksIfLoaded(forPlaylistId: playlistId) ?? loadedTracks ?? []
+        let shareableUrl = PlaylistBackupCodec.resolveShareableSourceUrl(playlist?.sourceUrl)
 
         CollectionDetailView(
             title: playlistName,
@@ -1123,12 +1490,21 @@ private struct UserPlaylistDetailHost: View {
             bottomInset: bottomInset,
             enableTrackSearch: true,
             searchScopeKey: "playlist_\(playlistId)",
+            enableExportAction: playlist != nil,
+            shareableSourceUrl: shareableUrl,
             onPlayTracks: { tracks, idx in
                 onPlayTracks(tracks, idx, playlistName)
             },
             onTrackMore: onTrackMore,
             onRemoveTrack: onRemoveTrack,
-            onDeletePlaylist: playlist != nil ? { onDeletePlaylist(playlistName) } : nil
+            onDeletePlaylist: playlist != nil ? { onDeletePlaylist(playlistName) } : nil,
+            onBuildExportJson: {
+                let res = await libraryStore.exportUserPlaylistJson(playlistId: playlistId)
+                return res.map { (pl, json) in
+                    (PlaylistBackupCodec.defaultSinglePlaylistJsonFileName(playlistName: pl.name), json)
+                }
+            },
+            onMessage: onMessage
         )
         .task(id: "\(playlistId)_\(libraryStore.playlistTracksVersion)") {
             let tracks = await libraryStore.loadTracksAsync(forPlaylistId: playlistId)

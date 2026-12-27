@@ -52,6 +52,7 @@ import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.pow
+import kotlin.math.roundToInt
 import kotlin.math.sin
 
 internal data class PosterPaletteSpec(
@@ -149,18 +150,17 @@ internal fun formatReportDateRange(
 
 internal fun formatHeroDurationNumberAndUnit(totalListenedMs: Long): Pair<String, String> {
     val safeMs = totalListenedMs.coerceAtLeast(0L)
-    val totalMinutesFloat = safeMs / 60_000f
     return when {
-        totalMinutesFloat >= 60f -> {
+        safeMs >= 3_600_000L -> {
             val hours = safeMs / 3_600_000.0
             val num = if (hours >= 100.0) {
-                "${hours.toInt()}"
+                "${hours.roundToInt()}"
             } else {
-                String.format(Locale.US, "%.1f", hours)
+                String.format(Locale.US, "%.1f", hours).removeSuffix(".0")
             }
             num to "小时"
         }
-        totalMinutesFloat >= 1f -> "${totalMinutesFloat.toInt()}" to "分钟"
+        safeMs >= 60_000L -> "${safeMs / 60_000L}" to "分钟"
         safeMs > 0L -> "${(safeMs / 1_000L).coerceAtLeast(1L)}" to "秒"
         else -> "0" to "分钟"
     }
@@ -177,9 +177,10 @@ internal fun computeTrackCompletionDots(
 }
 
 internal fun formatTrackCompletionLabel(stat: RankedTrackStat): String = when {
-    stat.completedPlayCount > 0 -> "完播 ${stat.completedPlayCount} 次"
-    stat.listenedMs < 60_000L -> "不足 1 分钟"
-    else -> "听了 ${(stat.listenedMs / 60_000L).coerceAtLeast(1L)} 分钟"
+    stat.completedPlayCount >= stat.playCount && stat.playCount > 0 -> "播放 ${stat.playCount} 次 · 全完播"
+    stat.completedPlayCount > 0 -> "播放 ${stat.playCount} 次 · 完播 ${stat.completedPlayCount}"
+    stat.listenedMs < 60_000L -> "播放 ${stat.playCount} 次 · 不足1分"
+    else -> "播放 ${stat.playCount} 次 · ${(stat.listenedMs / 60_000L).coerceAtLeast(1L)}分"
 }
 
 internal fun poeticClosingLineFor(report: ListeningReport): String =
@@ -1004,7 +1005,7 @@ object ListeningReportPosterRenderer {
         val third = if (report.peakHour != null) {
             Triple("高峰时段", String.format(Locale.US, "%02d:00", report.peakHour), "")
         } else {
-            Triple("邂逅歌手", "${report.uniqueArtistCount}", " 位")
+            Triple("相遇歌手", "${report.uniqueArtistCount}", " 位")
         }
         return if (report.period == ListeningReportPeriod.TODAY) {
             listOf(
@@ -1491,7 +1492,7 @@ object ListeningReportPosterRenderer {
         }
         val countPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
             color = spec.inkSub
-            textSize = 23f
+            textSize = 21f
             typeface = serifRegular
             textAlign = Paint.Align.RIGHT
         }
@@ -1547,7 +1548,7 @@ object ListeningReportPosterRenderer {
             )
 
             val tx = rect.left + 170f
-            val rightMeterLeft = rect.right - 32f - 204f
+            val rightMeterLeft = rect.right - 32f - 220f
             val maxTextW = (rightMeterLeft - tx - 22f).coerceAtLeast(180f)
 
             canvas.drawText(String.format(Locale.US, "TRACK %02d", idx + 1), tx, coverTop + 18f, trackNumPaint)
@@ -1566,7 +1567,12 @@ object ListeningReportPosterRenderer {
                 activeColor = spec.accent,
                 inactiveColor = withAlpha(spec.blueprintStroke, 76)
             )
-            canvas.drawText(formatTrackCompletionLabel(stat), rect.right - 32f, coverTop + 73f, countPaint)
+            canvas.drawText(
+                ellipsize(formatTrackCompletionLabel(stat), countPaint, 224f),
+                rect.right - 32f,
+                coverTop + 73f,
+                countPaint
+            )
         }
     }
 
@@ -1628,7 +1634,7 @@ object ListeningReportPosterRenderer {
         }
         canvas.drawText(ellipsize(lead.name, leadNamePaint, maxW), tx, avRect.top + 32f, leadNamePaint)
         canvas.drawText(
-            ellipsize("${lead.distinctTracks} 首作品 · 播放 ${lead.playCount} 次", leadStatPaint, maxW),
+            ellipsize("${lead.distinctTracks} 首作品 · 播放 ${lead.playCount} 次 · ${formatMonthlyDurationCn(lead.listenedMs)}", leadStatPaint, maxW),
             tx,
             avRect.top + 64f,
             leadStatPaint
@@ -1672,7 +1678,7 @@ object ListeningReportPosterRenderer {
                 typeface = monoRegular
                 textAlign = Paint.Align.RIGHT
             }
-            val meterLeft = right - 188f
+            val meterLeft = right - 208f
 
             others.forEachIndexed { idx, artist ->
                 val ratio = (artist.listenedMs.toFloat() / maxListened.toFloat()).coerceIn(0.14f, 1f)
@@ -1695,7 +1701,12 @@ object ListeningReportPosterRenderer {
                     activeColor = spec.accent,
                     inactiveColor = withAlpha(spec.blueprintStroke, 76)
                 )
-                canvas.drawText("${artist.playCount} 次", right, cursorY + 38f, cntPaint)
+                canvas.drawText(
+                    ellipsize("${artist.playCount}次 · ${formatMonthlyCompactDurationEn(artist.listenedMs)}", cntPaint, 208f),
+                    right,
+                    cursorY + 38f,
+                    cntPaint
+                )
                 cursorY += 62f
             }
         }
@@ -1836,7 +1847,7 @@ object ListeningReportPosterRenderer {
         val colW = (w - 96f) / 3f
         val heroStats = listOf(
             "${report.uniqueTrackCount}" to "落针唱片",
-            "${report.completedTrackPlays}" to "完播曲目",
+            "${report.completedTrackPlays}" to "完播次数",
             "${report.longestStreakDays} 天" to "最长连听"
         )
         val statValPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -2029,7 +2040,12 @@ object ListeningReportPosterRenderer {
             typeface = sansBold
             textAlign = Paint.Align.RIGHT
         }
-        canvas.drawText("本月活跃记录 · 本月日历", w - 48f, matrixY + 26f, calTitlePaint)
+        val calTitle = if (activeDaySet.isEmpty() && report.activeDays > 0) {
+            "历史估算 · 后续聆听逐日点亮"
+        } else {
+            "本月活跃记录 · 本月日历"
+        }
+        canvas.drawText(calTitle, w - 48f, matrixY + 26f, calTitlePaint)
 
         // FULL 7-Column Circular Month Calendar matching MonthlyStudioMatrixBand 1:1
         val gridTop = matrixY + 64f
@@ -2153,7 +2169,7 @@ object ListeningReportPosterRenderer {
             val heroShare = (hero.listenedMs.toFloat() / totalMs.toFloat()).coerceIn(0f, 1f)
             canvas.drawText(ellipsize(hero.track.title, heroTitlePaint, maxTw), tx, heroTop + 42f, heroTitlePaint)
             canvas.drawText(ellipsize(hero.track.artist, heroArtistPaint, maxTw), tx, heroTop + 80f, heroArtistPaint)
-            val shareStr = "${formatMonthlyDurationCn(hero.listenedMs)} · 占总时长 ${
+            val shareStr = "播放 ${hero.playCount} 次 · ${formatMonthlyDurationCn(hero.listenedMs)} · 占总时长 ${
                 String.format(Locale.US, "%.1f%%", heroShare * 100f)
             }"
             canvas.drawText(ellipsize(shareStr, monoSubPaint, maxTw), tx, heroTop + 126f, monoSubPaint)
@@ -2163,7 +2179,7 @@ object ListeningReportPosterRenderer {
             canvas.drawRect(tx, heroTop + 144f, tx + maxTw * heroShare.coerceIn(0.10f, 1f), heroTop + 156f, fillPaint)
 
             // ALL #02–#05 runners
-            val maxTrackMs = hero.listenedMs.coerceAtLeast(1L)
+            val maxTrackMs = topTracks.maxOf { it.listenedMs }.coerceAtLeast(1L)
             val rankNumPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
                 color = ink
                 textSize = 28f
@@ -2181,7 +2197,7 @@ object ListeningReportPosterRenderer {
             }
             val rowDurPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
                 color = ink
-                textSize = 22f
+                textSize = 21f
                 typeface = monoBold
                 textAlign = Paint.Align.RIGHT
             }
@@ -2192,12 +2208,14 @@ object ListeningReportPosterRenderer {
                 canvas.drawText(String.format(Locale.US, "%02d", idx + 2), 48f, ry + 54f, rankNumPaint)
                 val thumbRect = RectF(104f, ry + 16f, 162f, ry + 74f)
                 drawPosterCoverBitmap(canvas, thumbRect, stat.track.coverUrl?.let { coverBitmaps[it] }, 4f, ink, amber)
-                val maxTitleW = (w - 48f - 182f - 108f).coerceAtLeast(220f)
+                val durStr = "${stat.playCount}次 · ${formatMonthlyCompactDurationEn(stat.listenedMs)}"
+                val durW = rowDurPaint.measureText(durStr)
+                val maxTitleW = (w - 48f - 182f - durW - 24f).coerceAtLeast(220f)
                 canvas.drawText(ellipsize(stat.track.title, rowTitlePaint, maxTitleW), 182f, ry + 40f, rowTitlePaint)
                 canvas.drawText(ellipsize(stat.track.artist, rowArtistPaint, maxTitleW), 182f, ry + 64f, rowArtistPaint)
-                canvas.drawText(formatMonthlyCompactDurationEn(stat.listenedMs), w - 48f, ry + 48f, rowDurPaint)
+                canvas.drawText(durStr, w - 48f, ry + 48f, rowDurPaint)
                 val ratio = (stat.listenedMs.toFloat() / maxTrackMs.toFloat()).coerceIn(0.08f, 1f)
-                val barRight = w - 156f
+                val barRight = (w - 48f - durW - 24f).coerceAtLeast(360f)
                 fillPaint.color = withAlpha(ink, 32)
                 canvas.drawRect(182f, ry + 74f, barRight, ry + 80f, fillPaint)
                 fillPaint.color = ink
@@ -3096,7 +3114,7 @@ object ListeningReportPosterRenderer {
             )
             canvas.drawText(ellipsize(s1.track.artist, s1ArtPaint, s1MaxW), s1Left, spreadTop + 136f, s1ArtPaint)
             canvas.drawText(
-                ellipsize("这一年循环 ${s1.playCount} 次 · 陪伴你 ${formatMonthlyDurationCn(s1.listenedMs)}", s1MetaPaint, s1MaxW),
+                ellipsize("这一年播放 ${s1.playCount} 次 · 陪伴你 ${formatMonthlyDurationCn(s1.listenedMs)}", s1MetaPaint, s1MaxW),
                 s1Left,
                 spreadTop + 174f,
                 s1MetaPaint
@@ -3104,7 +3122,7 @@ object ListeningReportPosterRenderer {
             y += 220f
 
             // Ranks #02–#05 Frameless Rows separated ONLY by 1px hairlines
-            val maxT = s1.listenedMs.coerceAtLeast(1L)
+            val maxT = tracks.maxOf { it.listenedMs }.coerceAtLeast(1L)
             val rNumPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
                 color = champagne
                 textSize = 24f
@@ -3120,10 +3138,16 @@ object ListeningReportPosterRenderer {
                 textSize = 20f
                 typeface = sansRegular
             }
-            val rRightPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+            val rRightPlaysPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
                 color = subInk
                 textSize = 21f
                 typeface = serifRegular
+                textAlign = Paint.Align.RIGHT
+            }
+            val rRightDurPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = mutedInk
+                textSize = 19f
+                typeface = monoRegular
                 textAlign = Paint.Align.RIGHT
             }
             tracks.drop(1).forEachIndexed { idx, stat ->
@@ -3132,14 +3156,20 @@ object ListeningReportPosterRenderer {
                 canvas.drawText(String.format(Locale.US, "%02d", idx + 2), marginX, y + 60f, rNumPaint)
                 val tr = RectF(marginX + 54f, y + 16f, marginX + 134f, y + 96f)
                 drawPosterCoverBitmap(canvas, tr, stat.track.coverUrl?.let { coverBitmaps[it] }, 12f, obsidianDeep, glacierCyan)
-                val rightLbl = if (stat.completedPlayCount > 0) "完播 ${stat.completedPlayCount} 次" else formatMonthlyDurationCn(stat.listenedMs)
-                canvas.drawText(rightLbl, contentRight, y + 56f, rRightPaint)
+                val playsLbl = "播放 ${stat.playCount} 次"
+                val durLbl = formatMonthlyCompactDurationEn(stat.listenedMs)
+                val rightColW = maxOf(
+                    rRightPlaysPaint.measureText(playsLbl),
+                    rRightDurPaint.measureText(durLbl)
+                )
+                canvas.drawText(playsLbl, contentRight, y + 44f, rRightPlaysPaint)
+                canvas.drawText(durLbl, contentRight, y + 72f, rRightDurPaint)
                 val txtLeft = tr.right + 22f
-                val maxTextW = (contentRight - 168f - txtLeft).coerceAtLeast(220f)
+                val maxTextW = (contentRight - rightColW - 24f - txtLeft).coerceAtLeast(220f)
                 canvas.drawText(ellipsize(stat.track.title, rTitlePaint, maxTextW), txtLeft, y + 44f, rTitlePaint)
                 canvas.drawText(ellipsize(stat.track.artist, rArtPaint, maxTextW), txtLeft, y + 72f, rArtPaint)
 
-                val barMaxRight = contentRight - 164f
+                val barMaxRight = (contentRight - rightColW - 24f).coerceAtLeast(txtLeft + 180f)
                 val ratio = (stat.listenedMs.toFloat() / maxT.toFloat()).coerceIn(0.10f, 1f)
                 fillPaint.color = withAlpha(Color.WHITE, 22)
                 canvas.drawRect(txtLeft, y + 86f, barMaxRight, y + 90f, fillPaint)
@@ -3324,7 +3354,7 @@ object ListeningReportPosterRenderer {
             top = y + 40f,
             items = listOf(
                 Triple("${report.favoritesCount}", "红心收藏", champagneBright),
-                Triple("${report.playlistsCount}", "自建歌单", ivory),
+                Triple("${report.playlistsCount}", "我的歌单", ivory),
                 Triple("${report.totalPlaylistTracksCount}", "歌单曲目", ivory),
                 Triple("${report.downloadsCount}", "离线典藏", iceBright)
             ),

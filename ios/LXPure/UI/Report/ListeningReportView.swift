@@ -162,13 +162,16 @@ internal enum JournalCopyHelper {
     }
 
     static func completionDotCaption(for stat: RankedTrackStat) -> String {
-        if stat.completedPlayCount > 0 {
-            return "完播 \(stat.completedPlayCount) 次"
-        } else if stat.listenedMs < 60_000 {
-            return "不足 1 分钟"
-        } else {
-            return "听了 \(max(stat.listenedMs / 60_000, 1)) 分钟"
+        if stat.completedPlayCount >= stat.playCount && stat.playCount > 0 {
+            return "播放 \(stat.playCount) 次 · 全完播"
         }
+        if stat.completedPlayCount > 0 {
+            return "播放 \(stat.playCount) 次 · 完播 \(stat.completedPlayCount)"
+        }
+        if stat.listenedMs < 60_000 {
+            return "播放 \(stat.playCount) 次 · 不足1分"
+        }
+        return "播放 \(stat.playCount) 次 · \(max(stat.listenedMs / 60_000, 1))分"
     }
 
     static func circlePath(center: CGPoint, radius: CGFloat) -> Path {
@@ -461,7 +464,7 @@ struct ListeningReportView: View {
     let onTogglePlayPause: () -> Void
     let onClose: () -> Void
 
-    @State private var selectedPeriod: ListeningReportPeriod = .year
+    @State private var selectedPeriod: ListeningReportPeriod = .today
     @State private var selectedPosterTheme: ReportPosterTheme = .glacier
     @State private var didInitTheme = false
     @State private var loadedReports: [ListeningReportPeriod: ListeningReport] = [:]
@@ -1456,6 +1459,8 @@ private struct JournalSelectedWorksSection: View {
                                     Text(String(format: "TRACK %02d", index + 1))
                                         .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
                                         .foregroundColor(spec.accent)
+                                        .lineLimit(1)
+                                        .fixedSize(horizontal: true, vertical: false)
 
                                     Spacer(minLength: 4)
 
@@ -1465,7 +1470,8 @@ private struct JournalSelectedWorksSection: View {
                                         Text(JournalCopyHelper.completionDotCaption(for: item))
                                             .font(.system(size: 10.5, weight: .medium, design: .monospaced))
                                             .foregroundColor(spec.inkMuted)
-                                            .fixedSize(horizontal: true, vertical: false)
+                                            .lineLimit(1)
+                                            .minimumScaleFactor(0.82)
                                     }
                                 }
 
@@ -1518,7 +1524,7 @@ private struct JournalFavoriteArtistsSection: View {
     let spec: JournalThemeSpec
 
     var body: some View {
-        let maxPlays = max(artists.first?.playCount ?? 1, 1)
+        let maxListened = max(artists.map(\.listenedMs).max() ?? 1, 1)
 
         GlacierBlueprintCard(
             chineseTitle: "偏爱创作者",
@@ -1555,10 +1561,11 @@ private struct JournalFavoriteArtistsSection: View {
                                 .foregroundColor(spec.ink)
                                 .lineLimit(1)
 
-                            Text("\(topArtist.distinctTracks) 首作品 · 播放 \(topArtist.playCount) 次")
+                            Text("\(topArtist.distinctTracks) 首作品 · 播放 \(topArtist.playCount) 次 · \(ListeningReportFormatter.compactDuration(topArtist.listenedMs))")
                                 .font(.system(size: 11.5, weight: .medium))
                                 .foregroundColor(spec.inkSub)
                                 .lineLimit(1)
+                                .minimumScaleFactor(0.82)
 
                             if !topArtist.topTrackTitle.isEmpty {
                                 Text("常听《\(topArtist.topTrackTitle)》")
@@ -1579,9 +1586,9 @@ private struct JournalFavoriteArtistsSection: View {
                     VStack(spacing: 10) {
                         ForEach(Array(artists.dropFirst().enumerated()), id: \.element.id) { idx, artist in
                             let rank = idx + 2
-                            let ratio = Double(artist.playCount) / Double(maxPlays)
+                            let ratio = Double(max(artist.listenedMs, 0)) / Double(maxListened)
 
-                            HStack(spacing: 10) {
+                            HStack(spacing: 8) {
                                 Text(String(format: "%02d", rank))
                                     .font(.system(size: 11, weight: .semibold, design: .monospaced))
                                     .foregroundColor(spec.inkMuted)
@@ -1596,18 +1603,18 @@ private struct JournalFavoriteArtistsSection: View {
                                 Spacer(minLength: 6)
 
                                 JournalPearlDotMeter(
-                                    totalDots: 14,
+                                    totalDots: 12,
                                     ratio: ratio,
                                     activeColor: spec.accent,
                                     inactiveColor: spec.blueprintStroke.opacity(0.28),
-                                    dotSize: 4
+                                    dotSize: 3.8
                                 )
-                                .frame(width: 84)
+                                .frame(width: 68)
 
-                                Text("\(artist.playCount)次")
-                                    .font(.system(size: 11, weight: .medium, design: .monospaced))
+                                Text("\(artist.playCount)次 · \(ListeningReportFormatter.compactShortDuration(artist.listenedMs))")
+                                    .font(.system(size: 10.5, weight: .medium, design: .monospaced))
                                     .foregroundColor(spec.inkMuted)
-                                    .frame(width: 38, alignment: .trailing)
+                                    .lineLimit(1)
                                     .fixedSize(horizontal: true, vertical: false)
                             }
                         }
@@ -2622,6 +2629,7 @@ private struct PosterSelectedWorksCard: View {
                                 Text(String(format: "TRACK %02d", index + 1))
                                     .font(.system(size: 7.5, weight: .semibold, design: .monospaced))
                                     .foregroundColor(spec.accent)
+                                    .lineLimit(1)
                                     .fixedSize(horizontal: true, vertical: false)
 
                                 Spacer(minLength: 4)
@@ -2629,7 +2637,8 @@ private struct PosterSelectedWorksCard: View {
                                 Text(JournalCopyHelper.completionDotCaption(for: item))
                                     .font(.system(size: 8, weight: .medium, design: .monospaced))
                                     .foregroundColor(spec.inkMuted)
-                                    .fixedSize(horizontal: true, vertical: false)
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.82)
                             }
 
                             Text(item.track.title)
@@ -2677,7 +2686,7 @@ private struct PosterFavoriteArtistsCard: View {
     let spec: JournalThemeSpec
 
     var body: some View {
-        let maxPlays = max(artists.first?.playCount ?? 1, 1)
+        let maxListened = max(artists.map(\.listenedMs).max() ?? 1, 1)
 
         GlacierBlueprintCard(
             chineseTitle: "偏爱创作者",
@@ -2726,10 +2735,11 @@ private struct PosterFavoriteArtistsCard: View {
                                 .foregroundColor(spec.ink)
                                 .lineLimit(1)
 
-                            Text("\(topArtist.distinctTracks) 首作品 · 播放 \(topArtist.playCount) 次")
+                            Text("\(topArtist.distinctTracks) 首作品 · 播放 \(topArtist.playCount) 次 · \(ListeningReportFormatter.compactDuration(topArtist.listenedMs))")
                                 .font(.system(size: 8.5, weight: .medium))
                                 .foregroundColor(spec.inkSub)
                                 .lineLimit(1)
+                                .minimumScaleFactor(0.82)
 
                             if !topArtist.topTrackTitle.isEmpty {
                                 Text("常听《\(topArtist.topTrackTitle)》")
@@ -2750,9 +2760,9 @@ private struct PosterFavoriteArtistsCard: View {
                     VStack(spacing: 6.5) {
                         ForEach(Array(artists.dropFirst().enumerated()), id: \.element.id) { idx, artist in
                             let rank = idx + 2
-                            let ratio = Double(artist.playCount) / Double(maxPlays)
+                            let ratio = Double(max(artist.listenedMs, 0)) / Double(maxListened)
 
-                            HStack(spacing: 8) {
+                            HStack(spacing: 6) {
                                 Text(String(format: "%02d", rank))
                                     .font(.system(size: 8.5, weight: .semibold, design: .monospaced))
                                     .foregroundColor(spec.inkMuted)
@@ -2767,18 +2777,18 @@ private struct PosterFavoriteArtistsCard: View {
                                 Spacer(minLength: 4)
 
                                 JournalPearlDotMeter(
-                                    totalDots: 14,
+                                    totalDots: 12,
                                     ratio: ratio,
                                     activeColor: spec.accent,
                                     inactiveColor: spec.blueprintStroke.opacity(0.28),
-                                    dotSize: 3.1
+                                    dotSize: 3.0
                                 )
-                                .frame(width: 72)
+                                .frame(width: 60)
 
-                                Text("\(artist.playCount)次")
+                                Text("\(artist.playCount)次 · \(ListeningReportFormatter.compactShortDuration(artist.listenedMs))")
                                     .font(.system(size: 8.5, weight: .medium, design: .monospaced))
                                     .foregroundColor(spec.inkMuted)
-                                    .frame(width: 30, alignment: .trailing)
+                                    .lineLimit(1)
                                     .fixedSize(horizontal: true, vertical: false)
                             }
                         }

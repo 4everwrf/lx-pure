@@ -7,6 +7,7 @@ import coil.ImageLoaderFactory
 import coil.disk.DiskCache
 import coil.memory.MemoryCache
 import com.lxpure.music.core.download.DownloadManager
+import com.lxpure.music.core.icon.AppIconManager
 import com.lxpure.music.core.localmedia.LocalAudioArtFetcher
 import com.lxpure.music.core.localmedia.LocalMusicScanner
 import com.lxpure.music.core.musicsdk.MusicAggregator
@@ -26,6 +27,12 @@ import okhttp3.Dispatcher
 import okhttp3.OkHttpClient
 import java.io.File
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
+
+data class PendingPlaylistExportPayload(
+    val content: String,
+    val successMessage: String
+)
 
 class AppContainer(application: Application) {
     val httpDiskCache: Cache = Cache(
@@ -112,8 +119,11 @@ class AppContainer(application: Application) {
     val settingsDataStore: SettingsDataStore = SettingsDataStore(application)
     val playbackSessionStore: PlaybackSessionStore = PlaybackSessionStore(application)
     val libraryRepository: LibraryRepository = LibraryRepository(database)
+    val pendingPlainTextExport: AtomicReference<PendingPlaylistExportPayload?> = AtomicReference(null)
+    val pendingJsonExport: AtomicReference<PendingPlaylistExportPayload?> = AtomicReference(null)
     val musicAggregator: MusicAggregator = MusicAggregator(httpClient)
     val appUpdateManager: AppUpdateManager = AppUpdateManager(application, httpClient)
+    val appIconManager: AppIconManager = AppIconManager(application)
     val userApiManager: UserApiManager = UserApiManager(
         context = application,
         dao = database.userApiDao(),

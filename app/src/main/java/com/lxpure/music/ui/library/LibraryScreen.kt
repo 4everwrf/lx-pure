@@ -1,7 +1,10 @@
 package com.lxpure.music.ui.library
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -11,6 +14,8 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -20,23 +25,30 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.ChevronRight
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DownloadDone
 import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -47,7 +59,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -57,6 +72,7 @@ import com.lxpure.music.domain.model.UserPlaylist
 import com.lxpure.music.ui.components.AlbumArtwork
 import com.lxpure.music.ui.components.GlassCard
 import com.lxpure.music.ui.components.SimpleTextInputDialog
+import com.lxpure.music.ui.components.SyncDialogSystemBars
 import com.lxpure.music.ui.theme.LocalLxColors
 
 enum class LibraryCollectionType {
@@ -66,6 +82,12 @@ enum class LibraryCollectionType {
     HISTORY
 }
 
+private enum class PlaylistImportMode(val label: String, val icon: ImageVector) {
+    LINK("歌单链接", Icons.Rounded.Link),
+    BACKUP_FILE("备份文件", Icons.Rounded.FolderOpen)
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun LibraryScreen(
     hasReadySource: Boolean,
@@ -83,6 +105,7 @@ fun LibraryScreen(
     onPlayTrack: (Track) -> Unit,
     onCreatePlaylist: (String) -> Unit,
     onImportExternalPlaylist: (String) -> Unit,
+    onImportBackupFile: () -> Unit = {},
     onOpenListeningReport: () -> Unit = {}
 ) {
     val lxColors = LocalLxColors.current
@@ -128,7 +151,7 @@ fun LibraryScreen(
                         } else {
                             Icon(
                                 imageVector = Icons.Rounded.Link,
-                                contentDescription = "导入外部歌单",
+                                contentDescription = "导入歌单",
                                 tint = lxColors.textPrimary
                             )
                         }
@@ -346,7 +369,7 @@ fun LibraryScreen(
                             )
                             Spacer(Modifier.height(4.dp))
                             Text(
-                                text = "支持一键粘贴网易云、QQ 音乐、酷我歌单分享链接导入",
+                                text = "支持粘贴网易云 / QQ / 酷我歌单链接，或导入 .json / .lxmc 备份",
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = lxColors.textSecondary,
                                 textAlign = TextAlign.Center
@@ -410,18 +433,290 @@ fun LibraryScreen(
     }
 
     if (showImportDialog) {
-        SimpleTextInputDialog(
-            title = "导入外部歌单",
-            placeholder = "粘贴网易云 / QQ 音乐 / 酷我歌单链接或分享文案",
-            supportingText = "支持直接粘贴完整的 App 分享文本，会自动识别短链并导入全部曲目。",
-            confirmLabel = "立即导入",
-            singleLine = false,
+        PlaylistImportSheet(
             onDismiss = { showImportDialog = false },
-            onConfirm = { raw ->
-                onImportExternalPlaylist(raw)
+            onImportLink = { raw ->
                 showImportDialog = false
+                onImportExternalPlaylist(raw)
+            },
+            onImportBackupFile = {
+                showImportDialog = false
+                onImportBackupFile()
             }
         )
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun PlaylistImportSheet(
+    onDismiss: () -> Unit,
+    onImportLink: (String) -> Unit,
+    onImportBackupFile: () -> Unit
+) {
+    val lxColors = LocalLxColors.current
+    val focusManager = LocalFocusManager.current
+    val keyboardController = LocalSoftwareKeyboardController.current
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+
+    var selectedMode by remember { mutableStateOf(PlaylistImportMode.LINK) }
+    var rawUrlInput by remember { mutableStateOf("") }
+    var submitted by remember { mutableStateOf(false) }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = lxColors.surfaceElevated,
+        contentColor = lxColors.textPrimary
+    ) {
+        SyncDialogSystemBars(useLightSystemBars = !lxColors.isDark)
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .imePadding()
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 22.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+            // Sheet Title & Subtitle (matches Export Sheet visual hierarchy)
+            Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                Text(
+                    text = "导入歌单",
+                    style = MaterialTheme.typography.titleLarge,
+                    color = lxColors.textPrimary
+                )
+                Text(
+                    text = "从外部平台链接或本地备份文件导入到音乐库",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = lxColors.textSecondary
+                )
+            }
+
+            // Unified Segmented Mode Switcher (matches Settings quality/theme segmented pills)
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = lxColors.background,
+                border = BorderStroke(0.8.dp, lxColors.hairline),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    PlaylistImportMode.entries.forEach { mode ->
+                        val active = selectedMode == mode
+                        Surface(
+                            onClick = {
+                                if (selectedMode != mode) {
+                                    selectedMode = mode
+                                    if (mode == PlaylistImportMode.BACKUP_FILE) {
+                                        focusManager.clearFocus(force = true)
+                                        keyboardController?.hide()
+                                    }
+                                }
+                            },
+                            shape = RoundedCornerShape(10.dp),
+                            color = if (active) lxColors.accent else Color.Transparent,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(vertical = 9.dp),
+                                horizontalArrangement = Arrangement.Center,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    imageVector = mode.icon,
+                                    contentDescription = null,
+                                    tint = if (active) MaterialTheme.colorScheme.onPrimary else lxColors.textSecondary,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(Modifier.width(6.dp))
+                                Text(
+                                    text = mode.label,
+                                    style = MaterialTheme.typography.labelLarge.copy(
+                                        fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium
+                                    ),
+                                    color = if (active) MaterialTheme.colorScheme.onPrimary else lxColors.textSecondary
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Equal-Height Unified Content Box (zero layout jump between tabs)
+            when (selectedMode) {
+                PlaylistImportMode.LINK -> {
+                    Surface(
+                        shape = RoundedCornerShape(16.dp),
+                        color = lxColors.background,
+                        border = BorderStroke(0.8.dp, lxColors.hairline),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(132.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(horizontal = 14.dp, vertical = 12.dp)
+                        ) {
+                            if (rawUrlInput.isEmpty()) {
+                                Text(
+                                    text = "粘贴网易云 / QQ 音乐 / 酷我歌单链接或完整分享文案",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = lxColors.textTertiary,
+                                    modifier = Modifier.padding(end = 24.dp)
+                                )
+                            }
+                            val inputScrollState = rememberScrollState()
+                            BasicTextField(
+                                value = rawUrlInput,
+                                onValueChange = { rawUrlInput = it },
+                                textStyle = MaterialTheme.typography.bodyLarge.copy(color = lxColors.textPrimary),
+                                cursorBrush = SolidColor(lxColors.accent),
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .padding(end = if (rawUrlInput.isNotEmpty()) 26.dp else 0.dp)
+                                    .verticalScroll(inputScrollState)
+                            )
+                            if (rawUrlInput.isNotEmpty()) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Close,
+                                    contentDescription = "清空",
+                                    tint = lxColors.textTertiary,
+                                    modifier = Modifier
+                                        .align(Alignment.TopEnd)
+                                        .size(18.dp)
+                                        .clickable { rawUrlInput = "" }
+                                )
+                            }
+                        }
+                    }
+
+                    Text(
+                        text = "支持直接粘贴完整的 App 分享文本，自动识别短链并拉取全部曲目",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = lxColors.textTertiary
+                    )
+
+                    val canSubmitLink = !submitted && rawUrlInput.isNotBlank()
+                    Button(
+                        onClick = {
+                            val trimmed = rawUrlInput.trim()
+                            if (!submitted && trimmed.isNotEmpty()) {
+                                submitted = true
+                                focusManager.clearFocus(force = true)
+                                keyboardController?.hide()
+                                onImportLink(trimmed)
+                            }
+                        },
+                        enabled = canSubmitLink,
+                        shape = RoundedCornerShape(14.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = lxColors.accent,
+                            contentColor = MaterialTheme.colorScheme.onPrimary,
+                            disabledContainerColor = lxColors.accent.copy(alpha = 0.30f),
+                            disabledContentColor = MaterialTheme.colorScheme.onPrimary.copy(alpha = 0.65f)
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp)
+                    ) {
+                        Text(
+                            text = "立即导入歌单",
+                            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold)
+                        )
+                    }
+                }
+
+                PlaylistImportMode.BACKUP_FILE -> {
+                    Surface(
+                        onClick = {
+                            if (!submitted) {
+                                submitted = true
+                                onImportBackupFile()
+                            }
+                        },
+                        shape = RoundedCornerShape(16.dp),
+                        color = lxColors.background,
+                        border = BorderStroke(0.8.dp, lxColors.hairline),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(132.dp)
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(horizontal = 20.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.Center
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(44.dp)
+                                    .clip(CircleShape)
+                                    .background(lxColors.accentSoft),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.FolderOpen,
+                                    contentDescription = null,
+                                    tint = lxColors.accent,
+                                    modifier = Modifier.size(22.dp)
+                                )
+                            }
+                            Spacer(Modifier.height(10.dp))
+                            Text(
+                                text = "选择 .json / .lxmc 备份文件",
+                                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                                color = lxColors.textPrimary
+                            )
+                            Spacer(Modifier.height(3.dp))
+                            Text(
+                                text = "兼容轻雪与原版洛雪音乐（LX Music）单歌单及全量备份",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = lxColors.textSecondary,
+                                textAlign = TextAlign.Center,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+
+                    Text(
+                        text = "非破坏性合并恢复：保留已有曲目，自动去重合并收藏与同名歌单",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = lxColors.textTertiary
+                    )
+
+                    Button(
+                        onClick = {
+                            if (!submitted) {
+                                submitted = true
+                                onImportBackupFile()
+                            }
+                        },
+                        enabled = !submitted,
+                        shape = RoundedCornerShape(14.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = lxColors.accent,
+                            contentColor = MaterialTheme.colorScheme.onPrimary
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp)
+                    ) {
+                        Text(
+                            text = "选择备份文件",
+                            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold)
+                        )
+                    }
+                }
+            }
+        }
     }
 }
 

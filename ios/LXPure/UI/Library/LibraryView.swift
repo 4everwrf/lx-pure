@@ -18,6 +18,27 @@ enum LibraryCollectionType: String, Hashable, Identifiable {
     }
 }
 
+private enum PlaylistImportMode: String, CaseIterable, Identifiable {
+    case link
+    case backupFile
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .link: return "歌单链接"
+        case .backupFile: return "备份文件"
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .link: return "link"
+        case .backupFile: return "folder"
+        }
+    }
+}
+
 struct LibraryView: View {
     let hasReadySource: Bool
     let favoritesCount: Int
@@ -35,12 +56,15 @@ struct LibraryView: View {
     let onPlayTrack: (Track) -> Void
     let onCreatePlaylist: (String) -> Void
     let onImportExternalPlaylist: (String) -> Void
+    var onImportBackupFile: () -> Void = {}
     let onDeletePlaylist: (UserPlaylist) -> Void
 
     @Environment(\.lxPalette) private var lx
     @State private var showCreateAlert = false
     @State private var newPlaylistName = ""
     @State private var showImportSheet = false
+    @State private var importMode: PlaylistImportMode = .link
+    @State private var pendingImportBackupAfterDismiss = false
     @State private var importInput = ""
     @State private var pendingDeletePlaylist: UserPlaylist?
 
@@ -77,7 +101,7 @@ struct LibraryView: View {
                             }
                         }
                         .disabled(isImportingPlaylist)
-                        .accessibilityLabel("导入外部歌单")
+                        .accessibilityLabel("导入歌单")
 
                         Button(action: onOpenSettings) {
                             Image(systemName: "gearshape")
@@ -238,7 +262,7 @@ struct LibraryView: View {
                             Text("还没有歌单")
                                 .font(.system(size: 15, weight: .semibold))
                                 .foregroundColor(lx.textPrimary)
-                            Text("点击右上角“新建”创建歌单，或点击顶部链接图标导入网易云 / QQ / 酷我歌单")
+                            Text("点击右上角“新建”创建歌单，或点击顶部导入图标添加外部歌单与备份")
                                 .font(.system(size: 12))
                                 .foregroundColor(lx.textSecondary)
                                 .multilineTextAlignment(.center)
@@ -314,46 +338,213 @@ struct LibraryView: View {
         } message: {
             Text("确定要删除歌单「\(pendingDeletePlaylist?.name ?? "")」吗？此操作不可撤销。")
         }
-        .sheet(isPresented: $showImportSheet) {
-            NavigationStack {
-                VStack(alignment: .leading, spacing: 14) {
-                    Text("支持粘贴网易云、QQ 音乐、酷我歌单分享文案、短链接或歌单 ID，将自动解析并保存到你的音乐库。")
-                        .font(.system(size: 13))
-                        .foregroundColor(lx.textSecondary)
-
-                    TextEditor(text: $importInput)
-                        .scrollContentBackground(.hidden)
-                        .foregroundColor(lx.textPrimary)
-                        .frame(minHeight: 120)
-                        .padding(10)
-                        .background(lx.surfaceElevated)
-                        .clipShape(RoundedRectangle(cornerRadius: 14))
-                        .overlay(RoundedRectangle(cornerRadius: 14).stroke(lx.hairline, lineWidth: 1))
-
-                    Spacer()
-                }
-                .padding(18)
-                .background(lx.background)
-                .navigationTitle("导入外部歌单")
-                .navigationBarTitleDisplayMode(.inline)
-                .toolbar {
-                    ToolbarItem(placement: .cancellationAction) {
-                        Button("取消") { showImportSheet = false }
-                    }
-                    ToolbarItem(placement: .confirmationAction) {
-                        Button("导入") {
-                            let val = importInput.trimmingCharacters(in: .whitespacesAndNewlines)
-                            showImportSheet = false
-                            importInput = ""
-                            if !val.isEmpty { onImportExternalPlaylist(val) }
-                        }
-                        .disabled(importInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                    }
+        .sheet(
+            isPresented: $showImportSheet,
+            onDismiss: {
+                importMode = .link
+                if pendingImportBackupAfterDismiss {
+                    pendingImportBackupAfterDismiss = false
+                    onImportBackupFile()
                 }
             }
-            .preferredColorScheme(lx.isDark ? .dark : .light)
-            .presentationDetents([.medium])
+        ) {
+            importPlaylistSheetContent
         }
+    }
+
+    private var importPlaylistSheetContent: some View {
+        NavigationStack {
+            VStack(alignment: .leading, spacing: 14) {
+                Text("从外部平台链接或本地备份文件导入到音乐库")
+                    .font(.system(size: 13))
+                    .foregroundColor(lx.textSecondary)
+
+                // Unified Segmented Mode Switcher (matches SettingsView quality/theme pills)
+                HStack(spacing: 4) {
+                    ForEach(PlaylistImportMode.allCases) { mode in
+                        let active = importMode == mode
+                        Button {
+                            if importMode != mode {
+                                importMode = mode
+                                if mode == .backupFile {
+                                    UIApplication.shared.sendAction(
+                                        #selector(UIResponder.resignFirstResponder),
+                                        to: nil,
+                                        from: nil,
+                                        for: nil
+                                    )
+                                }
+                            }
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: mode.systemImage)
+                                    .font(.system(size: 13, weight: .semibold))
+                                Text(mode.label)
+                                    .font(.system(size: 13, weight: active ? .semibold : .medium))
+                            }
+                            .foregroundColor(active ? lx.onAccent : lx.textSecondary)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 9)
+                            .background(active ? lx.accent : Color.clear)
+                            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(4)
+                .background(lx.surfaceElevated)
+                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .stroke(lx.hairline, lineWidth: 0.8)
+                )
+
+                if importMode == .link {
+                    importLinkModeBody
+                } else {
+                    importBackupFileModeBody
+                }
+
+                Spacer(minLength: 0)
+            }
+            .padding(18)
+            .background(lx.background)
+            .navigationTitle("导入歌单")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { showImportSheet = false }
+                }
+            }
+        }
+        .preferredColorScheme(lx.isDark ? .dark : .light)
+        .presentationDetents([.medium])
+        .presentationDragIndicator(.visible)
+    }
+
+    @ViewBuilder
+    private var importLinkModeBody: some View {
+        ZStack(alignment: .topLeading) {
+            if importInput.isEmpty {
+                Text("粘贴网易云 / QQ 音乐 / 酷我歌单链接或完整分享文案")
+                    .font(.system(size: 14))
+                    .foregroundColor(lx.textTertiary)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 16)
+                    .allowsHitTesting(false)
+            }
+            TextEditor(text: $importInput)
+                .scrollContentBackground(.hidden)
+                .font(.system(size: 14))
+                .foregroundColor(lx.textPrimary)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .padding(.trailing, importInput.isEmpty ? 0 : 24)
+        }
+        .frame(height: 132)
+        .background(lx.surfaceElevated)
+        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .stroke(lx.hairline, lineWidth: 0.8)
+        )
+        .overlay(alignment: .topTrailing) {
+            if !importInput.isEmpty {
+                Button {
+                    importInput = ""
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 16))
+                        .foregroundColor(lx.textTertiary)
+                        .padding(12)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("清空输入")
+            }
+        }
+
+        Text("支持直接粘贴完整的 App 分享文本，自动识别短链并拉取全部曲目")
+            .font(.system(size: 12))
+            .foregroundColor(lx.textTertiary)
+
+        let trimmedInput = importInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        let canSubmit = !trimmedInput.isEmpty && !isImportingPlaylist
+        Button {
+            guard canSubmit else { return }
+            let val = trimmedInput
+            showImportSheet = false
+            importInput = ""
+            onImportExternalPlaylist(val)
+        } label: {
+            Text("立即导入歌单")
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundColor(lx.onAccent.opacity(canSubmit ? 1.0 : 0.65))
+                .frame(maxWidth: .infinity)
+                .frame(height: 48)
+                .background(lx.accent.opacity(canSubmit ? 1.0 : 0.30))
+                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .disabled(!canSubmit)
+    }
+
+    @ViewBuilder
+    private var importBackupFileModeBody: some View {
+        Button {
+            guard !isImportingPlaylist else { return }
+            pendingImportBackupAfterDismiss = true
+            showImportSheet = false
+        } label: {
+            VStack(spacing: 8) {
+                ZStack {
+                    Circle()
+                        .fill(lx.accentSoft)
+                        .frame(width: 44, height: 44)
+                    Image(systemName: "folder.fill")
+                        .font(.system(size: 19, weight: .semibold))
+                        .foregroundColor(lx.accent)
+                }
+                Text("选择 .json / .lxmc 备份文件")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundColor(lx.textPrimary)
+                Text("兼容轻雪与原版洛雪音乐（LX Music）单歌单及全量备份")
+                    .font(.system(size: 12))
+                    .foregroundColor(lx.textSecondary)
+                    .multilineTextAlignment(.center)
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 16)
+            .frame(maxWidth: .infinity)
+            .frame(height: 132)
+            .background(lx.surfaceElevated)
+            .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .stroke(lx.hairline, lineWidth: 0.8)
+            )
+        }
+        .buttonStyle(.plain)
+        .disabled(isImportingPlaylist)
+
+        Text("非破坏性合并恢复：保留已有曲目，自动去重合并收藏与同名歌单")
+            .font(.system(size: 12))
+            .foregroundColor(lx.textTertiary)
+
+        Button {
+            guard !isImportingPlaylist else { return }
+            pendingImportBackupAfterDismiss = true
+            showImportSheet = false
+        } label: {
+            Text("选择备份文件")
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundColor(lx.onAccent)
+                .frame(maxWidth: .infinity)
+                .frame(height: 48)
+                .background(lx.accent)
+                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .disabled(isImportingPlaylist)
     }
 
     private func bentoCard(

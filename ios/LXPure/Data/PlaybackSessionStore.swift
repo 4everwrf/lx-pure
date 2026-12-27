@@ -9,6 +9,38 @@ struct RestoredPlaybackSession: Equatable, Sendable {
     let queueSource: PlaybackQueueSource?
     let activeQualityBadge: String?
     let activeProviderName: String?
+    let activeListeningTrackId: String?
+    let activeListeningStartedAt: Int64?
+    let activeListeningAccumulatedMs: Int64?
+    let activeListeningEventId: String?
+
+    init(
+        queue: [Track],
+        currentIndex: Int,
+        positionMs: Int64,
+        durationMs: Int64,
+        repeatMode: RepeatMode,
+        queueSource: PlaybackQueueSource?,
+        activeQualityBadge: String?,
+        activeProviderName: String?,
+        activeListeningTrackId: String? = nil,
+        activeListeningStartedAt: Int64? = nil,
+        activeListeningAccumulatedMs: Int64? = nil,
+        activeListeningEventId: String? = nil
+    ) {
+        self.queue = queue
+        self.currentIndex = currentIndex
+        self.positionMs = positionMs
+        self.durationMs = durationMs
+        self.repeatMode = repeatMode
+        self.queueSource = queueSource
+        self.activeQualityBadge = activeQualityBadge
+        self.activeProviderName = activeProviderName
+        self.activeListeningTrackId = activeListeningTrackId
+        self.activeListeningStartedAt = activeListeningStartedAt
+        self.activeListeningAccumulatedMs = activeListeningAccumulatedMs
+        self.activeListeningEventId = activeListeningEventId
+    }
 }
 
 /// Atomic, split-file persistence for the active playback queue and cursor position.
@@ -108,7 +140,11 @@ final class PlaybackSessionStore: @unchecked Sendable {
             activeQualityBadge: trackMatched
                 ? (cursorSnapshot?.activeQualityBadge ?? currentTrack.bestQualityBadge)
                 : currentTrack.bestQualityBadge,
-            activeProviderName: trackMatched ? cursorSnapshot?.activeProviderName : nil
+            activeProviderName: trackMatched ? cursorSnapshot?.activeProviderName : nil,
+            activeListeningTrackId: trackMatched ? cursorSnapshot?.activeListeningTrackId : nil,
+            activeListeningStartedAt: trackMatched ? cursorSnapshot?.activeListeningStartedAt : nil,
+            activeListeningAccumulatedMs: trackMatched ? cursorSnapshot?.activeListeningAccumulatedMs : nil,
+            activeListeningEventId: trackMatched ? cursorSnapshot?.activeListeningEventId : nil
         )
     }
 
@@ -121,6 +157,7 @@ final class PlaybackSessionStore: @unchecked Sendable {
         repeatMode: RepeatMode,
         activeQualityBadge: String?,
         activeProviderName: String?,
+        activeListeningSnapshot: ActiveListeningSessionSnapshot? = nil,
         synchronous: Bool = false
     ) {
         if queue.isEmpty {
@@ -146,6 +183,10 @@ final class PlaybackSessionStore: @unchecked Sendable {
             slicedIndex = safeIdx - start
         }
         let activeTrackId = queue[safeIdx].id
+        let matchedListening: ActiveListeningSessionSnapshot? = {
+            guard let snap = activeListeningSnapshot, snap.trackId == activeTrackId else { return nil }
+            return snap
+        }()
 
         let queueWork = {
             if !self.isLatestQueueGen(qGen) { return }
@@ -173,7 +214,11 @@ final class PlaybackSessionStore: @unchecked Sendable {
                 repeatMode: repeatMode,
                 activeQualityBadge: activeQualityBadge,
                 activeProviderName: activeProviderName,
-                updatedAt: now
+                updatedAt: now,
+                activeListeningTrackId: matchedListening?.trackId,
+                activeListeningStartedAt: matchedListening?.startedAtEpochMs,
+                activeListeningAccumulatedMs: matchedListening?.accumulatedMs,
+                activeListeningEventId: matchedListening?.eventId
             )
             guard let cursorData = try? JSONEncoder().encode(cursorSnap) else { return }
             if !self.isLatestCursorGen(cGen) { return }
@@ -198,12 +243,17 @@ final class PlaybackSessionStore: @unchecked Sendable {
         repeatMode: RepeatMode,
         activeQualityBadge: String?,
         activeProviderName: String?,
+        activeListeningSnapshot: ActiveListeningSessionSnapshot? = nil,
         synchronous: Bool = false
     ) {
         guard currentIndex >= 0, let trackId = currentTrackId, !trackId.isEmpty else { return }
         let now = Int64(Date().timeIntervalSince1970 * 1000)
         let cUrl = cursorURL
         let cGen = nextCursorGeneration()
+        let matchedListening: ActiveListeningSessionSnapshot? = {
+            guard let snap = activeListeningSnapshot, snap.trackId == trackId else { return nil }
+            return snap
+        }()
 
         let work = {
             if !self.isLatestCursorGen(cGen) { return }
@@ -216,7 +266,11 @@ final class PlaybackSessionStore: @unchecked Sendable {
                 repeatMode: repeatMode,
                 activeQualityBadge: activeQualityBadge,
                 activeProviderName: activeProviderName,
-                updatedAt: now
+                updatedAt: now,
+                activeListeningTrackId: matchedListening?.trackId,
+                activeListeningStartedAt: matchedListening?.startedAtEpochMs,
+                activeListeningAccumulatedMs: matchedListening?.accumulatedMs,
+                activeListeningEventId: matchedListening?.eventId
             )
             guard let cursorData = try? JSONEncoder().encode(cursorSnap) else { return }
             if !self.isLatestCursorGen(cGen) { return }

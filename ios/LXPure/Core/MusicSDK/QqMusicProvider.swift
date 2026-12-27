@@ -19,8 +19,34 @@ final class QqMusicProvider: Sendable {
     }
 
     func search(query: String, page: Int = 1, limit: Int = 25) async -> [Track] {
-        let searchId = UUID().uuidString.replacingOccurrences(of: "-", with: "").uppercased() +
-            String(Int.random(in: 10000...99999))
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+        let safePage = max(page, 1)
+        let primary = await searchViaMusicsFcg(
+            host: "u6.y.qq.com",
+            query: trimmed,
+            page: safePage,
+            limit: limit
+        )
+        if !primary.isEmpty { return primary }
+        if Task.isCancelled { return [] }
+
+        let fallback1 = await searchViaMusicsFcg(
+            host: "u.y.qq.com",
+            query: trimmed,
+            page: safePage,
+            limit: limit
+        )
+        if !fallback1.isEmpty { return fallback1 }
+        if Task.isCancelled || safePage != 1 { return [] }
+
+        return await searchViaSmartbox(query: trimmed, limit: limit)
+    }
+
+    private func searchViaMusicsFcg(host: String, query: String, page: Int, limit: Int) async -> [Track] {
+        let searchId = Self.generateNumericDigits(count: 17)
+        let guid = Self.generateRandomHex32Upper()
+        let wid = Self.generateNumericDigits(count: 19)
 
         let payload = JsonSafe.stringify([
             "comm": [
@@ -28,12 +54,12 @@ final class QqMusicProvider: Sendable {
                 "_os_version": "6.2.9200-2",
                 "ct": "19",
                 "cv": "2151",
-                "guid": "1F70E520B2EAA7D25E11760783C53CA9",
+                "guid": guid,
                 "patch": "118",
                 "tmeAppID": "qqmusic",
                 "tmeLoginType": 0,
                 "uin": "0",
-                "wid": "7223299733393904640"
+                "wid": wid
             ] as [String: Any],
             "music.search.SearchCgiService": [
                 "module": "music.search.SearchCgiService",
@@ -51,28 +77,128 @@ final class QqMusicProvider: Sendable {
         ])
 
         let sign = QqSign.zzcSign(payload)
-        guard let url = URL(string: "https://u.y.qq.com/cgi-bin/musics.fcg?sign=\(sign)") else { return [] }
+        guard let url = URL(string: "https://\(host)/cgi-bin/musics.fcg?sign=\(sign)") else { return [] }
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
+        req.setValue("https://y.qq.com/", forHTTPHeaderField: "Referer")
         req.setValue("QQMusic 14090508(android 12)", forHTTPHeaderField: "User-Agent")
         req.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
         req.httpBody = Data(payload.utf8)
 
         guard let (data, resp) = try? await session.data(for: req),
-              let httpResp = resp as? HTTPURLResponse, (200..<300).contains(httpResp.statusCode),
-              let root = JsonSafe.parseObject(data),
-              let svc = JsonSafe.asObject(root["music.search.SearchCgiService"]),
-              let dataObj = JsonSafe.asObject(svc["data"]),
-              let bodyObj = JsonSafe.asObject(dataObj["body"]),
-              let songObj = JsonSafe.asObject(bodyObj["song"]),
-              let list = JsonSafe.asArray(songObj["list"]) else {
+              let httpResp = resp as? HTTPURLResponse,
+              (200..<300).contains(httpResp.statusCode) else {
             return []
         }
+        return parseQqSearchBody(data)
+    }
 
+    private func searchViaSmartbox(query: String, limit: Int) async -> [Track] {
+        let encoded = urlEncodeFormComponent(query)
+        guard let url = URL(string: "https://c.y.qq.com/splcloud/fcgi-bin/smartbox_new.fcg?key=\(encoded)&format=json") else {
+            return []
+        }
+        var req = URLRequest(url: url)
+        req.setValue("https://y.qq.com/", forHTTPHeaderField: "Referer")
+        req.setValue("QQMusic 14090508(android 12)", forHTTPHeaderField: "User-Agent")
+
+        guard let (data, resp) = try? await session.data(for: req),
+              let httpResp = resp as? HTTPURLResponse,
+              (200..<300).contains(httpResp.statusCode) else {
+            return []
+        }
+        return Array(parseSmartboxBody(data).prefix(max(limit, 1)))
+    }
+
+    func parseQqSearchBody(_ data: Data) -> [Track] {
+        guard let root = JsonSafe.parseObject(data) else { return [] }
+        if let rootCode = JsonSafe.asInt(root["code"]), rootCode != 0 {
+            return []
+        }
+        guard let svc = JsonSafe.asObject(root["music.search.SearchCgiService"]),
+              JsonSafe.asInt(svc["code"]) == 0,
+              let dataObj = JsonSafe.asObject(svc["data"]) else {
+            return []
+        }
+        if let dataCode = JsonSafe.asInt(dataObj["code"]), dataCode != 0 {
+            return []
+        }
+        guard let bodyObj = JsonSafe.asObject(dataObj["body"]),
+              let songObj = JsonSafe.asObject(bodyObj["song"]),
+              let list = JsonSafe.asArray(songObj["list"]),
+              !list.isEmpty else {
+            return []
+        }
         return list.compactMap { el in
             guard let item = JsonSafe.asObject(el) else { return nil }
             return parseQqSong(item)
         }
+    }
+
+    func parseSmartboxBody(_ data: Data) -> [Track] {
+        guard let root = JsonSafe.parseObject(data) else { return [] }
+        if let code = JsonSafe.asInt(root["code"]), code != 0 {
+            return []
+        }
+        guard let dataObj = JsonSafe.asObject(root["data"]),
+              let songObj = JsonSafe.asObject(dataObj["song"]),
+              let itemList = JsonSafe.asArray(songObj["itemlist"]) else {
+            return []
+        }
+
+        return itemList.compactMap { el -> Track? in
+            guard let item = JsonSafe.asObject(el),
+                  let mid = JsonSafe.asNonBlankString(item["mid"]) else {
+                return nil
+            }
+            let title = FormatUtils.decodeHtml(JsonSafe.asNonBlankString(item["name"]))
+            guard !title.isEmpty else { return nil }
+            let rawSinger = FormatUtils.decodeHtml(JsonSafe.asNonBlankString(item["singer"]))
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let artist = rawSinger.isEmpty ? "未知歌手" : rawSinger
+            let artistNames = rawSinger.isEmpty
+                ? []
+                : ArtistParser.extractArtists(rawArtist: rawSinger, structuredArtists: [])
+            let songId = JsonSafe.asNonBlankString(item["id"]) ?? JsonSafe.asNonBlankString(item["docid"])
+
+            return Track(
+                id: "tx_\(mid)",
+                title: title,
+                artist: artist,
+                album: "",
+                source: .tx,
+                songmid: mid,
+                durationMs: 0,
+                coverUrl: nil,
+                albumId: nil,
+                albumMid: nil,
+                strMediaMid: mid,
+                songId: songId,
+                qualities: [QualityInfo(type: "128k")],
+                artistNames: artistNames
+            )
+        }
+    }
+
+    private static func generateNumericDigits(count: Int) -> String {
+        guard count > 0 else { return "" }
+        var out = String()
+        out.reserveCapacity(count)
+        out.append(String(Int.random(in: 1...9)))
+        for _ in 1..<count {
+            out.append(String(Int.random(in: 0...9)))
+        }
+        return out
+    }
+
+    private static func generateRandomHex32Upper() -> String {
+        let alphabet: [Character] = Array("0123456789ABCDEF")
+        var out = String()
+        out.reserveCapacity(32)
+        for _ in 0..<32 {
+            out.append(alphabet[Int.random(in: 0..<16)])
+        }
+        return out
     }
 
     func getHotPlaylists(page: Int = 1, limit: Int = 20) async -> [OnlinePlaylist] {

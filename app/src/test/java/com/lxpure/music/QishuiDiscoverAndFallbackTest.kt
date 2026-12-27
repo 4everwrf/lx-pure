@@ -570,19 +570,15 @@ class QishuiDiscoverAndFallbackTest {
                         """
                         {
                           "code": 200,
-                          "data": {
-                            "resources": [
+                          "result": {
+                            "songs": [
                               {
-                                "baseInfo": {
-                                  "simpleSongData": {
-                                    "id": 222,
-                                    "name": "夜曲",
-                                    "ar": [{"name": "周杰伦"}],
-                                    "al": {"id": 10, "name": "十一月的萧邦", "picUrl": "https://p1.music.126.net/a.jpg"},
-                                    "dt": 226000,
-                                    "privilege": {"maxbr": 999000}
-                                  }
-                                }
+                                "id": 222,
+                                "name": "夜曲",
+                                "ar": [{"name": "周杰伦"}],
+                                "al": {"id": 10, "name": "十一月的萧邦", "picUrl": "https://p1.music.126.net/a.jpg"},
+                                "dt": 226000,
+                                "privilege": {"maxbr": 999000}
                               }
                             ]
                           }
@@ -740,19 +736,15 @@ class QishuiDiscoverAndFallbackTest {
                         """
                         {
                           "code": 200,
-                          "data": {
-                            "resources": [
+                          "result": {
+                            "songs": [
                               {
-                                "baseInfo": {
-                                  "simpleSongData": {
-                                    "id": 222,
-                                    "name": "夜曲",
-                                    "ar": [{"name": "周杰伦"}],
-                                    "al": {"id": 10, "name": "十一月的萧邦", "picUrl": "https://p1.music.126.net/a.jpg"},
-                                    "dt": 226000,
-                                    "privilege": {"maxbr": 999000}
-                                  }
-                                }
+                                "id": 222,
+                                "name": "夜曲",
+                                "ar": [{"name": "周杰伦"}],
+                                "al": {"id": 10, "name": "十一月的萧邦", "picUrl": "https://p1.music.126.net/a.jpg"},
+                                "dt": 226000,
+                                "privilege": {"maxbr": 999000}
                               }
                             ]
                           }

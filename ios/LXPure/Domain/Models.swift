@@ -579,11 +579,15 @@ struct AppSettings: Codable, Equatable, Sendable {
     var showTranslationLyrics: Bool = true
     var wifiOnlyHighQuality: Bool = true
     var disableAutoPlayOnLaunch: Bool = true
+    var dynamicIconMode: DynamicIconMode = .auto
+    var dynamicIconFrostDormancy: Bool = true
+    var manualIconTier: AppIconTier = .default
 
     enum CodingKeys: String, CodingKey {
         case preferredQuality, autoFallbackSource, themeMode
         case fluidAmbientBackground, showTranslationLyrics, wifiOnlyHighQuality
         case disableAutoPlayOnLaunch
+        case dynamicIconMode, dynamicIconFrostDormancy, manualIconTier
     }
 
     init(
@@ -593,7 +597,10 @@ struct AppSettings: Codable, Equatable, Sendable {
         fluidAmbientBackground: Bool = true,
         showTranslationLyrics: Bool = true,
         wifiOnlyHighQuality: Bool = true,
-        disableAutoPlayOnLaunch: Bool = true
+        disableAutoPlayOnLaunch: Bool = true,
+        dynamicIconMode: DynamicIconMode = .auto,
+        dynamicIconFrostDormancy: Bool = true,
+        manualIconTier: AppIconTier = .default
     ) {
         self.preferredQuality = preferredQuality
         self.autoFallbackSource = autoFallbackSource
@@ -602,6 +609,9 @@ struct AppSettings: Codable, Equatable, Sendable {
         self.showTranslationLyrics = showTranslationLyrics
         self.wifiOnlyHighQuality = wifiOnlyHighQuality
         self.disableAutoPlayOnLaunch = disableAutoPlayOnLaunch
+        self.dynamicIconMode = dynamicIconMode
+        self.dynamicIconFrostDormancy = dynamicIconFrostDormancy
+        self.manualIconTier = manualIconTier
     }
 
     init(from decoder: Decoder) throws {
@@ -622,6 +632,17 @@ struct AppSettings: Codable, Equatable, Sendable {
         self.showTranslationLyrics = (try? c.decodeIfPresent(Bool.self, forKey: .showTranslationLyrics)) ?? true
         self.wifiOnlyHighQuality = (try? c.decodeIfPresent(Bool.self, forKey: .wifiOnlyHighQuality)) ?? true
         self.disableAutoPlayOnLaunch = (try? c.decodeIfPresent(Bool.self, forKey: .disableAutoPlayOnLaunch)) ?? true
+        if let rawIconMode = try? c.decodeIfPresent(String.self, forKey: .dynamicIconMode) {
+            self.dynamicIconMode = DynamicIconMode.fromId(rawIconMode)
+        } else {
+            self.dynamicIconMode = .auto
+        }
+        self.dynamicIconFrostDormancy = (try? c.decodeIfPresent(Bool.self, forKey: .dynamicIconFrostDormancy)) ?? true
+        if let rawTier = try? c.decodeIfPresent(String.self, forKey: .manualIconTier) {
+            self.manualIconTier = AppIconTier.fromId(rawTier)
+        } else {
+            self.manualIconTier = .default
+        }
     }
 }
 
@@ -676,6 +697,10 @@ struct PlaybackCursorSnapshot: Codable, Sendable {
     var activeQualityBadge: String? = nil
     var activeProviderName: String? = nil
     var updatedAt: Int64 = 0
+    var activeListeningTrackId: String? = nil
+    var activeListeningStartedAt: Int64? = nil
+    var activeListeningAccumulatedMs: Int64? = nil
+    var activeListeningEventId: String? = nil
 
     enum CodingKeys: String, CodingKey {
         case version
@@ -687,6 +712,10 @@ struct PlaybackCursorSnapshot: Codable, Sendable {
         case activeQualityBadge
         case activeProviderName
         case updatedAt
+        case activeListeningTrackId
+        case activeListeningStartedAt
+        case activeListeningAccumulatedMs
+        case activeListeningEventId
     }
 
     init(
@@ -698,7 +727,11 @@ struct PlaybackCursorSnapshot: Codable, Sendable {
         repeatMode: RepeatMode = .listLoop,
         activeQualityBadge: String? = nil,
         activeProviderName: String? = nil,
-        updatedAt: Int64 = 0
+        updatedAt: Int64 = 0,
+        activeListeningTrackId: String? = nil,
+        activeListeningStartedAt: Int64? = nil,
+        activeListeningAccumulatedMs: Int64? = nil,
+        activeListeningEventId: String? = nil
     ) {
         self.version = version
         self.currentIndex = currentIndex
@@ -709,6 +742,10 @@ struct PlaybackCursorSnapshot: Codable, Sendable {
         self.activeQualityBadge = activeQualityBadge
         self.activeProviderName = activeProviderName
         self.updatedAt = updatedAt
+        self.activeListeningTrackId = activeListeningTrackId
+        self.activeListeningStartedAt = activeListeningStartedAt
+        self.activeListeningAccumulatedMs = activeListeningAccumulatedMs
+        self.activeListeningEventId = activeListeningEventId
     }
 
     init(from decoder: Decoder) throws {
@@ -722,6 +759,10 @@ struct PlaybackCursorSnapshot: Codable, Sendable {
         activeQualityBadge = try? c.decodeIfPresent(String.self, forKey: .activeQualityBadge)
         activeProviderName = try? c.decodeIfPresent(String.self, forKey: .activeProviderName)
         updatedAt = (try? c.decodeIfPresent(Int64.self, forKey: .updatedAt)) ?? 0
+        activeListeningTrackId = try? c.decodeIfPresent(String.self, forKey: .activeListeningTrackId)
+        activeListeningStartedAt = try? c.decodeIfPresent(Int64.self, forKey: .activeListeningStartedAt)
+        activeListeningAccumulatedMs = try? c.decodeIfPresent(Int64.self, forKey: .activeListeningAccumulatedMs)
+        activeListeningEventId = try? c.decodeIfPresent(String.self, forKey: .activeListeningEventId)
     }
 }
 

@@ -990,7 +990,7 @@ private fun AnnualTopTracksChapter(
     val tracks = report.topTracks.take(5)
     val songOfYear = tracks.firstOrNull() ?: return
     val runners = tracks.drop(1)
-    val maxListened = songOfYear.listenedMs.coerceAtLeast(1L)
+    val maxListened = tracks.maxOf { it.listenedMs }.coerceAtLeast(1L)
     val isHeroCurrent = currentTrackId == songOfYear.track.id
 
     Column(
@@ -1075,7 +1075,7 @@ private fun AnnualTopTracksChapter(
                         overflow = TextOverflow.Ellipsis
                     )
                     Text(
-                        text = "这一年循环 ${songOfYear.playCount} 次 · 陪伴你 ${formatMonthlyDurationCn(songOfYear.listenedMs)}",
+                        text = "这一年播放 ${songOfYear.playCount} 次 · 陪伴你 ${formatMonthlyDurationCn(songOfYear.listenedMs)}",
                         style = MaterialTheme.typography.labelSmall.copy(
                             fontFamily = FontFamily.Serif,
                             fontSize = 12.sp
@@ -1138,12 +1138,6 @@ private fun AnnualFramelessTrackRow(
     isPlaying: Boolean,
     onClick: () -> Unit
 ) {
-    val trailingCaption = if (stat.completedPlayCount > 0) {
-        "完播 ${stat.completedPlayCount} 次"
-    } else {
-        formatMonthlyDurationCn(stat.listenedMs)
-    }
-
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -1219,15 +1213,29 @@ private fun AnnualFramelessTrackRow(
         if (isCurrent && isPlaying) {
             MiniEqualizerIndicator(isPlaying = true, color = AnnualChampagneBright)
         } else {
-            Text(
-                text = trailingCaption,
-                style = MaterialTheme.typography.labelSmall.copy(
-                    fontFamily = FontFamily.Serif,
-                    fontSize = 11.5.sp
-                ),
-                color = AnnualSubInk,
-                maxLines = 1
-            )
+            Column(
+                horizontalAlignment = Alignment.End,
+                verticalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
+                Text(
+                    text = "播放 ${stat.playCount} 次",
+                    style = MaterialTheme.typography.labelSmall.copy(
+                        fontFamily = FontFamily.Serif,
+                        fontSize = 11.5.sp
+                    ),
+                    color = AnnualSubInk,
+                    maxLines = 1
+                )
+                Text(
+                    text = formatMonthlyCompactDurationEn(stat.listenedMs),
+                    style = MaterialTheme.typography.labelSmall.copy(
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 10.5.sp
+                    ),
+                    color = AnnualMutedInk,
+                    maxLines = 1
+                )
+            }
         }
     }
 }
@@ -1634,7 +1642,7 @@ private fun AnnualMidnightAndArchiveChapter(
                     AnnualVerticalHairline()
                     AnnualFramelessMetricCell(
                         value = "${report.playlistsCount}",
-                        label = "自建歌单",
+                        label = "我的歌单",
                         valueColor = AnnualIvory,
                         modifier = Modifier.weight(1f)
                     )

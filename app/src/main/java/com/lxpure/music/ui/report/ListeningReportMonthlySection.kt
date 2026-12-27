@@ -70,6 +70,7 @@ import com.lxpure.music.ui.components.MiniEqualizerIndicator
 import java.time.LocalDate
 import java.time.YearMonth
 import java.util.Locale
+import kotlin.math.roundToInt
 
 internal val MonthlySkyBlue = Color(0xFFB5DAEE)
 internal val MonthlyInk = Color(0xFF111318)
@@ -382,7 +383,7 @@ private fun MonthlySkyBlueHeroBand(report: ListeningReport) {
             )
             MonthlyHeroStatCell(
                 value = "${report.completedTrackPlays}",
-                label = "完播曲目",
+                label = "完播次数",
                 modifier = Modifier.weight(1f)
             )
             Box(
@@ -642,7 +643,7 @@ private fun MonthlyCircadianWaveBand(report: ListeningReport) {
 
 @Composable
 private fun MonthlyStudioMatrixBand(report: ListeningReport) {
-    val yearMonth = remember(report.activeDayKeys, report.year) {
+    val yearMonth = remember(report.activeDayKeys, report.periodLabel, report.year) {
         resolveMonthlyYearMonth(report)
     }
     val daysInMonth = yearMonth.lengthOfMonth()
@@ -738,7 +739,7 @@ private fun MonthlyStudioMatrixBand(report: ListeningReport) {
         // Active Days Badge + Header
         Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             Box(
@@ -755,17 +756,27 @@ private fun MonthlyStudioMatrixBand(report: ListeningReport) {
                         fontWeight = FontWeight.ExtraBold,
                         letterSpacing = 0.8.sp
                     ),
-                    color = MonthlyAcidLime
+                    color = MonthlyAcidLime,
+                    maxLines = 1,
+                    softWrap = false
                 )
             }
 
             Text(
-                text = "本月活跃记录 · 本月日历",
+                text = if (activeDaySet.isEmpty() && report.activeDays > 0) {
+                    "历史估算 · 后续聆听逐日点亮"
+                } else {
+                    "本月活跃记录 · 本月日历"
+                },
                 style = MaterialTheme.typography.labelMedium.copy(
-                    fontSize = 12.sp,
+                    fontSize = 11.sp,
                     fontWeight = FontWeight.Bold
                 ),
-                color = MonthlyInk
+                color = MonthlyInk,
+                textAlign = TextAlign.End,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
             )
         }
 
@@ -863,7 +874,7 @@ private fun MonthlyHeavyRotationBand(
     val hero = tracks.firstOrNull() ?: return
     val runners = tracks.drop(1)
     val totalMs = report.totalListenedMs.coerceAtLeast(1L)
-    val maxTrackMs = hero.listenedMs.coerceAtLeast(1L)
+    val maxTrackMs = tracks.maxOf { it.listenedMs }.coerceAtLeast(1L)
     val heroShareRatio = (hero.listenedMs.toFloat() / totalMs.toFloat()).coerceIn(0f, 1f)
     val isHeroCurrent = currentTrackId == hero.track.id
 
@@ -1008,7 +1019,7 @@ private fun MonthlyHeavyRotationBand(
                 Spacer(Modifier.height(4.dp))
 
                 Text(
-                    text = "${formatMonthlyDurationCn(hero.listenedMs)} · 占总时长 ${
+                    text = "播放 ${hero.playCount} 次 · ${formatMonthlyDurationCn(hero.listenedMs)} · 占总时长 ${
                         String.format(Locale.US, "%.1f%%", heroShareRatio * 100f)
                     }",
                     style = MaterialTheme.typography.labelSmall.copy(
@@ -1017,7 +1028,7 @@ private fun MonthlyHeavyRotationBand(
                         fontWeight = FontWeight.Bold
                     ),
                     color = MonthlyInk.copy(alpha = 0.78f),
-                    maxLines = 1,
+                    maxLines = 2,
                     overflow = TextOverflow.Ellipsis
                 )
 
@@ -1139,10 +1150,10 @@ private fun MonthlyRankedTrackRow(
             MiniEqualizerIndicator(isPlaying = true, color = MonthlyKleinBlue)
         } else {
             Text(
-                text = formatMonthlyCompactDurationEn(stat.listenedMs),
+                text = "${stat.playCount}次 · ${formatMonthlyCompactDurationEn(stat.listenedMs)}",
                 style = MaterialTheme.typography.labelMedium.copy(
                     fontFamily = FontFamily.Monospace,
-                    fontSize = 12.sp,
+                    fontSize = 11.5.sp,
                     fontWeight = FontWeight.Bold
                 ),
                 color = MonthlyInk,
@@ -1872,16 +1883,21 @@ private fun MonthlyBandKickerRow(
 // SHARED MONTHLY FORMATTING & DATE HELPERS (used by Screen + Poster Renderer)
 // ─────────────────────────────────────────────────────────────────────────────
 
+private val MONTHLY_PERIOD_LABEL_REGEX = Regex("(\\d{4})\\s*年\\s*(\\d{1,2})\\s*月")
+
 internal fun formatMonthlyHeroDuration(totalListenedMs: Long): Pair<String, String> {
     val safeMs = totalListenedMs.coerceAtLeast(0L)
-    val totalMinutesFloat = safeMs / 60_000f
     return when {
-        totalMinutesFloat >= 60f -> {
+        safeMs >= 3_600_000L -> {
             val hours = safeMs / 3_600_000.0
-            val num = if (hours >= 100.0) "${hours.toInt()}" else String.format(Locale.US, "%.1f", hours)
+            val num = if (hours >= 100.0) {
+                "${hours.roundToInt()}"
+            } else {
+                String.format(Locale.US, "%.1f", hours).removeSuffix(".0")
+            }
             num to "HOURS"
         }
-        totalMinutesFloat >= 1f -> "${totalMinutesFloat.toInt()}" to "MINUTES"
+        safeMs >= 60_000L -> "${safeMs / 60_000L}" to "MINUTES"
         safeMs > 0L -> "${(safeMs / 1_000L).coerceAtLeast(1L)}" to "SECONDS"
         else -> "0" to "MINUTES"
     }
@@ -1906,12 +1922,19 @@ internal fun resolveMonthlyYearMonth(report: ListeningReport): YearMonth {
     val parsed = report.activeDayKeys.firstOrNull()?.let { key ->
         runCatching { LocalDate.parse(key) }.getOrNull()
     }
-    return if (parsed != null) {
-        YearMonth.of(parsed.year, parsed.monthValue)
-    } else {
-        val now = LocalDate.now()
-        YearMonth.of(now.year, now.monthValue)
+    if (parsed != null) {
+        return YearMonth.of(parsed.year, parsed.monthValue)
     }
+    val match = MONTHLY_PERIOD_LABEL_REGEX.find(report.periodLabel)
+    if (match != null) {
+        val year = match.groupValues[1].toIntOrNull()
+        val month = match.groupValues[2].toIntOrNull()
+        if (year != null && month != null && month in 1..12) {
+            return YearMonth.of(year, month)
+        }
+    }
+    val now = LocalDate.now()
+    return YearMonth.of(now.year, now.monthValue)
 }
 
 internal fun extractActiveDaysForMonth(
@@ -1941,14 +1964,14 @@ internal fun formatMonthlyDurationCn(ms: Long): String {
 
 internal fun formatMonthlyCompactDurationEn(ms: Long): String {
     val safeMs = ms.coerceAtLeast(0L)
-    val totalSec = safeMs / 1_000L
-    val mins = totalSec / 60L
-    return when {
-        mins >= 60L -> "${mins / 60L}h${mins % 60L}m"
-        mins >= 1L -> "${mins}m"
-        totalSec > 0L -> "${totalSec}s"
-        else -> "0s"
+    if (safeMs == 0L) return "0m"
+    if (safeMs < 60_000L) return "${(safeMs / 1_000L).coerceAtLeast(1L)}s"
+    if (safeMs < 3_600_000L) return "${safeMs / 60_000L}m"
+    val hours = safeMs / 3_600_000.0
+    if (hours >= 100.0) {
+        return "${hours.roundToInt()}h"
     }
+    return "${String.format(Locale.US, "%.1f", hours).removeSuffix(".0")}h"
 }
 
 internal fun formatSessionMmSs(ms: Long): String {

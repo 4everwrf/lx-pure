@@ -1,6 +1,8 @@
 package com.lxpure.music.data.repository
 
 import androidx.room.withTransaction
+import com.lxpure.music.data.backup.ParsedPlaylistBackup
+import com.lxpure.music.data.backup.PlaylistBackupCodec
 import com.lxpure.music.data.local.AppDatabase
 import com.lxpure.music.data.local.FavoriteEntity
 import com.lxpure.music.data.local.HistoryEntity
@@ -15,6 +17,7 @@ import com.lxpure.music.data.local.roomJson
 import com.lxpure.music.domain.model.DownloadRecord
 import com.lxpure.music.domain.model.LegacyHistoryRecord
 import com.lxpure.music.domain.model.ListeningEvent
+import com.lxpure.music.domain.model.ListeningIconSummary
 import com.lxpure.music.domain.model.ListeningReport
 import com.lxpure.music.domain.model.ListeningReportBuilder
 import com.lxpure.music.domain.model.ListeningReportPeriod
@@ -51,6 +54,53 @@ data class AddTracksResult(
     val duplicateCount: Int,
     val skippedLimitCount: Int = 0
 )
+
+data class ImportPlaylistBackupSummary(
+    val hasAnyContent: Boolean,
+    val addedFavoritesCount: Int = 0,
+    val createdPlaylistsCount: Int = 0,
+    val mergedPlaylistsCount: Int = 0,
+    val addedPlaylistTracksCount: Int = 0,
+    val truncatedTracksCount: Int = 0,
+    val skippedPlaylistLimitCount: Int = 0
+) {
+    fun formatUserMessage(): String {
+        if (!hasAnyContent) {
+            return "备份文件中没有可导入的歌单或曲目"
+        }
+        if (addedFavoritesCount == 0 &&
+            createdPlaylistsCount == 0 &&
+            mergedPlaylistsCount == 0 &&
+            skippedPlaylistLimitCount == 0 &&
+            truncatedTracksCount == 0
+        ) {
+            return "备份中的歌单与曲目均已存在，无需重复导入"
+        }
+        val parts = mutableListOf<String>()
+        if (addedFavoritesCount > 0) {
+            parts.add("新增 $addedFavoritesCount 首喜欢")
+        }
+        if (createdPlaylistsCount > 0) {
+            parts.add("新建 $createdPlaylistsCount 个歌单")
+        }
+        if (mergedPlaylistsCount > 0) {
+            parts.add("合并更新 $mergedPlaylistsCount 个同名歌单")
+        }
+        val base = if (parts.isNotEmpty()) {
+            "导入完成：${parts.joinToString("，")}"
+        } else {
+            "未导入新增内容"
+        }
+        val notices = mutableListOf<String>()
+        if (truncatedTracksCount > 0) {
+            notices.add("超出单列表上限截断 $truncatedTracksCount 首")
+        }
+        if (skippedPlaylistLimitCount > 0) {
+            notices.add("歌单总数达上限跳过 $skippedPlaylistLimitCount 个")
+        }
+        return if (notices.isEmpty()) base else "$base（${notices.joinToString("，")}）"
+    }
+}
 
 class LibraryRepository(private val db: AppDatabase) {
 
@@ -366,6 +416,262 @@ class LibraryRepository(private val db: AppDatabase) {
         db.playlistDao().observeTracks(playlistId).map { list -> list.mapNotNull { it.toTrackOrNull() } }
             .flowOn(Dispatchers.Default)
 
+    suspend fun exportFavoritesPlaylistJson(): Result<String> = withContext(Dispatchers.IO) {
+        val tracks = db.favoriteDao().getAllOnce().mapNotNull { it.toTrackOrNull() }
+        if (tracks.isEmpty()) {
+            Result.failure(IllegalArgumentException("“我喜欢的”中还没有可导出的歌曲"))
+        } else {
+            Result.success(PlaylistBackupCodec.buildFavoritesPlaylistJson(tracks))
+        }
+    }
+
+    internal suspend fun exportUserPlaylistJsonInternal(
+        playlistId: Long,
+        runInTransaction: suspend (suspend () -> Result<Pair<UserPlaylist, List<Track>>>) -> Result<Pair<UserPlaylist, List<Track>>> = { block ->
+            db.withTransaction { block() }
+        }
+    ): Result<Pair<UserPlaylist, String>> = withContext(Dispatchers.IO) {
+        val snapshot = runInTransaction {
+            val entity = db.playlistDao().getById(playlistId)
+                ?: return@runInTransaction Result.failure(IllegalArgumentException("未找到该歌单"))
+            val tracks = db.playlistDao().getTracksOnce(playlistId).mapNotNull { it.toTrackOrNull() }
+            val playlist = UserPlaylist(
+                id = entity.id,
+                name = entity.name,
+                coverUrl = entity.coverUrl,
+                description = entity.description,
+                sourceUrl = entity.sourceUrl,
+                trackCount = tracks.size,
+                createdAt = entity.createdAt
+            )
+            Result.success(playlist to tracks)
+        }.getOrElse { return@withContext Result.failure(it) }
+        val (playlist, tracks) = snapshot
+        Result.success(playlist to PlaylistBackupCodec.buildSingleUserPlaylistJson(playlist, tracks))
+    }
+
+    suspend fun exportUserPlaylistJson(playlistId: Long): Result<Pair<UserPlaylist, String>> =
+        exportUserPlaylistJsonInternal(playlistId)
+
+    internal suspend fun exportAllPlaylistsBackupJsonInternal(
+        runInTransaction: suspend (suspend () -> Pair<List<Track>, List<Pair<UserPlaylist, List<Track>>>>) -> Pair<List<Track>, List<Pair<UserPlaylist, List<Track>>>> = { block ->
+            db.withTransaction { block() }
+        }
+    ): Result<String> = withContext(Dispatchers.IO) {
+        val (favoritesList, playlistsWithTracks) = runInTransaction {
+            val favs = db.favoriteDao().getAllOnce().mapNotNull { it.toTrackOrNull() }
+            val playlistEntities = db.playlistDao().getAllPlaylistsOnce()
+            val pairs = playlistEntities.map { entity ->
+                val tracks = db.playlistDao().getTracksOnce(entity.id).mapNotNull { it.toTrackOrNull() }
+                val domain = UserPlaylist(
+                    id = entity.id,
+                    name = entity.name,
+                    coverUrl = entity.coverUrl,
+                    description = entity.description,
+                    sourceUrl = entity.sourceUrl,
+                    trackCount = tracks.size,
+                    createdAt = entity.createdAt
+                )
+                domain to tracks
+            }
+            favs to pairs
+        }
+        PlaylistBackupCodec.buildFullBackupJson(favoritesList, playlistsWithTracks)
+    }
+
+    suspend fun exportAllPlaylistsBackupJson(): Result<String> =
+        exportAllPlaylistsBackupJsonInternal()
+
+    internal suspend fun importPlaylistBackupInternal(
+        parsed: ParsedPlaylistBackup,
+        nowEpochMs: Long = System.currentTimeMillis(),
+        runInTransaction: suspend (suspend () -> ImportPlaylistBackupSummary) -> ImportPlaylistBackupSummary = { block ->
+            db.withTransaction { block() }
+        }
+    ): ImportPlaylistBackupSummary = withContext(Dispatchers.IO) {
+        if (!parsed.hasAnyContent) {
+            return@withContext ImportPlaylistBackupSummary(hasAnyContent = false)
+        }
+        runInTransaction {
+            var truncatedTracksCount = 0
+
+            // 1. Non-destructive merge into Favorites (cap total <= 10,000; preserve [F1, F2, ...] at top)
+            val existingFavEntities = db.favoriteDao().getAllOnce()
+            val existingFavIds = existingFavEntities.mapTo(HashSet(existingFavEntities.size)) { it.trackId }
+            val uniqueNewFavorites = ArrayList<Track>()
+            for (track in parsed.favoritesTracks) {
+                if (existingFavIds.add(track.id)) {
+                    uniqueNewFavorites.add(track)
+                }
+            }
+            val favRemaining = (PlaylistBackupCodec.MAX_FAVORITES_TRACKS - existingFavEntities.size).coerceAtLeast(0)
+            val acceptedFavorites = if (uniqueNewFavorites.size <= favRemaining) {
+                uniqueNewFavorites
+            } else {
+                uniqueNewFavorites.take(favRemaining)
+            }
+            truncatedTracksCount += (uniqueNewFavorites.size - acceptedFavorites.size).coerceAtLeast(0)
+
+            if (acceptedFavorites.isNotEmpty()) {
+                val maxExistingFavTime = existingFavEntities.maxOfOrNull { it.addedAt } ?: 0L
+                val favBaseNow = maxOf(nowEpochMs, maxExistingFavTime + 1L)
+                val favEntities = acceptedFavorites.mapIndexed { idx, track ->
+                    FavoriteEntity(
+                        trackId = track.id,
+                        trackJson = roomJson.encodeToString(track),
+                        addedAt = favBaseNow + (acceptedFavorites.size - 1 - idx)
+                    )
+                }
+                favEntities.chunked(500).forEach { batch ->
+                    db.favoriteDao().upsertAll(batch)
+                }
+            }
+
+            // 2. Non-destructive merge / creation of User Playlists (preserve [P1, P2, ...] order)
+            val existingPlaylists = db.playlistDao().getAllPlaylistsOnce()
+            val playlistByName = LinkedHashMap<String, PlaylistEntity>(existingPlaylists.size + parsed.userPlaylists.size)
+            for (entity in existingPlaylists) {
+                val norm = normalizePlaylistName(entity.name)
+                if (!playlistByName.containsKey(norm)) {
+                    playlistByName[norm] = entity
+                }
+            }
+
+            var simulatedTotal = existingPlaylists.size
+            val plannedNewNames = HashSet<String>()
+            for (imported in parsed.userPlaylists) {
+                val normName = normalizePlaylistName(imported.name)
+                if (!playlistByName.containsKey(normName) && !plannedNewNames.contains(normName)) {
+                    if (simulatedTotal < MAX_TOTAL_PLAYLISTS) {
+                        plannedNewNames.add(normName)
+                        simulatedTotal++
+                    }
+                }
+            }
+            val newPlaylistsCount = plannedNewNames.size
+            val maxExistingPlaylistTime = existingPlaylists.maxOfOrNull { it.createdAt } ?: 0L
+            val plBaseNow = maxOf(nowEpochMs, maxExistingPlaylistTime + 1L)
+
+            var currentTotalPlaylists = existingPlaylists.size
+            var createIdx = 0
+            var addedPlaylistTracksCount = 0
+            var skippedPlaylistLimitCount = 0
+            val newlyCreatedIds = HashSet<Long>()
+            val mergedPlaylistIds = HashSet<Long>()
+
+            for (imported in parsed.userPlaylists) {
+                val normName = normalizePlaylistName(imported.name)
+                val existing = playlistByName[normName]
+                if (existing != null) {
+                    val wasCoverBlank = existing.coverUrl.isNullOrBlank()
+                    val wasDescBlank = existing.description.isBlank()
+                    val wasSourceBlank = existing.sourceUrl.isNullOrBlank()
+
+                    val addRes = addTracksToPlaylistInternal(
+                        playlistId = existing.id,
+                        tracks = imported.tracks,
+                        prepend = false
+                    )
+                    addedPlaylistTracksCount += addRes.addedCount
+                    truncatedTracksCount += addRes.skippedLimitCount
+
+                    val currentDbCover = db.playlistDao().getById(existing.id)?.coverUrl
+                    val nextCover = if (wasCoverBlank) {
+                        imported.coverUrl?.trim()?.takeIf { it.isNotEmpty() }
+                            ?: currentDbCover?.takeIf { it.isNotBlank() }
+                    } else {
+                        existing.coverUrl
+                    }
+                    val nextDesc = if (wasDescBlank && imported.description.isNotBlank()) {
+                        imported.description
+                    } else {
+                        existing.description
+                    }
+                    val importedSource = imported.sourceUrl?.trim()?.takeIf { it.isNotEmpty() }
+                    val nextSource = if (wasSourceBlank && importedSource != null) {
+                        importedSource
+                    } else {
+                        existing.sourceUrl
+                    }
+
+                    val metaFilled = (wasCoverBlank && !nextCover.isNullOrBlank()) ||
+                        (wasDescBlank && nextDesc.isNotBlank()) ||
+                        (wasSourceBlank && !nextSource.isNullOrBlank())
+
+                    if (metaFilled || nextCover != currentDbCover) {
+                        db.playlistDao().updateImportMetadata(
+                            id = existing.id,
+                            coverUrl = nextCover,
+                            description = nextDesc,
+                            sourceUrl = nextSource
+                        )
+                        playlistByName[normName] = existing.copy(
+                            coverUrl = nextCover,
+                            description = nextDesc,
+                            sourceUrl = nextSource
+                        )
+                    }
+
+                    if (existing.id !in newlyCreatedIds && (addRes.addedCount > 0 || metaFilled)) {
+                        mergedPlaylistIds.add(existing.id)
+                    }
+                } else {
+                    if (currentTotalPlaylists < MAX_TOTAL_PLAYLISTS) {
+                        val assignedCreatedAt = plBaseNow + (newPlaylistsCount - 1 - createIdx).coerceAtLeast(0)
+                        createIdx++
+                        currentTotalPlaylists++
+
+                        val (acceptedTracks, _, skippedLimit) = planPlaylistTrackAdditions(
+                            existingTrackIds = emptySet(),
+                            tracksToAdd = imported.tracks
+                        )
+                        truncatedTracksCount += skippedLimit
+
+                        val explicitCover = imported.coverUrl?.trim()?.takeIf { it.isNotEmpty() }
+                        val cover = explicitCover
+                            ?: acceptedTracks.firstOrNull { !it.coverUrl.isNullOrBlank() }?.coverUrl
+
+                        val entityToInsert = PlaylistEntity(
+                            name = normName,
+                            coverUrl = cover,
+                            description = imported.description,
+                            sourceUrl = imported.sourceUrl?.trim()?.takeIf { it.isNotEmpty() },
+                            createdAt = assignedCreatedAt
+                        )
+                        val newId = db.playlistDao().insert(entityToInsert)
+                        newlyCreatedIds.add(newId)
+                        playlistByName[normName] = entityToInsert.copy(id = newId)
+
+                        if (acceptedTracks.isNotEmpty()) {
+                            val addRes = addTracksToPlaylistInternal(
+                                playlistId = newId,
+                                tracks = acceptedTracks,
+                                prepend = false
+                            )
+                            addedPlaylistTracksCount += addRes.addedCount
+                            truncatedTracksCount += addRes.skippedLimitCount
+                        }
+                    } else {
+                        skippedPlaylistLimitCount++
+                    }
+                }
+            }
+
+            ImportPlaylistBackupSummary(
+                hasAnyContent = true,
+                addedFavoritesCount = acceptedFavorites.size,
+                createdPlaylistsCount = newlyCreatedIds.size,
+                mergedPlaylistsCount = mergedPlaylistIds.size,
+                addedPlaylistTracksCount = addedPlaylistTracksCount,
+                truncatedTracksCount = truncatedTracksCount,
+                skippedPlaylistLimitCount = skippedPlaylistLimitCount
+            )
+        }
+    }
+
+    suspend fun importPlaylistBackup(parsed: ParsedPlaylistBackup): ImportPlaylistBackupSummary =
+        importPlaylistBackupInternal(parsed)
+
     suspend fun saveSearchQuery(query: String) = withContext(Dispatchers.IO) {
         val trimmed = query.trim()
         if (trimmed.isNotEmpty()) {
@@ -380,6 +686,41 @@ class LibraryRepository(private val db: AppDatabase) {
 
     suspend fun clearSearchHistory() = db.searchHistoryDao().clear()
 
+    private fun mergeListeningTextField(
+        existingValue: String,
+        incomingValue: String,
+        placeholder: String?,
+        isStale: Boolean
+    ): String {
+        val existingTrimmed = existingValue.trim()
+        val incomingTrimmed = incomingValue.trim()
+        val existingIsMissing = existingTrimmed.isEmpty() || (placeholder != null && existingTrimmed == placeholder)
+        val incomingIsValid = incomingTrimmed.isNotEmpty() && (placeholder == null || incomingTrimmed != placeholder)
+        return if (isStale) {
+            if (existingIsMissing && incomingIsValid) incomingValue
+            else if (existingTrimmed.isEmpty() && incomingTrimmed.isNotEmpty()) incomingValue
+            else existingValue
+        } else {
+            if (incomingIsValid) incomingValue
+            else if (existingTrimmed.isEmpty() && incomingTrimmed.isNotEmpty()) incomingValue
+            else existingValue
+        }
+    }
+
+    private fun mergeListeningCoverUrl(
+        existingCover: String?,
+        incomingCover: String?,
+        isStale: Boolean
+    ): String? {
+        val existingValid = existingCover?.takeIf { it.isNotBlank() }
+        val incomingValid = incomingCover?.takeIf { it.isNotBlank() }
+        return if (isStale) {
+            existingValid ?: incomingValid
+        } else {
+            incomingValid ?: existingValid
+        }
+    }
+
     internal suspend fun recordListeningEventInternal(
         event: ListeningEvent,
         notifyVersion: Boolean = true,
@@ -388,10 +729,52 @@ class LibraryRepository(private val db: AppDatabase) {
     ) = withContext(listeningEventDispatcher) {
         runInTransaction {
             val dao = daoProvider()
-            val existingId = dao.findIdBySession(event.trackId, event.startedAt)
-            val entity = ListeningEventEntity.fromDomain(event).copy(id = existingId ?: 0L)
+            val existing = dao.findBySession(event.trackId, event.startedAt)
+            val entity = if (existing != null) {
+                val isStale = event.listenedMs < existing.listenedMs
+                val mergedDurationMs = if (isStale) {
+                    if (existing.durationMs > 0L) existing.durationMs else event.durationMs
+                } else {
+                    if (event.durationMs > 0L) event.durationMs else existing.durationMs
+                }
+                val mergedTitle = mergeListeningTextField(
+                    existingValue = existing.title,
+                    incomingValue = event.title,
+                    placeholder = "未知曲目",
+                    isStale = isStale
+                )
+                val mergedArtist = mergeListeningTextField(
+                    existingValue = existing.artist,
+                    incomingValue = event.artist,
+                    placeholder = "未知歌手",
+                    isStale = isStale
+                )
+                val mergedAlbum = mergeListeningTextField(
+                    existingValue = existing.album,
+                    incomingValue = event.album,
+                    placeholder = null,
+                    isStale = isStale
+                )
+                val mergedCoverUrl = mergeListeningCoverUrl(
+                    existingCover = existing.coverUrl,
+                    incomingCover = event.coverUrl,
+                    isStale = isStale
+                )
+                ListeningEventEntity.fromDomain(event).copy(
+                    id = existing.id,
+                    listenedMs = maxOf(existing.listenedMs, event.listenedMs),
+                    durationMs = mergedDurationMs,
+                    title = mergedTitle,
+                    artist = mergedArtist,
+                    album = mergedAlbum,
+                    coverUrl = mergedCoverUrl,
+                    sourceCode = event.sourceCode.ifBlank { existing.sourceCode }
+                )
+            } else {
+                ListeningEventEntity.fromDomain(event).copy(id = 0L)
+            }
             dao.insert(entity)
-            if (existingId == null && dao.countAll() > MAX_STORED_EVENTS) {
+            if (existing == null && dao.countAll() > MAX_STORED_EVENTS) {
                 dao.pruneOlderThan(MAX_STORED_EVENTS)
             }
         }
@@ -434,6 +817,18 @@ class LibraryRepository(private val db: AppDatabase) {
 
     suspend fun clearListeningData(nowEpochMs: Long = System.currentTimeMillis()) =
         clearListeningDataInternal(nowEpochMs = nowEpochMs)
+
+    suspend fun loadListeningIconSummary(): ListeningIconSummary = withContext(Dispatchers.IO) {
+        val dao = db.listeningEventDao()
+        val totalMs = dao.getTotalListenedMsOnce().coerceAtLeast(0L)
+        val dayKeys = dao.getDistinctActiveDayKeysOnce()
+            .filter { it.isNotBlank() }
+            .toSet()
+        ListeningIconSummary(
+            totalListenedMs = totalMs,
+            activeDayKeys = dayKeys
+        )
+    }
 
     suspend fun loadListeningReport(
         period: ListeningReportPeriod,

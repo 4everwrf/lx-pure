@@ -307,7 +307,10 @@ data class AppSettings(
     val fluidAmbientBackground: Boolean = true,
     val showTranslationLyrics: Boolean = true,
     val wifiOnlyHighQuality: Boolean = true,
-    val disableAutoPlayOnLaunch: Boolean = true
+    val disableAutoPlayOnLaunch: Boolean = true,
+    val dynamicIconMode: DynamicIconMode = DynamicIconMode.AUTO,
+    val dynamicIconFrostDormancy: Boolean = true,
+    val manualIconTier: AppIconTier = AppIconTier.DEFAULT
 )
 
 @Serializable
@@ -350,5 +353,8 @@ data class PlaybackCursorSnapshot(
     val repeatMode: String = RepeatMode.LIST_LOOP.name,
     val activeQualityBadge: String? = null,
     val activeProviderName: String? = null,
-    val updatedAt: Long = 0L
+    val updatedAt: Long = 0L,
+    val activeListeningTrackId: String? = null,
+    val activeListeningStartedAt: Long? = null,
+    val activeListeningAccumulatedMs: Long? = null
 )

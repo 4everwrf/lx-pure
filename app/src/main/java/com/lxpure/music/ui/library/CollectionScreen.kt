@@ -27,7 +27,12 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Code
+import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Description
+import androidx.compose.material.icons.rounded.IosShare
+import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
@@ -35,10 +40,13 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -55,6 +63,7 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.input.ImeAction
@@ -66,10 +75,12 @@ import com.lxpure.music.domain.model.DownloadRecord
 import com.lxpure.music.domain.model.DownloadStatus
 import com.lxpure.music.domain.model.Track
 import com.lxpure.music.ui.components.AlbumArtwork
+import com.lxpure.music.ui.components.SyncDialogSystemBars
 import com.lxpure.music.ui.components.TrackListFastScroller
 import com.lxpure.music.ui.components.TrackListItem
 import com.lxpure.music.ui.theme.LocalLxColors
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun CollectionDetailScreen(
     title: String,
@@ -82,6 +93,8 @@ fun CollectionDetailScreen(
     showScanAction: Boolean = false,
     showClearAction: Boolean = false,
     showDeletePlaylistAction: Boolean = false,
+    enableExportAction: Boolean = false,
+    shareableSourceUrl: String? = null,
     enableTrackSearch: Boolean = false,
     searchScopeKey: String = "",
     allowBackToExitSearch: Boolean = true,
@@ -92,7 +105,11 @@ fun CollectionDetailScreen(
     onTrackMore: (Track) -> Unit,
     onScanLocal: (() -> Unit)? = null,
     onClearAction: (() -> Unit)? = null,
-    onDeletePlaylist: (() -> Unit)? = null
+    onDeletePlaylist: (() -> Unit)? = null,
+    onCopyTracksPlainText: (() -> Unit)? = null,
+    onExportPlainTextFile: (() -> Unit)? = null,
+    onExportLxJsonFile: (() -> Unit)? = null,
+    onCopySourceUrl: ((String) -> Unit)? = null
 ) {
     val lxColors = LocalLxColors.current
     val focusManager = LocalFocusManager.current
@@ -101,6 +118,8 @@ fun CollectionDetailScreen(
 
     var isSearchActive by remember(searchScopeKey) { mutableStateOf(false) }
     var searchQuery by remember(searchScopeKey) { mutableStateOf("") }
+    var showExportSheet by remember(searchScopeKey) { mutableStateOf(false) }
+    val canShowExportAction = enableExportAction && (tracks.isNotEmpty() || shareableSourceUrl != null)
 
     val normalizedQuery = remember(searchQuery) {
         PlaylistTrackSearchHelper.normalizeQuery(searchQuery)
@@ -192,6 +211,21 @@ fun CollectionDetailScreen(
                         imageVector = Icons.Rounded.Search,
                         contentDescription = "搜索歌单内歌曲",
                         tint = if (isSearchActive) lxColors.accent else lxColors.textPrimary
+                    )
+                }
+            }
+            if (canShowExportAction) {
+                IconButton(
+                    onClick = {
+                        focusManager.clearFocus(force = true)
+                        keyboardController?.hide()
+                        showExportSheet = true
+                    }
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.IosShare,
+                        contentDescription = "导出或分享歌单",
+                        tint = lxColors.textPrimary
                     )
                 }
             }
@@ -459,6 +493,132 @@ fun CollectionDetailScreen(
                     )
                 }
             }
+        }
+    }
+
+    if (showExportSheet && canShowExportAction) {
+        ModalBottomSheet(
+            onDismissRequest = { showExportSheet = false },
+            containerColor = lxColors.surfaceElevated,
+            contentColor = lxColors.textPrimary
+        ) {
+            SyncDialogSystemBars(useLightSystemBars = !lxColors.isDark)
+            Column(modifier = Modifier.padding(bottom = 28.dp)) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 22.dp, vertical = 8.dp)
+                ) {
+                    Text(
+                        text = "导出歌单",
+                        style = MaterialTheme.typography.titleLarge,
+                        color = lxColors.textPrimary
+                    )
+                    Spacer(Modifier.height(2.dp))
+                    Text(
+                        text = "$title · ${tracks.size} 首歌曲",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = lxColors.textSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+
+                HorizontalDivider(
+                    modifier = Modifier.padding(vertical = 8.dp),
+                    color = lxColors.hairline
+                )
+
+                if (tracks.isNotEmpty()) {
+                    if (onCopyTracksPlainText != null) {
+                        ExportActionSheetRow(
+                            icon = Icons.Rounded.ContentCopy,
+                            title = "复制曲目文本（歌名 - 歌手）",
+                            subtitle = "可直接粘贴至网易云 / QQ / 汽水音乐「文字导歌」",
+                            onClick = {
+                                showExportSheet = false
+                                onCopyTracksPlainText()
+                            }
+                        )
+                    }
+                    if (onExportPlainTextFile != null) {
+                        ExportActionSheetRow(
+                            icon = Icons.Rounded.Description,
+                            title = "导出纯文本文件 (.txt)",
+                            subtitle = "保存每行一首的歌名与歌手列表",
+                            onClick = {
+                                showExportSheet = false
+                                onExportPlainTextFile()
+                            }
+                        )
+                    }
+                    if (onExportLxJsonFile != null) {
+                        ExportActionSheetRow(
+                            icon = Icons.Rounded.Code,
+                            title = "导出洛雪兼容歌单 (.json)",
+                            subtitle = "兼容轻雪与原版洛雪音乐 (LX Music) 单列表导入",
+                            onClick = {
+                                showExportSheet = false
+                                onExportLxJsonFile()
+                            }
+                        )
+                    }
+                }
+
+                if (shareableSourceUrl != null && onCopySourceUrl != null) {
+                    ExportActionSheetRow(
+                        icon = Icons.Rounded.Link,
+                        title = "复制原歌单链接",
+                        subtitle = shareableSourceUrl,
+                        onClick = {
+                            showExportSheet = false
+                            onCopySourceUrl(shareableSourceUrl)
+                        }
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ExportActionSheetRow(
+    icon: ImageVector,
+    title: String,
+    subtitle: String,
+    onClick: () -> Unit
+) {
+    val lxColors = LocalLxColors.current
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+            .padding(horizontal = 22.dp, vertical = 13.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = lxColors.accent,
+            modifier = Modifier.size(22.dp)
+        )
+        Spacer(Modifier.width(16.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.titleMedium,
+                color = lxColors.textPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Spacer(Modifier.height(2.dp))
+            Text(
+                text = subtitle,
+                style = MaterialTheme.typography.bodyMedium,
+                color = lxColors.textSecondary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
         }
     }
 }

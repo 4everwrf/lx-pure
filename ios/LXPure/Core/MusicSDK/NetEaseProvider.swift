@@ -20,39 +20,16 @@ final class NetEaseProvider: Sendable {
     }
 
     func search(query: String, page: Int = 1, limit: Int = 25) async -> [Track] {
-        let eapiRes = await searchViaEapi(query: query, page: page, limit: limit)
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+        let safePage = max(page, 1)
+        let eapiRes = await searchViaEapiCloudSearch(query: trimmed, page: safePage, limit: limit)
         if !eapiRes.isEmpty { return eapiRes }
-        return await searchViaWeapi(query: query, page: page, limit: limit)
+        if Task.isCancelled { return [] }
+        return await searchViaApiCloudSearch(query: trimmed, page: safePage, limit: limit)
     }
 
-    private func searchViaEapi(query: String, page: Int, limit: Int) async -> [Track] {
-        let payload = JsonSafe.stringify([
-            "keyword": query,
-            "needCorrect": "1",
-            "channel": "typing",
-            "offset": limit * (page - 1),
-            "scene": "normal",
-            "total": page == 1,
-            "limit": limit
-        ])
-        let formParams = NetEaseCrypto.eapi(path: "/api/search/song/list/page", jsonBody: payload)
-        guard let body = await postForm(url: "https://interface.music.163.com/eapi/batch", params: formParams),
-              let root = JsonSafe.parseObject(body),
-              JsonSafe.asInt(root["code"]) == 200,
-              let dataObj = JsonSafe.asObject(root["data"]),
-              let resources = JsonSafe.asArray(dataObj["resources"]) else {
-            return []
-        }
-
-        return resources.compactMap { el in
-            guard let item = JsonSafe.asObject(el),
-                  let baseInfo = JsonSafe.asObject(item["baseInfo"]),
-                  let song = JsonSafe.asObject(baseInfo["simpleSongData"]) else { return nil }
-            return parseSongObj(song, privilege: JsonSafe.asObject(song["privilege"]))
-        }
-    }
-
-    private func searchViaWeapi(query: String, page: Int, limit: Int) async -> [Track] {
+    private func searchViaEapiCloudSearch(query: String, page: Int, limit: Int) async -> [Track] {
         let payload = JsonSafe.stringify([
             "s": query,
             "type": 1,
@@ -60,15 +37,34 @@ final class NetEaseProvider: Sendable {
             "offset": limit * (page - 1),
             "total": true
         ])
-        let formParams = NetEaseCrypto.weapi(jsonBody: payload)
-        guard let body = await postForm(url: "https://music.163.com/weapi/cloudsearch/get/web", params: formParams),
-              let root = JsonSafe.parseObject(body),
+        let formParams = NetEaseCrypto.eapi(path: "/api/cloudsearch/pc", jsonBody: payload)
+        guard let body = await postForm(url: "https://interface.music.163.com/eapi/cloudsearch/pc", params: formParams) else {
+            return []
+        }
+        return parseCloudSearchSongs(from: body)
+    }
+
+    private func searchViaApiCloudSearch(query: String, page: Int, limit: Int) async -> [Track] {
+        let formParams: [String: String] = [
+            "s": query,
+            "type": "1",
+            "limit": "\(limit)",
+            "offset": "\(limit * (page - 1))",
+            "total": "true"
+        ]
+        guard let body = await postForm(url: "https://music.163.com/api/cloudsearch/pc", params: formParams) else {
+            return []
+        }
+        return parseCloudSearchSongs(from: body)
+    }
+
+    func parseCloudSearchSongs(from body: String) -> [Track] {
+        guard let root = JsonSafe.parseObject(body),
               JsonSafe.asInt(root["code"]) == 200,
               let resultObj = JsonSafe.asObject(root["result"]),
               let songs = JsonSafe.asArray(resultObj["songs"]) else {
             return []
         }
-
         return songs.compactMap { el in
             guard let song = JsonSafe.asObject(el) else { return nil }
             return parseSongObj(song, privilege: JsonSafe.asObject(song["privilege"]))

@@ -138,6 +138,13 @@ data class ListeningReport(
     val closingQuote: String = ""
 )
 
+data class ActiveListeningSessionSnapshot(
+    val trackId: String,
+    val startedAtEpochMs: Long,
+    val accumulatedMs: Long,
+    val lastPositionMs: Long?
+)
+
 /**
  * Pure, framework-independent tracker that converts live playing ticks into settled
  * [ListeningEvent] ledger rows while filtering quick skips, handling pause/resume continuity,
@@ -150,12 +157,18 @@ class ListeningSessionTracker {
     private var lastPositionMs: Long? = null
     private var startedAtEpochMs: Long = 0L
     private var lastCheckpointedMs: Long = 0L
+    private var pausedFromMonotonicMs: Long? = null
+    private var pausedFromPositionMs: Long? = null
+    private var pausedAtMonotonicMs: Long? = null
+    private var pausedCreditedMs: Long = 0L
 
     companion object {
         const val MIN_EFFECTIVE_LISTEN_MS: Long = com.lxpure.music.domain.model.MIN_EFFECTIVE_LISTEN_MS
         const val MAX_TICK_DELTA_MS: Long = com.lxpure.music.domain.model.MAX_TICK_DELTA_MS
         const val MAX_SINGLE_SESSION_MS: Long = com.lxpure.music.domain.model.MAX_SINGLE_SESSION_MS
         const val MAX_STORED_EVENTS: Int = com.lxpure.music.domain.model.MAX_STORED_EVENTS
+        private const val MAX_RESTORE_AGE_MS: Long = 12L * 3_600_000L
+        private const val PAUSED_RECOVERY_WINDOW_MS: Long = 3_000L
 
         fun effectiveThresholdMs(durationMs: Long): Long {
             return if (durationMs in 1L..SHORT_TRACK_DURATION_LIMIT_MS) {
@@ -164,6 +177,52 @@ class ListeningSessionTracker {
                 MIN_EFFECTIVE_LISTEN_MS
             }
         }
+    }
+
+    @Synchronized
+    fun exportActiveSessionSnapshot(): ActiveListeningSessionSnapshot? {
+        val track = activeTrack ?: return null
+        if (accumulatedMs <= 0L || startedAtEpochMs <= 0L) return null
+        return ActiveListeningSessionSnapshot(
+            trackId = track.id,
+            startedAtEpochMs = startedAtEpochMs,
+            accumulatedMs = accumulatedMs,
+            lastPositionMs = lastPositionMs
+        )
+    }
+
+    @Synchronized
+    fun restorePausedSession(
+        track: Track,
+        startedAtEpochMs: Long,
+        accumulatedMs: Long,
+        lastPositionMs: Long?,
+        nowEpochMs: Long = System.currentTimeMillis(),
+        zoneId: ZoneId = ZoneId.systemDefault()
+    ): Boolean {
+        if (startedAtEpochMs <= 0L) return false
+        if (accumulatedMs !in 1L..MAX_SINGLE_SESSION_MS) return false
+        if (nowEpochMs < startedAtEpochMs) return false
+        if (nowEpochMs - startedAtEpochMs > MAX_RESTORE_AGE_MS) return false
+
+        val startDayKey = Instant.ofEpochMilli(startedAtEpochMs).atZone(zoneId)
+            .toLocalDate().format(DateTimeFormatter.ISO_LOCAL_DATE)
+        val nowDayKey = Instant.ofEpochMilli(nowEpochMs).atZone(zoneId)
+            .toLocalDate().format(DateTimeFormatter.ISO_LOCAL_DATE)
+        if (startDayKey != nowDayKey) return false
+
+        activeTrack = track
+        this.accumulatedMs = accumulatedMs
+        this.startedAtEpochMs = startedAtEpochMs
+        this.lastTickMonotonicMs = null
+        this.lastPositionMs = lastPositionMs?.takeIf { it >= 0L }
+        this.lastCheckpointedMs = if (accumulatedMs >= effectiveThresholdMs(track.durationMs)) {
+            accumulatedMs
+        } else {
+            0L
+        }
+        clearPausedRecoveryAnchor()
+        return true
     }
 
     @Synchronized
@@ -186,6 +245,7 @@ class ListeningSessionTracker {
             return settled
         }
 
+        clearPausedRecoveryAnchor()
         advanceElapsed(nowMonotonicMs = nowMonotonicMs, positionMs = positionMs)
         activeTrack = mergeImprovedMetadata(current, track)
         return null
@@ -197,7 +257,19 @@ class ListeningSessionTracker {
         positionMs: Long? = null
     ) {
         if (lastTickMonotonicMs != null) {
+            val prevMono = lastTickMonotonicMs!!
+            val prevPos = lastPositionMs
+            val accBefore = accumulatedMs
             advanceElapsed(nowMonotonicMs = nowMonotonicMs, positionMs = positionMs)
+            val credited = (accumulatedMs - accBefore).coerceAtLeast(0L)
+            if (prevPos != null) {
+                pausedFromMonotonicMs = prevMono
+                pausedFromPositionMs = prevPos
+                pausedAtMonotonicMs = nowMonotonicMs
+                pausedCreditedMs = credited
+            } else {
+                clearPausedRecoveryAnchor()
+            }
         } else if (positionMs != null && positionMs >= 0L) {
             lastPositionMs = positionMs
         }
@@ -210,6 +282,7 @@ class ListeningSessionTracker {
         newPositionMs: Long,
         nowMonotonicMs: Long
     ) {
+        clearPausedRecoveryAnchor()
         if (lastTickMonotonicMs != null) {
             advanceElapsed(
                 nowMonotonicMs = nowMonotonicMs,
@@ -227,8 +300,24 @@ class ListeningSessionTracker {
         nowMonotonicMs: Long? = null,
         finalPositionMs: Long? = null
     ): ListeningEvent? {
-        if (activeTrack != null && nowMonotonicMs != null && lastTickMonotonicMs != null) {
-            advanceElapsed(nowMonotonicMs = nowMonotonicMs, positionMs = finalPositionMs)
+        if (activeTrack != null && nowMonotonicMs != null) {
+            if (lastTickMonotonicMs != null) {
+                advanceElapsed(nowMonotonicMs = nowMonotonicMs, positionMs = finalPositionMs)
+            } else if (finalPositionMs != null &&
+                pausedAtMonotonicMs != null &&
+                pausedFromMonotonicMs != null &&
+                pausedFromPositionMs != null
+            ) {
+                val pausedAt = pausedAtMonotonicMs!!
+                val sincePause = nowMonotonicMs - pausedAt
+                if (sincePause in 0L..PAUSED_RECOVERY_WINDOW_MS && finalPositionMs > pausedFromPositionMs!!) {
+                    val wallDelta = (pausedAt - pausedFromMonotonicMs!!).coerceIn(0L, MAX_SINGLE_SESSION_MS)
+                    val posDelta = finalPositionMs - pausedFromPositionMs!!
+                    val desired = posDelta.coerceAtMost(wallDelta * 2L + 1_500L)
+                    val extra = (desired - pausedCreditedMs).coerceAtLeast(0L)
+                    accumulatedMs = (accumulatedMs + extra).coerceAtMost(MAX_SINGLE_SESSION_MS)
+                }
+            }
         }
         val track = activeTrack
         val listened = accumulatedMs.coerceIn(0L, MAX_SINGLE_SESSION_MS)
@@ -310,6 +399,7 @@ class ListeningSessionTracker {
         lastPositionMs = positionMs?.takeIf { it >= 0L }
         startedAtEpochMs = nowEpochMs
         lastCheckpointedMs = 0L
+        clearPausedRecoveryAnchor()
     }
 
     private fun reset() {
@@ -319,6 +409,14 @@ class ListeningSessionTracker {
         lastPositionMs = null
         startedAtEpochMs = 0L
         lastCheckpointedMs = 0L
+        clearPausedRecoveryAnchor()
+    }
+
+    private fun clearPausedRecoveryAnchor() {
+        pausedFromMonotonicMs = null
+        pausedFromPositionMs = null
+        pausedAtMonotonicMs = null
+        pausedCreditedMs = 0L
     }
 
     private fun mergeImprovedMetadata(current: Track, latest: Track): Track {
@@ -641,10 +739,12 @@ object ListeningReportBuilder {
             activeDayKeys = activeDayKeys,
             weekdayListenRatio = weekdayListenRatio,
             sessionMetrics = sessionMetrics,
+            hourlyMs = hourlyMs,
             hourlyMinutes = hourlyMinutes,
             peakHour = peakHour,
             peakHourLabel = peakHourLabel,
             lateNightTrack = lateNightTrack,
+            monthlyMs = monthlyMs,
             monthlyMinutes = monthlyMinutes,
             peakMonth = peakMonth,
             platformCounts = platformCounts,
@@ -775,10 +875,12 @@ object ListeningReportBuilder {
             activeDayKeys = activeDayKeys,
             weekdayListenRatio = weekdayListenRatio,
             sessionMetrics = sessionMetrics,
+            hourlyMs = hourlyMs,
             hourlyMinutes = hourlyMinutes,
             peakHour = peakHour,
             peakHourLabel = peakHourLabel,
             lateNightTrack = lateNightTrack,
+            monthlyMs = monthlyMs,
             monthlyMinutes = monthlyMinutes,
             peakMonth = peakMonth,
             platformCounts = platformCounts,
@@ -803,10 +905,12 @@ object ListeningReportBuilder {
         activeDayKeys: List<String>,
         weekdayListenRatio: Float,
         sessionMetrics: SessionMetrics,
+        hourlyMs: LongArray,
         hourlyMinutes: List<Int>,
         peakHour: Int?,
         peakHourLabel: String?,
         lateNightTrack: RankedTrackStat?,
+        monthlyMs: LongArray,
         monthlyMinutes: List<Int>,
         peakMonth: Int?,
         platformCounts: Map<MusicSource, Int>,
@@ -826,10 +930,10 @@ object ListeningReportBuilder {
             .firstOrNull { it.playCount >= 2 }
             ?.toRankedTrackStat()
         val quarterlyMinutes = listOf(
-            (0..2).sumOf { monthlyMinutes.getOrElse(it) { 0 } },
-            (3..5).sumOf { monthlyMinutes.getOrElse(it) { 0 } },
-            (6..8).sumOf { monthlyMinutes.getOrElse(it) { 0 } },
-            (9..11).sumOf { monthlyMinutes.getOrElse(it) { 0 } }
+            msToDisplayMinutes((0..2).sumOf { monthlyMs.getOrElse(it) { 0L } }),
+            msToDisplayMinutes((3..5).sumOf { monthlyMs.getOrElse(it) { 0L } }),
+            msToDisplayMinutes((6..8).sumOf { monthlyMs.getOrElse(it) { 0L } }),
+            msToDisplayMinutes((9..11).sumOf { monthlyMs.getOrElse(it) { 0L } })
         )
 
         val (topArtists, uniqueArtistCount) = buildArtistStats(trackAccums)
@@ -849,7 +953,7 @@ object ListeningReportBuilder {
 
         val persona = resolvePersona(
             hasPreciseHourlyData = hasPreciseHourlyData,
-            hourlyMinutes = hourlyMinutes,
+            hourlyMs = hourlyMs,
             totalListenedMs = totalListenedMs,
             totalPlayCount = totalPlayCount,
             completedTrackPlays = completedTrackPlays,
@@ -937,7 +1041,7 @@ object ListeningReportBuilder {
     ): ListeningReport {
         val persona = resolvePersona(
             hasPreciseHourlyData = false,
-            hourlyMinutes = List(24) { 0 },
+            hourlyMs = LongArray(24),
             totalListenedMs = 0L,
             totalPlayCount = 0,
             completedTrackPlays = 0,
@@ -1132,7 +1236,7 @@ object ListeningReportBuilder {
 
     private fun resolvePersona(
         hasPreciseHourlyData: Boolean,
-        hourlyMinutes: List<Int>,
+        hourlyMs: LongArray,
         totalListenedMs: Long,
         totalPlayCount: Int,
         completedTrackPlays: Int,
@@ -1153,24 +1257,24 @@ object ListeningReportBuilder {
         favoritesCount: Int,
         totalPlaylistTracksCount: Int
     ): MusicPersona {
-        val totalHourly = hourlyMinutes.sum()
-        val lateNightRatio = if (hasPreciseHourlyData && totalHourly > 0) {
-            listOf(22, 23, 0, 1, 2, 3, 4).sumOf { hourlyMinutes.getOrElse(it) { 0 } }.toFloat() / totalHourly.toFloat()
+        val totalHourlyMs = hourlyMs.sum()
+        val lateNightRatio = if (hasPreciseHourlyData && totalHourlyMs > 0L) {
+            (listOf(22, 23, 0, 1, 2, 3, 4).sumOf { hourlyMs.getOrElse(it) { 0L } }.toDouble() / totalHourlyMs.toDouble()).toFloat()
         } else {
             0f
         }
-        val morningRatio = if (hasPreciseHourlyData && totalHourly > 0) {
-            (5..9).sumOf { hourlyMinutes.getOrElse(it) { 0 } }.toFloat() / totalHourly.toFloat()
+        val morningRatio = if (hasPreciseHourlyData && totalHourlyMs > 0L) {
+            ((5..9).sumOf { hourlyMs.getOrElse(it) { 0L } }.toDouble() / totalHourlyMs.toDouble()).toFloat()
         } else {
             0f
         }
-        val afternoonRatio = if (hasPreciseHourlyData && totalHourly > 0) {
-            (12..17).sumOf { hourlyMinutes.getOrElse(it) { 0 } }.toFloat() / totalHourly.toFloat()
+        val afternoonRatio = if (hasPreciseHourlyData && totalHourlyMs > 0L) {
+            ((12..17).sumOf { hourlyMs.getOrElse(it) { 0L } }.toDouble() / totalHourlyMs.toDouble()).toFloat()
         } else {
             0f
         }
-        val eveningRatio = if (hasPreciseHourlyData && totalHourly > 0) {
-            (18..21).sumOf { hourlyMinutes.getOrElse(it) { 0 } }.toFloat() / totalHourly.toFloat()
+        val eveningRatio = if (hasPreciseHourlyData && totalHourlyMs > 0L) {
+            ((18..21).sumOf { hourlyMs.getOrElse(it) { 0L } }.toDouble() / totalHourlyMs.toDouble()).toFloat()
         } else {
             0f
         }
@@ -1887,7 +1991,7 @@ object ListeningReportBuilder {
                 sessions.add(currentMs)
                 currentMs = nextMs
             }
-            prevEnd = next.startedAt + nextMs
+            prevEnd = maxOf(prevEnd, next.startedAt + nextMs)
         }
         sessions.add(currentMs)
 

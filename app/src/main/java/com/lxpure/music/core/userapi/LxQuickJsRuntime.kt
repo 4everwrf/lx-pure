@@ -4,11 +4,15 @@ import android.content.Context
 import android.os.Handler
 import android.os.HandlerThread
 import android.util.Log
+import com.lxpure.music.core.musicsdk.MusicAggregator
 import com.lxpure.music.core.musicsdk.asBooleanOrNull
 import com.lxpure.music.core.musicsdk.asIntOrNull
 import com.lxpure.music.core.musicsdk.asJsonArrayOrNull
 import com.lxpure.music.core.musicsdk.asJsonObjectOrNull
 import com.lxpure.music.core.musicsdk.asStringOrNull
+import com.lxpure.music.core.player.AudioHeaderInspection
+import com.lxpure.music.core.player.PlaybackRecoveryPolicy
+import com.lxpure.music.core.player.StreamTrackMatchVerdict
 import com.lxpure.music.domain.model.AudioQuality
 import com.lxpure.music.domain.model.Track
 import com.lxpure.music.domain.model.UserApiSource
@@ -34,6 +38,8 @@ import okhttp3.CacheControl
 import okhttp3.Call
 import okhttp3.FormBody
 import okhttp3.Headers
+import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
@@ -165,6 +171,13 @@ data class ScriptInitResult(
     val errorMessage: String? = null
 )
 
+internal data class ScriptHttpTrackMeta(
+    val url: String,
+    val title: String?,
+    val artist: String?,
+    val swappedPair: Pair<String, String>? = null
+)
+
 /**
  * Isolated single-threaded QuickJS sandbox compatible with LX Music Mobile custom `.js` scripts (v2).
  */
@@ -177,6 +190,30 @@ class LxQuickJsRuntime(
         private const val TAG = "LxQuickJsRuntime"
         private const val MAX_ACTIVE_TIMERS = 256
         private const val MAX_HTTP_RESPONSE_BYTES = 4 * 1024 * 1024 // 4 MB safety cap
+        private const val MAX_HTTP_META_DEPTH = 6
+        private const val MAX_HTTP_META_NODES = 256
+        private const val MAX_HTTP_META_HINTS = 32
+        private val HTTP_META_URL_KEYS = listOf(
+            "url", "music", "music_url", "musicurl", "play_url", "playurl",
+            "audio", "mp3", "flac", "link", "src", "song_url", "songurl", "play", "data"
+        )
+        private val HTTP_META_SINGER_KEYS = listOf(
+            "singer", "singername", "singer_name", "artist", "artists", "artist_name", "author", "ar"
+        )
+        private val HTTP_META_TITLE_KEYS_BASE = listOf(
+            "title", "song", "song_name", "music_name", "track_name"
+        )
+        private val HTTP_META_TITLE_KEYS_WITH_SINGER = listOf(
+            "title", "song", "song_name", "music_name", "track_name", "songname", "name"
+        )
+        private val STATIC_AUDIO_EXTENSIONS = listOf(
+            ".mp3", ".flac", ".m4a", ".aac", ".ogg", ".wav", ".opus", ".ape", ".wma", ".mp4"
+        )
+        private val RESOURCE_IDENTITY_QUERY_KEYS = setOf(
+            "id", "mid", "rid", "hash", "songid", "songmid", "musicid",
+            "trackid", "track_id", "n", "num", "index", "idx", "key",
+            "file", "filename", "vid", "cid"
+        )
         private val loaderLock = Any()
 
         @Volatile
@@ -276,6 +313,319 @@ class LxQuickJsRuntime(
                 .replace("`", "%60")
         }
 
+        private fun extractNonEmptyString(element: JsonElement?): String? {
+            val primitive = element as? JsonPrimitive ?: return null
+            if (!primitive.isString) return null
+            return primitive.content.trim().takeIf { it.isNotEmpty() }
+        }
+
+        private fun extractHttpUrlString(element: JsonElement?): String? {
+            val raw = extractNonEmptyString(element) ?: return null
+            return if (raw.startsWith("http://", ignoreCase = true) ||
+                raw.startsWith("https://", ignoreCase = true)
+            ) {
+                raw
+            } else {
+                null
+            }
+        }
+
+        private fun buildLowerKeyMap(obj: JsonObject): Map<String, JsonElement> {
+            val map = LinkedHashMap<String, JsonElement>(obj.size)
+            for ((k, v) in obj) {
+                val lower = k.lowercase(Locale.ROOT)
+                if (!map.containsKey(lower)) {
+                    map[lower] = v
+                }
+            }
+            return map
+        }
+
+        private fun extractArtistValue(element: JsonElement?): String? = when (element) {
+            is JsonPrimitive -> extractNonEmptyString(element)
+            is JsonObject -> {
+                val lower = buildLowerKeyMap(element)
+                extractNonEmptyString(lower["name"])
+                    ?: extractNonEmptyString(lower["singer"])
+                    ?: extractNonEmptyString(lower["artist"])
+            }
+            is JsonArray -> {
+                element.mapNotNull { item ->
+                    when (item) {
+                        is JsonPrimitive -> extractNonEmptyString(item)
+                        is JsonObject -> {
+                            val lower = buildLowerKeyMap(item)
+                            extractNonEmptyString(lower["name"])
+                        }
+                        else -> null
+                    }
+                }.joinToString("/").takeIf { it.isNotEmpty() }
+            }
+            else -> null
+        }
+
+        internal fun extractUrlMetadataHints(element: JsonElement): List<ScriptHttpTrackMeta> {
+            if (element !is JsonObject && element !is JsonArray) return emptyList()
+            val results = ArrayList<ScriptHttpTrackMeta>()
+            val seen = HashSet<ScriptHttpTrackMeta>()
+            var visitedNodes = 0
+
+            fun walk(
+                node: JsonElement,
+                depth: Int,
+                inheritedTitle: String?,
+                inheritedArtist: String?,
+                inheritedSwappedPair: Pair<String, String>?
+            ) {
+                if (depth > MAX_HTTP_META_DEPTH ||
+                    visitedNodes >= MAX_HTTP_META_NODES ||
+                    results.size >= MAX_HTTP_META_HINTS
+                ) {
+                    return
+                }
+                visitedNodes++
+
+                when (node) {
+                    is JsonObject -> {
+                        val lower = buildLowerKeyMap(node)
+                        val ownArtist = HTTP_META_SINGER_KEYS.firstNotNullOfOrNull { key ->
+                            extractArtistValue(lower[key])
+                        }
+                        val rawName = extractNonEmptyString(lower["name"])
+                        val rawSongname = extractNonEmptyString(lower["songname"])
+
+                        val ownTitle: String?
+                        val ownSwappedPair: Pair<String, String>?
+                        if (ownArtist == null && rawName != null && rawSongname != null) {
+                            if (MusicAggregator.normalizeText(rawName) != MusicAggregator.normalizeText(rawSongname)) {
+                                ownTitle = null
+                                ownSwappedPair = rawName to rawSongname
+                            } else {
+                                ownTitle = rawName
+                                ownSwappedPair = null
+                            }
+                        } else {
+                            ownSwappedPair = null
+                            val titleKeys = if (ownArtist != null) {
+                                HTTP_META_TITLE_KEYS_WITH_SINGER
+                            } else {
+                                HTTP_META_TITLE_KEYS_BASE
+                            }
+                            ownTitle = titleKeys.firstNotNullOfOrNull { key ->
+                                extractNonEmptyString(lower[key])
+                            }
+                        }
+
+                        val effectiveTitle: String?
+                        val effectiveArtist: String?
+                        val effectiveSwappedPair: Pair<String, String>?
+                        when {
+                            ownSwappedPair != null -> {
+                                effectiveTitle = null
+                                effectiveArtist = null
+                                effectiveSwappedPair = ownSwappedPair
+                            }
+                            ownTitle != null || ownArtist != null -> {
+                                effectiveTitle = ownTitle ?: inheritedTitle
+                                effectiveArtist = ownArtist ?: inheritedArtist
+                                effectiveSwappedPair = null
+                            }
+                            else -> {
+                                effectiveTitle = inheritedTitle
+                                effectiveArtist = inheritedArtist
+                                effectiveSwappedPair = inheritedSwappedPair
+                            }
+                        }
+
+                        val hasMeta = effectiveSwappedPair != null ||
+                            effectiveTitle != null ||
+                            effectiveArtist != null
+                        if (hasMeta) {
+                            for (urlKey in HTTP_META_URL_KEYS) {
+                                if (results.size >= MAX_HTTP_META_HINTS) break
+                                val urlStr = extractHttpUrlString(lower[urlKey]) ?: continue
+                                val meta = ScriptHttpTrackMeta(
+                                    url = urlStr,
+                                    title = effectiveTitle,
+                                    artist = effectiveArtist,
+                                    swappedPair = effectiveSwappedPair
+                                )
+                                if (seen.add(meta)) {
+                                    results.add(meta)
+                                }
+                            }
+                        }
+
+                        if (depth < MAX_HTTP_META_DEPTH &&
+                            visitedNodes < MAX_HTTP_META_NODES &&
+                            results.size < MAX_HTTP_META_HINTS
+                        ) {
+                            for ((k, v) in node) {
+                                if (visitedNodes >= MAX_HTTP_META_NODES || results.size >= MAX_HTTP_META_HINTS) break
+                                if (v !is JsonObject && v !is JsonArray) continue
+                                if (k.equals("data", ignoreCase = true) && v is JsonObject) {
+                                    walk(v, depth + 1, effectiveTitle, effectiveArtist, effectiveSwappedPair)
+                                } else {
+                                    walk(v, depth + 1, null, null, null)
+                                }
+                            }
+                        }
+                    }
+
+                    is JsonArray -> {
+                        if (depth < MAX_HTTP_META_DEPTH) {
+                            var scannedItems = 0
+                            for (item in node) {
+                                if (visitedNodes >= MAX_HTTP_META_NODES ||
+                                    results.size >= MAX_HTTP_META_HINTS ||
+                                    scannedItems >= MAX_HTTP_META_NODES
+                                ) {
+                                    break
+                                }
+                                scannedItems++
+                                if (item is JsonObject || item is JsonArray) {
+                                    walk(item, depth + 1, null, null, null)
+                                }
+                            }
+                        }
+                    }
+
+                    else -> Unit
+                }
+            }
+
+            walk(
+                node = element,
+                depth = 0,
+                inheritedTitle = null,
+                inheritedArtist = null,
+                inheritedSwappedPair = null
+            )
+            return results
+        }
+
+        private fun portsCompatible(a: HttpUrl, b: HttpUrl): Boolean {
+            val aIsDefault = a.port == HttpUrl.defaultPort(a.scheme)
+            val bIsDefault = b.port == HttpUrl.defaultPort(b.scheme)
+            return (aIsDefault && bIsDefault) || a.port == b.port
+        }
+
+        private fun hasStaticAudioExtension(path: String): Boolean {
+            val lowerPath = path.lowercase(Locale.ROOT)
+            return STATIC_AUDIO_EXTENSIONS.any { ext ->
+                lowerPath.length > ext.length && lowerPath.endsWith(ext)
+            }
+        }
+
+        private fun extractIdentityQueryParams(url: HttpUrl): Map<String, String> {
+            val size = url.querySize
+            if (size == 0) return emptyMap()
+            val params = HashMap<String, String>()
+            for (i in 0 until size) {
+                val name = url.queryParameterName(i).trim().lowercase(Locale.ROOT)
+                if (name !in RESOURCE_IDENTITY_QUERY_KEYS) continue
+                val value = url.queryParameterValue(i)?.trim().orEmpty()
+                if (value.isNotEmpty() && !params.containsKey(name)) {
+                    params[name] = value
+                }
+            }
+            return params
+        }
+
+        private fun hasConflictingResourceQueryParam(a: HttpUrl, b: HttpUrl): Boolean {
+            val paramsA = extractIdentityQueryParams(a)
+            val paramsB = extractIdentityQueryParams(b)
+            if (paramsA.isEmpty() || paramsB.isEmpty()) return false
+            for ((key, valA) in paramsA) {
+                val valB = paramsB[key] ?: continue
+                if (valA != valB) return true
+            }
+            return false
+        }
+
+        internal fun urlsReferToSameExactResource(hintUrl: String, returnedUrl: String): Boolean {
+            val a = hintUrl.trim()
+            val b = returnedUrl.trim()
+            if (a.isEmpty() || b.isEmpty()) return false
+            if (a == b) return true
+            val parsedA = sanitizeRequestUrl(a).toHttpUrlOrNull() ?: return false
+            val parsedB = sanitizeRequestUrl(b).toHttpUrlOrNull() ?: return false
+            return parsedA.host.equals(parsedB.host, ignoreCase = true) &&
+                portsCompatible(parsedA, parsedB) &&
+                parsedA.encodedPath == parsedB.encodedPath &&
+                parsedA.encodedQuery.orEmpty() == parsedB.encodedQuery.orEmpty()
+        }
+
+        internal fun urlsReferToSameResource(hintUrl: String, returnedUrl: String): Boolean {
+            val a = hintUrl.trim()
+            val b = returnedUrl.trim()
+            if (a.isEmpty() || b.isEmpty()) return false
+            if (a == b) return true
+            val parsedA = sanitizeRequestUrl(a).toHttpUrlOrNull() ?: return false
+            val parsedB = sanitizeRequestUrl(b).toHttpUrlOrNull() ?: return false
+            if (!parsedA.host.equals(parsedB.host, ignoreCase = true) || !portsCompatible(parsedA, parsedB)) {
+                return false
+            }
+            val pathA = parsedA.encodedPath
+            if (pathA != parsedB.encodedPath) return false
+            if (parsedA.encodedQuery.orEmpty() == parsedB.encodedQuery.orEmpty()) return true
+            if (!hasStaticAudioExtension(pathA)) return false
+            return !hasConflictingResourceQueryParam(parsedA, parsedB)
+        }
+
+        internal fun findMismatchedHttpMetadataHint(
+            expectedTitle: String,
+            expectedArtist: String,
+            returnedUrl: String,
+            hints: List<ScriptHttpTrackMeta>
+        ): ScriptHttpTrackMeta? {
+            if (hints.isEmpty()) return null
+            val exactMatches = hints.filter { hint ->
+                urlsReferToSameExactResource(hint.url, returnedUrl)
+            }
+            val matchedHints = if (exactMatches.isNotEmpty()) {
+                exactMatches
+            } else {
+                hints.filter { hint -> urlsReferToSameResource(hint.url, returnedUrl) }
+            }
+            return matchedHints.firstOrNull { hint ->
+                !isScriptHttpMetadataCompatible(expectedTitle, expectedArtist, hint)
+            }
+        }
+
+        internal fun isScriptHttpMetadataCompatible(
+            expectedTitle: String,
+            expectedArtist: String,
+            hint: ScriptHttpTrackMeta
+        ): Boolean {
+            val pair = hint.swappedPair
+            if (pair != null) {
+                val (a, b) = pair
+                val abCompatible = PlaybackRecoveryPolicy.evaluateStreamTrackMatch(
+                    expectedTitle = expectedTitle,
+                    expectedArtist = expectedArtist,
+                    expectedDurationMs = 0L,
+                    inspection = AudioHeaderInspection(embeddedTitle = a, embeddedArtist = b)
+                ) != StreamTrackMatchVerdict.WRONG_ARTIST_OR_VARIANT
+                if (abCompatible) return true
+                return PlaybackRecoveryPolicy.evaluateStreamTrackMatch(
+                    expectedTitle = expectedTitle,
+                    expectedArtist = expectedArtist,
+                    expectedDurationMs = 0L,
+                    inspection = AudioHeaderInspection(embeddedTitle = b, embeddedArtist = a)
+                ) != StreamTrackMatchVerdict.WRONG_ARTIST_OR_VARIANT
+            }
+            return PlaybackRecoveryPolicy.evaluateStreamTrackMatch(
+                expectedTitle = expectedTitle,
+                expectedArtist = expectedArtist,
+                expectedDurationMs = 0L,
+                inspection = AudioHeaderInspection(
+                    embeddedTitle = hint.title,
+                    embeddedArtist = hint.artist
+                )
+            ) != StreamTrackMatchVerdict.WRONG_ARTIST_OR_VARIANT
+        }
+
         private fun readBoundedBytes(body: ResponseBody?, maxBytes: Int): ByteArray {
             if (body == null) return ByteArray(0)
             body.byteStream().use { input ->
@@ -307,6 +657,8 @@ class LxQuickJsRuntime(
     private val destroyed = AtomicBoolean(false)
     private val initDeferred = CompletableDeferred<ScriptInitResult>()
     private val pendingActions = ConcurrentHashMap<String, CompletableDeferred<Result<JsonElement?>>>()
+    private val httpMetaHintsLock = Any()
+    private val requestHttpMetaHints = HashMap<String, MutableList<ScriptHttpTrackMeta>>()
     private val httpCallTracker = ParentChildHttpCallTracker()
     private val activeTimers = ConcurrentHashMap<Long, Runnable>()
     private val timerParents = ConcurrentHashMap<Long, String>()
@@ -721,6 +1073,10 @@ class LxQuickJsRuntime(
                         }
                     }
 
+                    if (parentRequestKey != null && (bodyElement is JsonObject || bodyElement is JsonArray)) {
+                        recordHttpMetadataHints(parentRequestKey, bodyElement)
+                    }
+
                     val payload = buildJsonObject {
                         put("requestKey", requestKey)
                         put("error", JsonNull)
@@ -789,7 +1145,26 @@ class LxQuickJsRuntime(
             ) {
                 Result.failure(IllegalStateException("未返回有效音频直链"))
             } else {
-                Result.success(extracted)
+                val recordedHints = synchronized(httpMetaHintsLock) {
+                    requestHttpMetaHints.remove(requestKey)?.toList().orEmpty()
+                }
+                val mismatchedHint = findMismatchedHttpMetadataHint(
+                    expectedTitle = track.title,
+                    expectedArtist = track.artist,
+                    returnedUrl = extracted,
+                    hints = recordedHints
+                )
+                if (mismatchedHint != null) {
+                    val metaDesc = mismatchedHint.swappedPair?.let { (a, b) -> "pair=($a, $b)" }
+                        ?: "title=${mismatchedHint.title}, artist=${mismatchedHint.artist}"
+                    Log.w(
+                        TAG,
+                        "[${source.name}] Rejected mismatched HTTP metadata for ${track.title} - ${track.artist}: $metaDesc"
+                    )
+                    Result.failure(IllegalStateException("音源返回曲目与歌手不匹配"))
+                } else {
+                    Result.success(extracted)
+                }
             }
         } finally {
             pendingActions.remove(requestKey)
@@ -801,6 +1176,35 @@ class LxQuickJsRuntime(
                     if (pKey == requestKey && timerParents.remove(tid, pKey)) {
                         activeTimers.remove(tid)?.let { jsHandler.removeCallbacks(it) }
                     }
+                }
+            }
+            synchronized(httpMetaHintsLock) {
+                requestHttpMetaHints.remove(requestKey)
+            }
+        }
+    }
+
+    private fun recordHttpMetadataHints(parentRequestKey: String, bodyElement: JsonElement) {
+        if (destroyed.get() ||
+            !pendingActions.containsKey(parentRequestKey) ||
+            httpCallTracker.isParentCancelled(parentRequestKey)
+        ) {
+            return
+        }
+        val hints = extractUrlMetadataHints(bodyElement)
+        if (hints.isEmpty()) return
+        synchronized(httpMetaHintsLock) {
+            if (destroyed.get() ||
+                !pendingActions.containsKey(parentRequestKey) ||
+                httpCallTracker.isParentCancelled(parentRequestKey)
+            ) {
+                return
+            }
+            val bucket = requestHttpMetaHints.getOrPut(parentRequestKey) { ArrayList() }
+            for (hint in hints) {
+                if (bucket.size >= MAX_HTTP_META_HINTS) break
+                if (hint !in bucket) {
+                    bucket.add(hint)
                 }
             }
         }
@@ -848,6 +1252,9 @@ class LxQuickJsRuntime(
             it.complete(Result.failure(IllegalStateException("音源已切换或停止")))
         }
         pendingActions.clear()
+        synchronized(httpMetaHintsLock) {
+            requestHttpMetaHints.clear()
+        }
         networkScope.cancel()
         jsHandler.removeCallbacksAndMessages(null)
         jsHandler.post {

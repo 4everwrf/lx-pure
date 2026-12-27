@@ -2,11 +2,16 @@ package com.lxpure.music
 
 import android.Manifest
 import android.app.Activity
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.TransactionTooLargeException
+import android.provider.DocumentsContract
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
@@ -58,6 +63,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
@@ -81,12 +87,18 @@ import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import com.lxpure.music.core.update.AppUpdateState
+import com.lxpure.music.data.backup.PlaylistBackupCodec
 import com.lxpure.music.data.repository.CreatePlaylistResult
 import com.lxpure.music.data.repository.LibraryRepository
+import com.lxpure.music.domain.model.AppIconTier
 import com.lxpure.music.domain.model.AppSettings
 import com.lxpure.music.domain.model.ArtistParser
 import com.lxpure.music.domain.model.DownloadStatus
+import com.lxpure.music.domain.model.DynamicIconEvaluator
+import com.lxpure.music.domain.model.DynamicIconMode
+import com.lxpure.music.domain.model.DynamicIconStatus
 import com.lxpure.music.domain.model.LeaderboardItem
+import com.lxpure.music.domain.model.ListeningIconSummary
 import com.lxpure.music.domain.model.MusicSource
 import com.lxpure.music.domain.model.OnlinePlaylist
 import com.lxpure.music.domain.model.PlaybackQueueSource
@@ -111,13 +123,19 @@ import com.lxpure.music.ui.player.QueueBottomSheet
 import com.lxpure.music.ui.report.ListeningReportScreen
 import com.lxpure.music.ui.search.PendingSearchRequest
 import com.lxpure.music.ui.search.SearchScreen
+import com.lxpure.music.ui.settings.AppIconPickerSheet
 import com.lxpure.music.ui.settings.SettingsScreen
 import com.lxpure.music.ui.settings.SourceManagerScreen
 import com.lxpure.music.ui.theme.FluidAmbientBackground
 import com.lxpure.music.ui.theme.LocalLxColors
 import com.lxpure.music.ui.theme.LxPureTheme
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.nio.charset.StandardCharsets
 
 private enum class BottomTab(val label: String, val icon: ImageVector) {
     LIBRARY("音乐库", Icons.Rounded.LibraryMusic),
@@ -135,6 +153,8 @@ private sealed interface SubRoute {
 }
 
 class MainActivity : ComponentActivity() {
+    private val foregroundEpochTick = mutableIntStateOf(0)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge(
@@ -145,8 +165,13 @@ class MainActivity : ComponentActivity() {
         val container = (application as LxPureApp).container
         container.playerController.markUiLaunchedForAutoPlay()
         setContent {
-            LxPureRoot(container)
+            LxPureRoot(container, foregroundTick = foregroundEpochTick.intValue)
         }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        foregroundEpochTick.intValue++
     }
 
     override fun onPause() {
@@ -156,12 +181,16 @@ class MainActivity : ComponentActivity() {
 
     override fun onStop() {
         super.onStop()
-        (application as? LxPureApp)?.container?.playerController?.persistSnapshotNow()
+        val container = (application as? LxPureApp)?.container ?: return
+        container.playerController.persistSnapshotNow()
+        container.appIconManager.flushStagedTierIfSafe(
+            isPlaying = container.playerController.state.value.isPlaying
+        )
     }
 }
 
 @Composable
-private fun LxPureRoot(container: AppContainer) {
+private fun LxPureRoot(container: AppContainer, foregroundTick: Int = 0) {
     val context = LocalContext.current
     val view = LocalView.current
     val focusManager = LocalFocusManager.current
@@ -169,7 +198,8 @@ private fun LxPureRoot(container: AppContainer) {
     val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
 
-    val settings by container.settingsDataStore.settings.collectAsState(initial = AppSettings())
+    val loadedSettingsOrNull by container.settingsDataStore.settings.collectAsState(initial = null)
+    val settings = loadedSettingsOrNull ?: AppSettings()
     val playerState by container.playerController.state.collectAsState()
     val sources by container.userApiManager.sources.collectAsState()
     val favorites by container.libraryRepository.favorites.collectAsState(initial = emptyList())
@@ -191,10 +221,23 @@ private fun LxPureRoot(container: AppContainer) {
     val backStack = remember { mutableStateListOf<SubRoute>() }
     var isPlayerExpanded by remember { mutableStateOf(false) }
     var showListeningReport by remember { mutableStateOf(false) }
+    var showAppIconPicker by remember { mutableStateOf(false) }
+    var listeningIconSummary by remember { mutableStateOf(ListeningIconSummary()) }
+    var dynamicIconStatus by remember {
+        mutableStateOf(
+            DynamicIconEvaluator.evaluate(
+                summary = ListeningIconSummary(),
+                mode = DynamicIconMode.AUTO,
+                frostDormancyEnabled = true,
+                manualTier = AppIconTier.DEFAULT
+            )
+        )
+    }
     var showQueueSheet by remember { mutableStateOf(false) }
     var actionSheetTrack by remember { mutableStateOf<Track?>(null) }
     var addToPlaylistTrack by remember { mutableStateOf<Track?>(null) }
     var isImportingPlaylist by remember { mutableStateOf(false) }
+    var isHandlingBackupIo by remember { mutableStateOf(false) }
     var downloadedBytes by remember { mutableStateOf(0L) }
     var cacheBytes by remember { mutableStateOf(0L) }
     var pendingInstallApkFile by remember { mutableStateOf<File?>(null) }
@@ -206,10 +249,365 @@ private fun LxPureRoot(container: AppContainer) {
         sources.any { it.enabled && it.status == UserApiRuntimeStatus.READY }
     }
 
+    LaunchedEffect(loadedSettingsOrNull, listeningEventsVersion, foregroundTick) {
+        val persisted = loadedSettingsOrNull ?: return@LaunchedEffect
+        val summary = container.libraryRepository.loadListeningIconSummary()
+        listeningIconSummary = summary
+        val evaluated = DynamicIconEvaluator.evaluate(
+            summary = summary,
+            mode = persisted.dynamicIconMode,
+            frostDormancyEnabled = persisted.dynamicIconFrostDormancy,
+            manualTier = persisted.manualIconTier
+        )
+        dynamicIconStatus = evaluated
+        if (persisted.dynamicIconMode == DynamicIconMode.AUTO) {
+            container.appIconManager.stageAutoTier(evaluated.activeTier)
+        }
+    }
+
     fun showToast(msg: String) {
         scope.launch {
             snackbarHostState.currentSnackbarData?.dismiss()
             snackbarHostState.showSnackbar(msg, duration = SnackbarDuration.Short)
+        }
+    }
+
+    fun hasActiveExportOrBackupIo(): Boolean =
+        isHandlingBackupIo ||
+            container.pendingPlainTextExport.get() != null ||
+            container.pendingJsonExport.get() != null
+
+    fun copyTextToClipboard(label: String, text: String, successMsg: String) {
+        val byteSize = text.toByteArray(StandardCharsets.UTF_8).size
+        runCatching {
+            val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                ?: error("无法访问系统剪贴板")
+            clipboard.setPrimaryClip(ClipData.newPlainText(label, text))
+        }.onSuccess {
+            showToast(successMsg)
+        }.onFailure { err ->
+            val isTooLarge = err is TransactionTooLargeException ||
+                err.cause is TransactionTooLargeException ||
+                byteSize > 512 * 1024
+            if (isTooLarge) {
+                showToast("曲目文本过长超出系统剪贴板上限，请改用「导出纯文本文件 (.txt)」")
+            } else {
+                showToast("复制失败，请稍后重试")
+            }
+        }
+    }
+
+    fun writePendingDocumentExport(uri: Uri, pending: PendingPlaylistExportPayload) {
+        if (isHandlingBackupIo) return
+        scope.launch {
+            isHandlingBackupIo = true
+            try {
+                val writeResult = withContext(Dispatchers.IO) {
+                    try {
+                        val bytes = pending.content.toByteArray(StandardCharsets.UTF_8)
+                        val stream = runCatching {
+                            context.contentResolver.openOutputStream(uri, "wt")
+                        }.getOrNull() ?: context.contentResolver.openOutputStream(uri)
+                            ?: error("无法写入目标文件")
+                        stream.use { out ->
+                            out.write(bytes)
+                            out.flush()
+                        }
+                        Result.success(Unit)
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (_: OutOfMemoryError) {
+                        Result.failure(IllegalStateException("内存不足，请尝试分批导出单个歌单"))
+                    } catch (t: Throwable) {
+                        Result.failure(t)
+                    }
+                }
+                writeResult.onSuccess {
+                    showToast(pending.successMessage)
+                }.onFailure { err ->
+                    showToast("导出失败：${err.message ?: "无法写入目标文件"}")
+                }
+            } finally {
+                isHandlingBackupIo = false
+            }
+        }
+    }
+
+    fun cleanupOrphanedExportDocument(uri: Uri) {
+        scope.launch {
+            withContext(Dispatchers.IO) {
+                runCatching {
+                    DocumentsContract.deleteDocument(context.contentResolver, uri)
+                }
+            }
+            showToast("导出状态已失效，请重新点击导出")
+        }
+    }
+
+    val plainTextExportLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("text/plain")
+    ) { uri: Uri? ->
+        val pending = container.pendingPlainTextExport.getAndSet(null)
+        if (uri != null) {
+            if (pending != null) {
+                writePendingDocumentExport(uri, pending)
+            } else {
+                cleanupOrphanedExportDocument(uri)
+            }
+        }
+    }
+
+    val jsonExportLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/json")
+    ) { uri: Uri? ->
+        val pending = container.pendingJsonExport.getAndSet(null)
+        if (uri != null) {
+            if (pending != null) {
+                writePendingDocumentExport(uri, pending)
+            } else {
+                cleanupOrphanedExportDocument(uri)
+            }
+        }
+    }
+
+    val backupImportLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri: Uri? ->
+        if (uri == null || hasActiveExportOrBackupIo() || isImportingPlaylist) return@rememberLauncherForActivityResult
+        scope.launch {
+            isHandlingBackupIo = true
+            isImportingPlaylist = true
+            try {
+                val message = withContext(Dispatchers.IO) {
+                    try {
+                        val rawBytes = context.contentResolver.openInputStream(uri)?.use { input ->
+                            val out = ByteArrayOutputStream()
+                            val buf = ByteArray(16 * 1024)
+                            var total = 0
+                            var firstByte = -1
+                            var secondByte = -1
+                            var effectiveMaxBytes = PlaylistBackupCodec.MAX_IMPORT_PLAIN_JSON_BYTES
+                            var isGzipStream = false
+                            while (true) {
+                                val n = input.read(buf)
+                                if (n == -1) break
+                                if (firstByte < 0 && n >= 1) {
+                                    firstByte = buf[0].toInt() and 0xFF
+                                    if (n >= 2) {
+                                        secondByte = buf[1].toInt() and 0xFF
+                                        isGzipStream = PlaylistBackupCodec.isGzipHeader(firstByte, secondByte)
+                                        effectiveMaxBytes = if (isGzipStream) {
+                                            PlaylistBackupCodec.MAX_IMPORT_COMPRESSED_BYTES
+                                        } else {
+                                            PlaylistBackupCodec.MAX_IMPORT_PLAIN_JSON_BYTES
+                                        }
+                                    }
+                                } else if (secondByte < 0 && n >= 1) {
+                                    secondByte = buf[0].toInt() and 0xFF
+                                    isGzipStream = PlaylistBackupCodec.isGzipHeader(firstByte, secondByte)
+                                    effectiveMaxBytes = if (isGzipStream) {
+                                        PlaylistBackupCodec.MAX_IMPORT_COMPRESSED_BYTES
+                                    } else {
+                                        PlaylistBackupCodec.MAX_IMPORT_PLAIN_JSON_BYTES
+                                    }
+                                }
+                                total += n
+                                if (total > effectiveMaxBytes) {
+                                    return@withContext if (isGzipStream) {
+                                        "导入失败：压缩备份文件过大（上限 8 MB）"
+                                    } else {
+                                        "导入失败：JSON 备份文件过大（上限 16 MB）"
+                                    }
+                                }
+                                out.write(buf, 0, n)
+                            }
+                            out.toByteArray()
+                        } ?: return@withContext "导入失败：无法读取所选文件"
+
+                        val parsed = PlaylistBackupCodec.parseBackupPayload(rawBytes).getOrElse { err ->
+                            return@withContext "导入失败：${err.message ?: "无效的备份文件"}"
+                        }
+                        val summary = container.libraryRepository.importPlaylistBackup(parsed)
+                        summary.formatUserMessage()
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (_: OutOfMemoryError) {
+                        "导入失败：设备内存不足，无法解析过大的歌单备份文件"
+                    } catch (t: Throwable) {
+                        "导入失败：${t.message ?: "读取备份文件出错"}"
+                    }
+                }
+                showToast(message)
+            } finally {
+                isHandlingBackupIo = false
+                isImportingPlaylist = false
+            }
+        }
+    }
+
+    fun launchBackupFileImport() {
+        if (hasActiveExportOrBackupIo() || isImportingPlaylist) return
+        runCatching {
+            backupImportLauncher.launch(arrayOf("*/*"))
+        }.onFailure {
+            showToast("无法打开系统文件选择器")
+        }
+    }
+
+    fun triggerPlainTextCopy(playlistName: String, snapshotTracks: List<Track>) {
+        if (snapshotTracks.isEmpty()) {
+            showToast("当前歌单没有可复制的曲目")
+            return
+        }
+        scope.launch {
+            val formatted = withContext(Dispatchers.IO) {
+                PlaylistBackupCodec.formatPlainTextTrackList(snapshotTracks)
+            }
+            if (formatted.isEmpty()) {
+                showToast("当前歌单没有可导出的有效曲目")
+                return@launch
+            }
+            val lineCount = formatted.count { it == '\n' } + 1
+            copyTextToClipboard(
+                label = playlistName,
+                text = formatted,
+                successMsg = "已复制 $lineCount 首曲目文本，可粘贴至其他播放器导入"
+            )
+        }
+    }
+
+    fun triggerPlainTextExport(playlistName: String, snapshotTracks: List<Track>) {
+        if (hasActiveExportOrBackupIo() || snapshotTracks.isEmpty()) return
+        scope.launch {
+            isHandlingBackupIo = true
+            val formattedRes = try {
+                withContext(Dispatchers.IO) {
+                    try {
+                        Result.success(PlaylistBackupCodec.formatPlainTextTrackList(snapshotTracks))
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (_: OutOfMemoryError) {
+                        Result.failure(IllegalStateException("内存不足，请稍后重试"))
+                    }
+                }
+            } finally {
+                isHandlingBackupIo = false
+            }
+            val formatted = formattedRes.getOrElse { err ->
+                showToast("导出失败：${err.message ?: "生成文本失败"}")
+                return@launch
+            }
+            if (formatted.isEmpty()) {
+                showToast("当前歌单没有可导出的有效曲目")
+                return@launch
+            }
+            val lineCount = formatted.count { it == '\n' } + 1
+            container.pendingPlainTextExport.set(
+                PendingPlaylistExportPayload(
+                    content = formatted,
+                    successMessage = "已导出纯文本歌单（$lineCount 首）"
+                )
+            )
+            runCatching {
+                plainTextExportLauncher.launch(PlaylistBackupCodec.defaultPlainTextFileName(playlistName))
+            }.onFailure {
+                container.pendingPlainTextExport.set(null)
+                showToast("无法打开系统文件保存器")
+            }
+        }
+    }
+
+    fun triggerFavoritesJsonExport() {
+        if (hasActiveExportOrBackupIo()) return
+        scope.launch {
+            isHandlingBackupIo = true
+            val exportRes = try {
+                container.libraryRepository.exportFavoritesPlaylistJson()
+            } catch (_: OutOfMemoryError) {
+                Result.failure(IllegalStateException("内存不足，无法导出过大的歌单"))
+            } finally {
+                isHandlingBackupIo = false
+            }
+            exportRes.onSuccess { json ->
+                container.pendingJsonExport.set(
+                    PendingPlaylistExportPayload(
+                        content = json,
+                        successMessage = "已导出「我喜欢的」洛雪兼容歌单"
+                    )
+                )
+                runCatching {
+                    jsonExportLauncher.launch(PlaylistBackupCodec.defaultSinglePlaylistJsonFileName("我喜欢的"))
+                }.onFailure {
+                    container.pendingJsonExport.set(null)
+                    showToast("无法打开系统文件保存器")
+                }
+            }.onFailure { err ->
+                showToast(err.message ?: "导出失败")
+            }
+        }
+    }
+
+    fun triggerUserPlaylistJsonExport(playlistId: Long) {
+        if (hasActiveExportOrBackupIo()) return
+        scope.launch {
+            isHandlingBackupIo = true
+            val exportRes = try {
+                container.libraryRepository.exportUserPlaylistJson(playlistId)
+            } catch (_: OutOfMemoryError) {
+                Result.failure(IllegalStateException("内存不足，无法导出过大的歌单"))
+            } finally {
+                isHandlingBackupIo = false
+            }
+            exportRes.onSuccess { (playlist, json) ->
+                if (playlist.trackCount <= 0) {
+                    showToast("歌单中还没有可导出的歌曲")
+                    return@onSuccess
+                }
+                container.pendingJsonExport.set(
+                    PendingPlaylistExportPayload(
+                        content = json,
+                        successMessage = "已导出歌单《${playlist.name}》"
+                    )
+                )
+                runCatching {
+                    jsonExportLauncher.launch(PlaylistBackupCodec.defaultSinglePlaylistJsonFileName(playlist.name))
+                }.onFailure {
+                    container.pendingJsonExport.set(null)
+                    showToast("无法打开系统文件保存器")
+                }
+            }.onFailure { err ->
+                showToast(err.message ?: "导出失败")
+            }
+        }
+    }
+
+    fun triggerFullBackupJsonExport() {
+        if (hasActiveExportOrBackupIo()) return
+        scope.launch {
+            isHandlingBackupIo = true
+            val exportRes = try {
+                container.libraryRepository.exportAllPlaylistsBackupJson()
+            } catch (_: OutOfMemoryError) {
+                Result.failure(IllegalStateException("内存不足，请尝试分批导出单个歌单"))
+            } finally {
+                isHandlingBackupIo = false
+            }
+            exportRes.onSuccess { json ->
+                container.pendingJsonExport.set(
+                    PendingPlaylistExportPayload(
+                        content = json,
+                        successMessage = "已导出全部歌单备份"
+                    )
+                )
+                runCatching {
+                    jsonExportLauncher.launch(PlaylistBackupCodec.defaultFullBackupFileName())
+                }.onFailure {
+                    container.pendingJsonExport.set(null)
+                    showToast("无法打开系统文件保存器")
+                }
+            }.onFailure { err ->
+                showToast(err.message ?: "导出失败")
+            }
         }
     }
 
@@ -586,7 +984,8 @@ private fun LxPureRoot(container: AppContainer) {
                                     isImportingPlaylist = false
                                 }
                             }
-                        }
+                        },
+                        onImportBackupFile = { launchBackupFileImport() }
                     )
 
                     BottomTab.DISCOVER -> DiscoverScreen(
@@ -647,6 +1046,7 @@ private fun LxPureRoot(container: AppContainer) {
                             currentTrackId = playerState.currentTrack?.id,
                             isPlaying = playerState.isPlaying,
                             bottomPadding = contentBottomPadding,
+                            enableExportAction = true,
                             emptyHint = "还没有喜欢的歌曲，听到心动的旋律点亮红心吧",
                             onBack = { popBackStack() },
                             onPlayAll = {
@@ -663,7 +1063,10 @@ private fun LxPureRoot(container: AppContainer) {
                                     PlaybackQueueSource(QueueSourceType.FAVORITES, "我喜欢的")
                                 )
                             },
-                            onTrackMore = { actionSheetTrack = it }
+                            onTrackMore = { actionSheetTrack = it },
+                            onCopyTracksPlainText = { triggerPlainTextCopy("我喜欢的", favorites) },
+                            onExportPlainTextFile = { triggerPlainTextExport("我喜欢的", favorites) },
+                            onExportLxJsonFile = { triggerFavoritesJsonExport() }
                         )
 
                         LibraryCollectionType.LOCAL -> CollectionDetailScreen(
@@ -772,6 +1175,9 @@ private fun LxPureRoot(container: AppContainer) {
                     is SubRoute.UserPlaylistDetail -> {
                         val livePlaylist = playlists.firstOrNull { it.id == topRoute.playlistId }
                         val plName = livePlaylist?.name ?: "歌单"
+                        val shareableSourceUrl = remember(livePlaylist?.sourceUrl) {
+                            PlaylistBackupCodec.resolveShareableSourceUrl(livePlaylist?.sourceUrl)
+                        }
                         val plTracksFlow = remember(topRoute.playlistId) {
                             container.libraryRepository.observePlaylistTracks(topRoute.playlistId)
                         }
@@ -792,6 +1198,8 @@ private fun LxPureRoot(container: AppContainer) {
                             isPlaying = playerState.isPlaying,
                             bottomPadding = contentBottomPadding,
                             showDeletePlaylistAction = true,
+                            enableExportAction = true,
+                            shareableSourceUrl = shareableSourceUrl,
                             enableTrackSearch = true,
                             searchScopeKey = "playlist_${topRoute.playlistId}",
                             allowBackToExitSearch = !isPlayerExpanded && !showQueueSheet && actionSheetTrack == null && addToPlaylistTrack == null,
@@ -807,6 +1215,16 @@ private fun LxPureRoot(container: AppContainer) {
                                     backStack.removeAll { it is SubRoute.UserPlaylistDetail && it.playlistId == deletedId }
                                     showToast("已删除歌单")
                                 }
+                            },
+                            onCopyTracksPlainText = { triggerPlainTextCopy(plName, plTracks) },
+                            onExportPlainTextFile = { triggerPlainTextExport(plName, plTracks) },
+                            onExportLxJsonFile = { triggerUserPlaylistJsonExport(topRoute.playlistId) },
+                            onCopySourceUrl = { url ->
+                                copyTextToClipboard(
+                                    label = "歌单链接",
+                                    text = url,
+                                    successMsg = "已复制原歌单链接"
+                                )
                             }
                         )
                     }
@@ -931,6 +1349,8 @@ private fun LxPureRoot(container: AppContainer) {
                         onToggleCellularDataSaver = { e -> scope.launch { container.settingsDataStore.setWifiOnlyHighQuality(e) } },
                         onToggleDisableAutoPlayOnLaunch = { disabled -> scope.launch { container.settingsDataStore.setDisableAutoPlayOnLaunch(disabled) } },
                         onSelectTheme = { t -> scope.launch { container.settingsDataStore.setThemeMode(t) } },
+                        dynamicIconStatus = dynamicIconStatus,
+                        onOpenAppIconPicker = { showAppIconPicker = true },
                         onToggleFluidAmbient = { e -> scope.launch { container.settingsDataStore.setFluidAmbient(e) } },
                         onToggleTranslation = { e -> scope.launch { container.settingsDataStore.setShowTranslation(e) } },
                         onScanLocalMusic = { triggerLocalScan() },
@@ -941,6 +1361,9 @@ private fun LxPureRoot(container: AppContainer) {
                                 showToast("已清理音频与封面缓存")
                             }
                         },
+                        onExportPlaylistsBackup = { triggerFullBackupJsonExport() },
+                        onImportPlaylistsBackup = { launchBackupFileImport() },
+                        isHandlingPlaylistBackup = isHandlingBackupIo || isImportingPlaylist,
                         onClearListeningData = {
                             scope.launch {
                                 container.playerController.discardActiveListeningSession()
@@ -1127,7 +1550,9 @@ private fun LxPureRoot(container: AppContainer) {
                             if (isPlayerExpanded) {
                                 navigateToArtistSearch(artistName)
                             }
-                        }
+                        },
+                        imageLoader = container.imageLoader,
+                        onShareMessage = { showToast(it) }
                     )
                     if (!isPlayerExpanded) {
                         Box(
@@ -1154,6 +1579,79 @@ private fun LxPureRoot(container: AppContainer) {
         }
 
         // Modals
+        if (showAppIconPicker) {
+            AppIconPickerSheet(
+                mode = settings.dynamicIconMode,
+                frostDormancyEnabled = settings.dynamicIconFrostDormancy,
+                status = dynamicIconStatus,
+                onSelectMode = { newMode ->
+                    scope.launch {
+                        container.settingsDataStore.setDynamicIconMode(newMode)
+                        val updated = DynamicIconEvaluator.evaluate(
+                            summary = listeningIconSummary,
+                            mode = newMode,
+                            frostDormancyEnabled = settings.dynamicIconFrostDormancy,
+                            manualTier = settings.manualIconTier
+                        )
+                        dynamicIconStatus = updated
+                        if (newMode == DynamicIconMode.AUTO) {
+                            if (playerState.isPlaying) {
+                                container.appIconManager.stageAutoTier(updated.activeTier)
+                                showToast("已开启自动演化（当前：${updated.activeTier.title}），退回后台后自动同步桌面图标")
+                            } else {
+                                container.appIconManager.applyTierNow(updated.activeTier)
+                                showToast("已开启自动演化 · 当前图标：${updated.activeTier.title}")
+                            }
+                        } else {
+                            showToast("已切换为手动固定模式，点击下方图标即可应用")
+                        }
+                    }
+                },
+                onToggleFrostDormancy = { enabled ->
+                    scope.launch {
+                        container.settingsDataStore.setDynamicIconFrostDormancy(enabled)
+                        val updated = DynamicIconEvaluator.evaluate(
+                            summary = listeningIconSummary,
+                            mode = settings.dynamicIconMode,
+                            frostDormancyEnabled = enabled,
+                            manualTier = settings.manualIconTier
+                        )
+                        dynamicIconStatus = updated
+                        if (settings.dynamicIconMode == DynamicIconMode.AUTO) {
+                            if (playerState.isPlaying) {
+                                container.appIconManager.stageAutoTier(updated.activeTier)
+                            } else {
+                                container.appIconManager.applyTierNow(updated.activeTier)
+                            }
+                        }
+                    }
+                },
+                onSelectTier = { tier ->
+                    scope.launch {
+                        container.settingsDataStore.setDynamicIconMode(DynamicIconMode.MANUAL)
+                        container.settingsDataStore.setManualIconTier(tier)
+                        val updated = DynamicIconEvaluator.evaluate(
+                            summary = listeningIconSummary,
+                            mode = DynamicIconMode.MANUAL,
+                            frostDormancyEnabled = settings.dynamicIconFrostDormancy,
+                            manualTier = tier
+                        )
+                        dynamicIconStatus = updated
+                        val ok = container.appIconManager.applyTierNow(tier)
+                        if (ok) {
+                            showToast("已切换应用图标为「${tier.title}」，桌面可能稍后刷新")
+                        } else {
+                            showToast("当前系统暂不支持动态切换应用图标")
+                        }
+                    }
+                },
+                onLockedTierTap = { tier ->
+                    showToast("「${tier.title}」尚未解锁：${tier.unlockHint}")
+                },
+                onDismiss = { showAppIconPicker = false }
+            )
+        }
+
         if (showQueueSheet) {
             QueueBottomSheet(
                 state = playerState,

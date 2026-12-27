@@ -216,15 +216,17 @@ class SourceLockAndLyricsRegressionTest {
                 val req = chain.request()
                 val url = req.url.toString()
                 searchedUrls.add(url)
-                if (url.contains("music.163.com") && url.contains("/eapi/batch")) {
-                    jsonResponse(req, 200, """{"code": 200, "data": {"resources": []}}""")
-                } else if (url.contains("u.y.qq.com")) {
+                if (url.contains("music.163.com") && url.contains("/cloudsearch/pc")) {
+                    jsonResponse(req, 200, """{"code": 200, "result": {"songs": []}}""")
+                } else if (url.contains("y.qq.com/cgi-bin/musics.fcg")) {
                     jsonResponse(
                         req,
                         200,
                         """
                         {
+                          "code": 0,
                           "music.search.SearchCgiService": {
+                            "code": 0,
                             "data": {
                               "body": {
                                 "song": {
@@ -868,13 +870,15 @@ class SourceLockAndLyricsRegressionTest {
                     // NetEase search & lyric fail so Step 3 falls back to QQ search result
                     url.contains("music.163.com") -> jsonResponse(req, 502, "error")
                     // QQ search returns 1 matched track (duration diff <= 10s) and 1 mismatched duration track (> 10s)
-                    url.contains("u.y.qq.com/cgi-bin/musics.fcg") ->
+                    url.contains("y.qq.com/cgi-bin/musics.fcg") ->
                         jsonResponse(
                             req,
                             200,
                             """
                             {
+                              "code": 0,
                               "music.search.SearchCgiService": {
+                                "code": 0,
                                 "data": {
                                   "body": {
                                     "song": {
@@ -930,7 +934,7 @@ class SourceLockAndLyricsRegressionTest {
         )
         assertTrue(
             "Step 2 hit must not trigger Step 3 search",
-            requestedEndpoints.none { it.contains("musics.fcg") || it.contains("/eapi/batch") }
+            requestedEndpoints.none { it.contains("musics.fcg") || it.contains("/cloudsearch/pc") }
         )
 
         // 2. Step 1 & Step 2 empty -> Step 3 concurrent WY + QQ search fallback succeeds on QQ

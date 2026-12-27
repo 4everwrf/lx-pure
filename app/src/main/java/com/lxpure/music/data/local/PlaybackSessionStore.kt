@@ -2,6 +2,7 @@ package com.lxpure.music.data.local
 
 import android.content.Context
 import android.util.Log
+import com.lxpure.music.domain.model.ActiveListeningSessionSnapshot
 import com.lxpure.music.domain.model.PlaybackCursorSnapshot
 import com.lxpure.music.domain.model.PlaybackQueueSnapshot
 import com.lxpure.music.domain.model.PlaybackQueueSource
@@ -26,7 +27,10 @@ data class RestoredPlaybackSession(
     val repeatMode: RepeatMode,
     val queueSource: PlaybackQueueSource?,
     val activeQualityBadge: String?,
-    val activeProviderName: String?
+    val activeProviderName: String?,
+    val activeListeningTrackId: String? = null,
+    val activeListeningStartedAt: Long? = null,
+    val activeListeningAccumulatedMs: Long? = null
 )
 
 /**
@@ -135,7 +139,10 @@ class PlaybackSessionStore(private val baseDir: File) {
                 } else {
                     currentTrack.bestQualityBadge
                 },
-                activeProviderName = if (trackMatched) cursor?.activeProviderName else null
+                activeProviderName = if (trackMatched) cursor?.activeProviderName else null,
+                activeListeningTrackId = if (trackMatched) cursor?.activeListeningTrackId else null,
+                activeListeningStartedAt = if (trackMatched) cursor?.activeListeningStartedAt else null,
+                activeListeningAccumulatedMs = if (trackMatched) cursor?.activeListeningAccumulatedMs else null
             )
         }
     }
@@ -155,7 +162,8 @@ class PlaybackSessionStore(private val baseDir: File) {
         durationMs: Long,
         repeatMode: RepeatMode,
         activeQualityBadge: String?,
-        activeProviderName: String?
+        activeProviderName: String?,
+        activeListeningSnapshot: ActiveListeningSessionSnapshot? = null
     ) {
         if (queue.isEmpty()) {
             clear()
@@ -171,16 +179,23 @@ class PlaybackSessionStore(private val baseDir: File) {
             queueSource = queueSource,
             savedAt = now
         )
+        val activeTrackId = slicedQueue.getOrNull(slicedIndex)?.id
+        val matchingListening = activeListeningSnapshot?.takeIf {
+            activeTrackId != null && it.trackId == activeTrackId
+        }
         val cursorSnapshot = PlaybackCursorSnapshot(
             version = 1,
             currentIndex = slicedIndex,
-            currentTrackId = slicedQueue.getOrNull(slicedIndex)?.id,
+            currentTrackId = activeTrackId,
             positionMs = positionMs.coerceAtLeast(0L),
             durationMs = durationMs.coerceAtLeast(0L),
             repeatMode = repeatMode.name,
             activeQualityBadge = activeQualityBadge,
             activeProviderName = activeProviderName,
-            updatedAt = now
+            updatedAt = now,
+            activeListeningTrackId = matchingListening?.trackId,
+            activeListeningStartedAt = matchingListening?.startedAtEpochMs,
+            activeListeningAccumulatedMs = matchingListening?.accumulatedMs
         )
 
         queueLock.withLock {
@@ -202,10 +217,12 @@ class PlaybackSessionStore(private val baseDir: File) {
         durationMs: Long,
         repeatMode: RepeatMode,
         activeQualityBadge: String?,
-        activeProviderName: String?
+        activeProviderName: String?,
+        activeListeningSnapshot: ActiveListeningSessionSnapshot? = null
     ) {
         if (currentIndex < 0 || currentTrackId.isNullOrBlank()) return
         val cGen = cursorWriteGen.incrementAndGet()
+        val matchingListening = activeListeningSnapshot?.takeIf { it.trackId == currentTrackId }
         val cursorSnapshot = PlaybackCursorSnapshot(
             version = 1,
             currentIndex = currentIndex,
@@ -215,7 +232,10 @@ class PlaybackSessionStore(private val baseDir: File) {
             repeatMode = repeatMode.name,
             activeQualityBadge = activeQualityBadge,
             activeProviderName = activeProviderName,
-            updatedAt = System.currentTimeMillis()
+            updatedAt = System.currentTimeMillis(),
+            activeListeningTrackId = matchingListening?.trackId,
+            activeListeningStartedAt = matchingListening?.startedAtEpochMs,
+            activeListeningAccumulatedMs = matchingListening?.accumulatedMs
         )
         cursorLock.withLock {
             if (cursorWriteGen.get() == cGen) {

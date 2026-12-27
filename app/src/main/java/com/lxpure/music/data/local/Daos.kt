@@ -25,6 +25,9 @@ interface FavoriteDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(entity: FavoriteEntity)
 
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertAll(entities: List<FavoriteEntity>)
+
     @Query("DELETE FROM favorites WHERE trackId = :trackId")
     suspend fun delete(trackId: String)
 }
@@ -33,6 +36,9 @@ interface FavoriteDao {
 interface PlaylistDao {
     @Query("SELECT * FROM playlists ORDER BY createdAt DESC")
     fun observePlaylists(): Flow<List<PlaylistEntity>>
+
+    @Query("SELECT * FROM playlists ORDER BY createdAt DESC")
+    suspend fun getAllPlaylistsOnce(): List<PlaylistEntity>
 
     @Query(
         """
@@ -59,6 +65,9 @@ interface PlaylistDao {
 
     @Query("UPDATE playlists SET name = :name, coverUrl = :coverUrl WHERE id = :id")
     suspend fun updateMeta(id: Long, name: String, coverUrl: String?)
+
+    @Query("UPDATE playlists SET coverUrl = :coverUrl, description = :description, sourceUrl = :sourceUrl WHERE id = :id")
+    suspend fun updateImportMetadata(id: Long, coverUrl: String?, description: String, sourceUrl: String?)
 
     @Query("DELETE FROM playlists WHERE id = :id")
     suspend fun deletePlaylist(id: Long)
@@ -203,6 +212,9 @@ interface ListeningEventDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insert(entity: ListeningEventEntity): Long
 
+    @Query("SELECT * FROM listening_events WHERE trackId = :trackId AND startedAt = :startedAt LIMIT 1")
+    suspend fun findBySession(trackId: String, startedAt: Long): ListeningEventEntity?
+
     @Query("SELECT id FROM listening_events WHERE trackId = :trackId AND startedAt = :startedAt LIMIT 1")
     suspend fun findIdBySession(trackId: String, startedAt: Long): Long?
 
@@ -220,6 +232,12 @@ interface ListeningEventDao {
 
     @Query("SELECT * FROM listening_events WHERE dayKey = :dayKey ORDER BY startedAt DESC")
     suspend fun getByDayOnce(dayKey: String): List<ListeningEventEntity>
+
+    @Query("SELECT COALESCE(SUM(listenedMs), 0) FROM listening_events WHERE listenedMs > 0")
+    suspend fun getTotalListenedMsOnce(): Long
+
+    @Query("SELECT DISTINCT dayKey FROM listening_events WHERE listenedMs > 0")
+    suspend fun getDistinctActiveDayKeysOnce(): List<String>
 
     @Query("DELETE FROM listening_events WHERE id NOT IN (SELECT id FROM listening_events ORDER BY startedAt DESC, id DESC LIMIT :keepLimit)")
     suspend fun pruneOlderThan(keepLimit: Int = 50_000)

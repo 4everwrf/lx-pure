@@ -70,7 +70,7 @@ private enum AnnualPalette {
     }
 }
 
-private enum AnnualCopyHelper {
+internal enum AnnualCopyHelper {
     static func timeMetaphor(for report: ListeningReport) -> String {
         let hours = Double(max(report.totalListenedMs, 0)) / 3_600_000.0
         let totalMinutes = max(report.totalListenedMs, 0) / 60_000
@@ -85,11 +85,27 @@ private enum AnnualCopyHelper {
     }
 
     static func songOfYearCaption(_ stat: RankedTrackStat) -> String {
-        if stat.listenedMs < 60_000 {
-            return "这一年循环 \(stat.playCount) 次 · 初次心动相遇"
+        let listenedMs = stat.listenedMs
+        if listenedMs >= 3_600_000 {
+            let hours = Double(listenedMs) / 3_600_000.0
+            let roundedTenth = (hours * 10.0).rounded() / 10.0
+            let hourText: String
+            if roundedTenth == roundedTenth.rounded(.down) {
+                hourText = "\(Int(roundedTenth))"
+            } else {
+                hourText = String(format: "%.1f", roundedTenth)
+            }
+            return "这一年播放 \(stat.playCount) 次 · 陪伴你 \(hourText) 小时"
         }
-        let mins = max(stat.listenedMs / 60_000, 1)
-        return "这一年循环 \(stat.playCount) 次 · 陪伴你 \(mins) 分钟"
+        if listenedMs >= 60_000 {
+            let minutes = max(listenedMs / 60_000, 1)
+            return "这一年播放 \(stat.playCount) 次 · 陪伴你 \(minutes) 分钟"
+        }
+        if listenedMs > 0 {
+            let seconds = max(1, Int((Double(listenedMs) / 1_000.0).rounded()))
+            return "这一年播放 \(stat.playCount) 次 · 陪伴你 \(seconds) 秒"
+        }
+        return "这一年播放 \(stat.playCount) 次 · 初次心动相遇"
     }
 
     static func formatQuarterMinutes(_ minutes: Int) -> String {
@@ -792,7 +808,7 @@ private struct AnnualChapter03Songs: View {
 
     var body: some View {
         let topFive = Array(report.topTracks.prefix(5))
-        let maxListened = max(topFive.first?.listenedMs ?? 1, 1)
+        let maxListened = max(topFive.map(\.listenedMs).max() ?? 1, 1)
 
         VStack(alignment: .leading, spacing: 18) {
             AnnualChapterHeader(
@@ -924,7 +940,7 @@ private struct AnnualChapter03Songs: View {
                                     if isCurrentlyPlaying {
                                         JournalEqualizerBars(color: AnnualPalette.champagneGold, active: true, barHeight: 12)
                                     } else {
-                                        Text(JournalCopyHelper.completionDotCaption(for: item))
+                                        Text("播放 \(item.playCount) 次")
                                             .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
                                             .foregroundColor(AnnualPalette.champagneGold)
                                             .fixedSize(horizontal: true, vertical: false)
@@ -1167,7 +1183,7 @@ private struct AnnualChapter05MidnightAndArchive: View {
                         Rectangle().fill(AnnualPalette.hairlineSubtle).frame(width: 0.5, height: 26)
                         AnnualFramelessLedgerCell(
                             value: "\(report.playlistsCount)",
-                            label: "自建歌单",
+                            label: "我的歌单",
                             dotColor: AnnualPalette.champagneGold
                         )
                         Rectangle().fill(AnnualPalette.hairlineSubtle).frame(width: 0.5, height: 26)
@@ -1622,7 +1638,7 @@ private struct AnnualPosterChapter03Songs: View {
 
     var body: some View {
         let topFive = Array(report.topTracks.prefix(5))
-        let maxListened = max(topFive.first?.listenedMs ?? 1, 1)
+        let maxListened = max(topFive.map(\.listenedMs).max() ?? 1, 1)
 
         VStack(alignment: .leading, spacing: 12) {
             AnnualChapterHeader(
@@ -1735,7 +1751,7 @@ private struct AnnualPosterChapter03Songs: View {
                             .frame(maxWidth: .infinity, alignment: .leading)
 
                             VStack(alignment: .trailing, spacing: 1.5) {
-                                Text(JournalCopyHelper.completionDotCaption(for: item))
+                                Text("播放 \(item.playCount) 次")
                                     .font(.system(size: 8, weight: .semibold, design: .monospaced))
                                     .foregroundColor(AnnualPalette.champagneGold)
                                     .fixedSize(horizontal: true, vertical: false)
@@ -1958,7 +1974,7 @@ private struct AnnualPosterChapter05MidnightAndArchive: View {
                         Rectangle().fill(AnnualPalette.hairlineSubtle).frame(width: 0.5, height: 20)
                         AnnualFramelessLedgerCell(
                             value: "\(report.playlistsCount)",
-                            label: "自建歌单",
+                            label: "我的歌单",
                             dotColor: AnnualPalette.champagneGold,
                             compact: true
                         )

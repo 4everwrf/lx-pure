@@ -41,39 +41,14 @@ class NetEaseProvider(private val httpClient: OkHttpClient) {
     )
 
     suspend fun search(query: String, page: Int = 1, limit: Int = 25): List<Track> = withContext(Dispatchers.IO) {
-        val eapiResult = suspendRunCatching { searchViaEapi(query, page, limit) }.getOrDefault(emptyList())
+        val trimmed = query.trim()
+        if (trimmed.isEmpty()) return@withContext emptyList()
+        val eapiResult = suspendRunCatching { searchViaEapiCloudSearch(trimmed, page, limit) }.getOrDefault(emptyList())
         if (eapiResult.isNotEmpty()) return@withContext eapiResult
-        suspendRunCatching { searchViaWeapi(query, page, limit) }.getOrDefault(emptyList())
+        suspendRunCatching { searchViaApiCloudSearch(trimmed, page, limit) }.getOrDefault(emptyList())
     }
 
-    private suspend fun searchViaEapi(query: String, page: Int, limit: Int): List<Track> {
-        val payload = buildJsonObject {
-            put("keyword", query)
-            put("needCorrect", "1")
-            put("channel", "typing")
-            put("offset", limit * (page - 1))
-            put("scene", "normal")
-            put("total", page == 1)
-            put("limit", limit)
-        }.toString()
-
-        val formParams = NetEaseCrypto.eapi("/api/search/song/list/page", payload)
-        val body = postForm("https://interface.music.163.com/eapi/batch", formParams) ?: return emptyList()
-        val root = json.parseToJsonElement(body).asJsonObjectOrNull() ?: return emptyList()
-        if (root["code"].asIntOrNull() != 200) return emptyList()
-        val resources = root["data"].asJsonObjectOrNull()?.get("resources").asJsonArrayOrNull() ?: return emptyList()
-
-        return resources.mapNotNull { el ->
-            runCatching {
-                val song = el.asJsonObjectOrNull()
-                    ?.get("baseInfo").asJsonObjectOrNull()
-                    ?.get("simpleSongData").asJsonObjectOrNull() ?: return@mapNotNull null
-                parseSongObj(song, song["privilege"].asJsonObjectOrNull())
-            }.getOrNull()
-        }
-    }
-
-    private suspend fun searchViaWeapi(query: String, page: Int, limit: Int): List<Track> {
+    private suspend fun searchViaEapiCloudSearch(query: String, page: Int, limit: Int): List<Track> {
         val payload = buildJsonObject {
             put("s", query)
             put("type", 1)
@@ -81,9 +56,26 @@ class NetEaseProvider(private val httpClient: OkHttpClient) {
             put("offset", limit * (page - 1))
             put("total", true)
         }.toString()
-        val formParams = NetEaseCrypto.weapi(payload)
-        val body = postForm("https://music.163.com/weapi/cloudsearch/get/web", formParams) ?: return emptyList()
-        val root = json.parseToJsonElement(body).asJsonObjectOrNull() ?: return emptyList()
+        val formParams = NetEaseCrypto.eapi("/api/cloudsearch/pc", payload)
+        val body = postForm("https://interface.music.163.com/eapi/cloudsearch/pc", formParams) ?: return emptyList()
+        return parseCloudSearchSongs(body)
+    }
+
+    private suspend fun searchViaApiCloudSearch(query: String, page: Int, limit: Int): List<Track> {
+        val formParams = mapOf(
+            "s" to query,
+            "type" to "1",
+            "limit" to limit.toString(),
+            "offset" to (limit * (page - 1)).toString(),
+            "total" to "true"
+        )
+        val body = postForm("https://music.163.com/api/cloudsearch/pc", formParams) ?: return emptyList()
+        return parseCloudSearchSongs(body)
+    }
+
+    internal fun parseCloudSearchSongs(body: String): List<Track> {
+        if (body.isBlank()) return emptyList()
+        val root = runCatching { json.parseToJsonElement(body).asJsonObjectOrNull() }.getOrNull() ?: return emptyList()
         if (root["code"].asIntOrNull() != 200) return emptyList()
         val songs = root["result"].asJsonObjectOrNull()?.get("songs").asJsonArrayOrNull() ?: return emptyList()
         return songs.mapNotNull { el ->

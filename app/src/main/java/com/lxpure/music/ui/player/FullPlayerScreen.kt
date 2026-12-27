@@ -54,7 +54,6 @@ import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.DownloadDone
 import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.FavoriteBorder
-import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.Lyrics
 import androidx.compose.material.icons.rounded.Pause
@@ -63,6 +62,7 @@ import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Repeat
 import androidx.compose.material.icons.rounded.RepeatOne
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Shuffle
 import androidx.compose.material.icons.rounded.SkipNext
 import androidx.compose.material.icons.rounded.SkipPrevious
@@ -105,7 +105,10 @@ import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import coil.ImageLoader
+import coil.imageLoader
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
@@ -169,7 +172,9 @@ fun FullPlayerScreen(
     onSelectSource: (String) -> Unit = {},
     onSwitchAlternateSource: () -> Unit = {},
     isExpanded: Boolean = true,
-    onArtistClick: (String) -> Unit = {}
+    onArtistClick: (String) -> Unit = {},
+    imageLoader: ImageLoader? = null,
+    onShareMessage: (String) -> Unit = {}
 ) {
     val track = state.currentTrack ?: return
     val liveProgress by progressFlow.collectAsState()
@@ -181,6 +186,7 @@ fun FullPlayerScreen(
     var showTranslation by remember(showTranslationDefault) { mutableStateOf(showTranslationDefault) }
     var showQualitySheet by remember { mutableStateOf(false) }
     var showSleepSheet by remember { mutableStateOf(false) }
+    var showShareSheet by remember { mutableStateOf(false) }
     var artistPickerData by remember { mutableStateOf<ArtistPickerData?>(null) }
 
     LaunchedEffect(isExpanded) {
@@ -188,6 +194,7 @@ fun FullPlayerScreen(
             artistPickerData = null
             showQualitySheet = false
             showSleepSheet = false
+            showShareSheet = false
         }
     }
 
@@ -623,15 +630,15 @@ fun FullPlayerScreen(
                         modifier = Modifier.size(24.dp)
                     )
                 }
+                IconButton(onClick = { showShareSheet = true }) {
+                    Icon(
+                        imageVector = Icons.Rounded.Share,
+                        contentDescription = "分享歌曲",
+                        tint = Color.White.copy(alpha = 0.70f),
+                        modifier = Modifier.size(22.dp)
+                    )
+                }
                 if (!track.isLocal) {
-                    IconButton(onClick = { showQualitySheet = true }) {
-                        Icon(
-                            imageVector = Icons.Rounded.GraphicEq,
-                            contentDescription = "音质切换",
-                            tint = Color.White.copy(alpha = 0.65f),
-                            modifier = Modifier.size(22.dp)
-                        )
-                    }
                     IconButton(onClick = { onDownload(track) }) {
                         when (downloadRecord?.status) {
                             DownloadStatus.QUEUED -> {
@@ -927,6 +934,21 @@ fun FullPlayerScreen(
                 artistPickerData = null
                 onArtistClick(selectedArtist)
             }
+        )
+    }
+
+    if (showShareSheet) {
+        val resolvedImageLoader = imageLoader ?: LocalContext.current.imageLoader
+        TrackShareBottomSheet(
+            track = track,
+            lyrics = state.lyrics,
+            activeLyricIndex = activeLyricIndex,
+            ambientPalette = state.ambientPalette,
+            imageLoader = resolvedImageLoader,
+            positionMs = liveProgress.positionMs,
+            durationMs = effectiveDurationMs,
+            onDismiss = { showShareSheet = false },
+            onMessage = onShareMessage
         )
     }
 }

@@ -2092,4 +2092,689 @@ final class ListeningReportAndTrackerTests: XCTestCase {
         }
         XCTAssertNil(ReportPosterQRCode.generateQRImage(for: ""))
     }
+
+    // MARK: - 6. Screen-Off Ended Race, Cold-Start Session Continuity, Monotonic Upsert & Display Alignment Tests
+
+    func testTrackerRecoversScreenOffDurationWhenOnPausedFiresBeforeEndedFlush() {
+        let track = makeTrack(id: "wy_screenoff", title: "练习", artist: "刘德华", durationMs: 256_000)
+        let startEpoch = epochAt(year: 2026, month: 12, day: 25, hour: 21, minute: 0)
+
+        // Case 1: Screen turns off at t=0, AVPlayer fires .paused KVO at t=256s with nil position,
+        // then AVPlayerItemDidPlayToEndTime flushes 50ms later with finalPositionMs = 256_000.
+        var tracker = ListeningSessionTracker()
+        tracker.onPlayingTick(
+            track: track,
+            nowMonotonicMs: 0,
+            nowEpochMs: startEpoch,
+            timeZone: shanghaiTimeZone,
+            positionMs: 0
+        )
+        tracker.onPaused(nowMonotonicMs: 256_000, positionMs: nil)
+        XCTAssertEqual(tracker.currentAccumulatedMs, ListeningSessionTracker.maxTickDeltaMs)
+
+        // Secondary duplicate onPaused while already paused updates position without wiping recovery anchor
+        tracker.onPaused(nowMonotonicMs: 256_010, positionMs: 2_000)
+
+        let settled = tracker.flush(
+            nowEpochMs: startEpoch + 256_050,
+            timeZone: shanghaiTimeZone,
+            nowMonotonicMs: 256_050,
+            finalPositionMs: 256_000
+        )
+        XCTAssertNotNil(settled)
+        XCTAssertEqual(settled?.listenedMs, 256_000)
+
+        // Case 2: onPaused reported a stale frozen UI position (10s), then ended flush reports full 256s.
+        var stalePosTracker = ListeningSessionTracker()
+        stalePosTracker.onPlayingTick(
+            track: track,
+            nowMonotonicMs: 0,
+            nowEpochMs: startEpoch,
+            timeZone: shanghaiTimeZone,
+            positionMs: 0
+        )
+        stalePosTracker.onPaused(nowMonotonicMs: 256_000, positionMs: 10_000)
+        XCTAssertEqual(stalePosTracker.currentAccumulatedMs, 10_000)
+
+        let settledFromStale = stalePosTracker.flush(
+            nowEpochMs: startEpoch + 256_100,
+            timeZone: shanghaiTimeZone,
+            nowMonotonicMs: 256_100,
+            finalPositionMs: 256_000
+        )
+        XCTAssertNotNil(settledFromStale)
+        XCTAssertEqual(settledFromStale?.listenedMs, 256_000)
+
+        // Case 3: Genuine user pause (> 3_000ms gap before flush) must NOT trigger pause-to-ended recovery.
+        var normalPauseTracker = ListeningSessionTracker()
+        normalPauseTracker.onPlayingTick(
+            track: track,
+            nowMonotonicMs: 0,
+            nowEpochMs: startEpoch,
+            timeZone: shanghaiTimeZone,
+            positionMs: 0
+        )
+        normalPauseTracker.onPaused(nowMonotonicMs: 100_000, positionMs: nil)
+        let expiredRecovery = normalPauseTracker.flush(
+            nowEpochMs: startEpoch + 105_000,
+            timeZone: shanghaiTimeZone,
+            nowMonotonicMs: 105_000,
+            finalPositionMs: 256_000
+        )
+        XCTAssertNil(expiredRecovery)
+
+        // Case 4: Seeking after onPaused clears recovery anchor so subsequent flush cannot over-credit.
+        var seekAfterPauseTracker = ListeningSessionTracker()
+        seekAfterPauseTracker.onPlayingTick(
+            track: track,
+            nowMonotonicMs: 0,
+            nowEpochMs: startEpoch,
+            timeZone: shanghaiTimeZone,
+            positionMs: 0
+        )
+        seekAfterPauseTracker.onPaused(nowMonotonicMs: 100_000, positionMs: nil)
+        seekAfterPauseTracker.onSeeked(oldPositionMs: 2_000, newPositionMs: 250_000, nowMonotonicMs: 100_050)
+        let flushedAfterSeek = seekAfterPauseTracker.flush(
+            nowEpochMs: startEpoch + 100_100,
+            timeZone: shanghaiTimeZone,
+            nowMonotonicMs: 100_100,
+            finalPositionMs: 256_000
+        )
+        XCTAssertNil(flushedAfterSeek)
+
+        // Case 5: Recovery ceiling uses pre-pause window (pausedAt - fromMono) rather than including post-pause 3s gap.
+        var cappedRecoveryTracker = ListeningSessionTracker()
+        cappedRecoveryTracker.onPlayingTick(
+            track: track,
+            nowMonotonicMs: 0,
+            nowEpochMs: startEpoch,
+            timeZone: shanghaiTimeZone,
+            positionMs: 0
+        )
+        cappedRecoveryTracker.onPaused(nowMonotonicMs: 10_000, positionMs: nil)
+        let cappedSettled = cappedRecoveryTracker.flush(
+            nowEpochMs: startEpoch + 13_000,
+            timeZone: shanghaiTimeZone,
+            nowMonotonicMs: 13_000,
+            finalPositionMs: 30_000
+        )
+        XCTAssertNotNil(cappedSettled)
+        XCTAssertEqual(cappedSettled?.listenedMs, 21_500)
+    }
+
+    func testTrackerExportsAndRestoresPausedSessionAcrossColdRestartSameDayOnly() {
+        let track = makeTrack(id: "wy_cold", title: "练习", artist: "刘德华", durationMs: 256_000)
+        let startEpoch = epochAt(year: 2026, month: 12, day: 25, hour: 10, minute: 0)
+
+        // Empty tracker exports nil
+        var sourceTracker = ListeningSessionTracker()
+        XCTAssertNil(sourceTracker.exportActiveSessionSnapshot())
+
+        // Sub-threshold session (10s) exports snapshot cleanly
+        var mono: Int64 = 0
+        sourceTracker.onPlayingTick(track: track, nowMonotonicMs: mono, nowEpochMs: startEpoch, timeZone: shanghaiTimeZone, positionMs: 0)
+        for _ in 0..<10 {
+            mono += 1_000
+            sourceTracker.onPlayingTick(track: track, nowMonotonicMs: mono, nowEpochMs: startEpoch + mono, timeZone: shanghaiTimeZone, positionMs: mono)
+        }
+        let subSnap = sourceTracker.exportActiveSessionSnapshot()
+        XCTAssertNotNil(subSnap)
+        XCTAssertEqual(subSnap?.trackId, track.id)
+        XCTAssertEqual(subSnap?.startedAtEpochMs, startEpoch)
+        XCTAssertEqual(subSnap?.accumulatedMs, 10_000)
+        XCTAssertEqual(subSnap?.lastPositionMs, 10_000)
+        XCTAssertNotNil(subSnap?.eventId)
+
+        // Restore on same calendar day within 12h and resume 8s -> settles 18s with SAME eventId & startedAt
+        var restoredSubTracker = ListeningSessionTracker()
+        let subRestored = restoredSubTracker.restorePausedSession(
+            track: track,
+            startedAtEpochMs: subSnap!.startedAtEpochMs,
+            accumulatedMs: subSnap!.accumulatedMs,
+            lastPositionMs: subSnap!.lastPositionMs,
+            eventId: subSnap!.eventId,
+            nowEpochMs: startEpoch + 3_600_000,
+            timeZone: shanghaiTimeZone
+        )
+        XCTAssertTrue(subRestored)
+        XCTAssertEqual(restoredSubTracker.activeTrackId, track.id)
+        XCTAssertEqual(restoredSubTracker.currentAccumulatedMs, 10_000)
+
+        var resumeMono: Int64 = 5_000
+        restoredSubTracker.onPlayingTick(track: track, nowMonotonicMs: resumeMono, nowEpochMs: startEpoch + 3_600_000, timeZone: shanghaiTimeZone, positionMs: 10_000)
+        for step in 1...8 {
+            resumeMono += 1_000
+            restoredSubTracker.onPlayingTick(
+                track: track,
+                nowMonotonicMs: resumeMono,
+                nowEpochMs: startEpoch + 3_600_000 + Int64(step) * 1_000,
+                timeZone: shanghaiTimeZone,
+                positionMs: 10_000 + Int64(step) * 1_000
+            )
+        }
+        let settledSub = restoredSubTracker.flush(nowEpochMs: startEpoch + 3_608_000, timeZone: shanghaiTimeZone)
+        XCTAssertNotNil(settledSub)
+        XCTAssertEqual(settledSub?.id, subSnap?.eventId)
+        XCTAssertEqual(settledSub?.startedAt, startEpoch)
+        XCTAssertEqual(settledSub?.listenedMs, 18_000)
+
+        // Super-threshold session (45s) avoids duplicate immediate checkpoint after restore, then accumulates smoothly
+        var restoredSuperTracker = ListeningSessionTracker()
+        let superRestored = restoredSuperTracker.restorePausedSession(
+            track: track,
+            startedAtEpochMs: startEpoch,
+            accumulatedMs: 45_000,
+            lastPositionMs: 45_000,
+            eventId: "evt_restored_super",
+            nowEpochMs: startEpoch + 1_800_000,
+            timeZone: shanghaiTimeZone
+        )
+        XCTAssertTrue(superRestored)
+        XCTAssertNil(restoredSuperTracker.checkpointIfEffective(nowEpochMs: startEpoch + 1_800_000, timeZone: shanghaiTimeZone))
+
+        restoredSuperTracker.onPlayingTick(track: track, nowMonotonicMs: 0, nowEpochMs: startEpoch + 1_800_000, timeZone: shanghaiTimeZone, positionMs: 45_000)
+        for step in 1...20 {
+            restoredSuperTracker.onPlayingTick(
+                track: track,
+                nowMonotonicMs: Int64(step) * 1_000,
+                nowEpochMs: startEpoch + 1_800_000 + Int64(step) * 1_000,
+                timeZone: shanghaiTimeZone,
+                positionMs: 45_000 + Int64(step) * 1_000
+            )
+        }
+        let settledSuper = restoredSuperTracker.flush(nowEpochMs: startEpoch + 1_820_000, timeZone: shanghaiTimeZone)
+        XCTAssertNotNil(settledSuper)
+        XCTAssertEqual(settledSuper?.id, "evt_restored_super")
+        XCTAssertEqual(settledSuper?.listenedMs, 65_000)
+
+        // Cross-day restore (23:55 -> next day 00:05, even though delta is only 10 minutes) MUST be rejected
+        var rejectedTracker = ListeningSessionTracker()
+        let lateNightStart = epochAt(year: 2026, month: 12, day: 25, hour: 23, minute: 55)
+        let nextDayNow = epochAt(year: 2026, month: 12, day: 26, hour: 0, minute: 5)
+        XCTAssertFalse(
+            rejectedTracker.restorePausedSession(
+                track: track,
+                startedAtEpochMs: lateNightStart,
+                accumulatedMs: 30_000,
+                lastPositionMs: 30_000,
+                eventId: "evt_cross_day",
+                nowEpochMs: nextDayNow,
+                timeZone: shanghaiTimeZone
+            )
+        )
+        XCTAssertNil(rejectedTracker.activeTrackId)
+
+        // Same-day > 12h restore (01:00 -> 14:00, 13h > 12h) MUST be rejected
+        let earlyMorning = epochAt(year: 2026, month: 12, day: 25, hour: 1, minute: 0)
+        let afternoon = epochAt(year: 2026, month: 12, day: 25, hour: 14, minute: 0)
+        XCTAssertFalse(
+            rejectedTracker.restorePausedSession(
+                track: track,
+                startedAtEpochMs: earlyMorning,
+                accumulatedMs: 30_000,
+                lastPositionMs: 30_000,
+                eventId: "evt_stale_13h",
+                nowEpochMs: afternoon,
+                timeZone: shanghaiTimeZone
+            )
+        )
+
+        // Backwards clock & out-of-bounds accumulatedMs MUST be rejected
+        XCTAssertFalse(
+            rejectedTracker.restorePausedSession(
+                track: track,
+                startedAtEpochMs: startEpoch + 60_000,
+                accumulatedMs: 30_000,
+                lastPositionMs: 30_000,
+                nowEpochMs: startEpoch,
+                timeZone: shanghaiTimeZone
+            )
+        )
+        XCTAssertFalse(
+            rejectedTracker.restorePausedSession(
+                track: track,
+                startedAtEpochMs: startEpoch,
+                accumulatedMs: 0,
+                lastPositionMs: 0,
+                nowEpochMs: startEpoch + 10_000,
+                timeZone: shanghaiTimeZone
+            )
+        )
+        XCTAssertFalse(
+            rejectedTracker.restorePausedSession(
+                track: track,
+                startedAtEpochMs: startEpoch,
+                accumulatedMs: ListeningSessionTracker.maxSingleSessionMs + 1,
+                lastPositionMs: 0,
+                nowEpochMs: startEpoch + 10_000,
+                timeZone: shanghaiTimeZone
+            )
+        )
+    }
+
+    func testPlaybackSessionStorePersistsAndBackwardCompatiblyLoadsActiveListeningSession() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("LXPureActiveListeningCursorTest_\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let store = PlaybackSessionStore(baseDirectory: tempDir)
+        let t1 = makeTrack(id: "wy_s1", title: "练习", artist: "刘德华", durationMs: 256_000)
+        let t2 = makeTrack(id: "tx_s2", title: "忘情水", artist: "刘德华", source: .tx, durationMs: 268_000)
+        let startEpoch = epochAt(year: 2026, month: 12, day: 25, hour: 18, minute: 30)
+
+        let matchedSnap = ActiveListeningSessionSnapshot(
+            trackId: t1.id,
+            startedAtEpochMs: startEpoch,
+            accumulatedMs: 88_000,
+            lastPositionMs: 88_000,
+            eventId: "evt_persist_1"
+        )
+
+        // 1. saveQueueAndCursor persists active listening fields when trackId matches
+        store.saveQueueAndCursor(
+            queue: [t1, t2],
+            queueSource: nil,
+            currentIndex: 0,
+            positionMs: 88_000,
+            durationMs: 256_000,
+            repeatMode: .listLoop,
+            activeQualityBadge: "SQ",
+            activeProviderName: "MockSource",
+            activeListeningSnapshot: matchedSnap,
+            synchronous: true
+        )
+
+        let restored1 = PlaybackSessionStore(baseDirectory: tempDir).loadSession()
+        XCTAssertNotNil(restored1)
+        XCTAssertEqual(restored1?.activeListeningTrackId, t1.id)
+        XCTAssertEqual(restored1?.activeListeningStartedAt, startEpoch)
+        XCTAssertEqual(restored1?.activeListeningAccumulatedMs, 88_000)
+        XCTAssertEqual(restored1?.activeListeningEventId, "evt_persist_1")
+
+        // 2. saveCursorOnly drops mismatched listening snapshot whose trackId != currentTrackId
+        let mismatchedSnap = ActiveListeningSessionSnapshot(
+            trackId: t1.id,
+            startedAtEpochMs: startEpoch,
+            accumulatedMs: 95_000,
+            lastPositionMs: 95_000,
+            eventId: "evt_mismatch"
+        )
+        store.saveCursorOnly(
+            currentIndex: 1,
+            currentTrackId: t2.id,
+            positionMs: 32_000,
+            durationMs: 268_000,
+            repeatMode: .singleLoop,
+            activeQualityBadge: "HQ",
+            activeProviderName: "MockSource",
+            activeListeningSnapshot: mismatchedSnap,
+            synchronous: true
+        )
+
+        let restoredMismatch = PlaybackSessionStore(baseDirectory: tempDir).loadSession()
+        XCTAssertEqual(restoredMismatch?.currentIndex, 1)
+        XCTAssertNil(restoredMismatch?.activeListeningTrackId)
+        XCTAssertNil(restoredMismatch?.activeListeningStartedAt)
+        XCTAssertNil(restoredMismatch?.activeListeningAccumulatedMs)
+        XCTAssertNil(restoredMismatch?.activeListeningEventId)
+
+        // 3. saveCursorOnly persists matched listening snapshot for t2
+        let t2Snap = ActiveListeningSessionSnapshot(
+            trackId: t2.id,
+            startedAtEpochMs: startEpoch + 120_000,
+            accumulatedMs: 32_000,
+            lastPositionMs: 32_000,
+            eventId: "evt_persist_2"
+        )
+        store.saveCursorOnly(
+            currentIndex: 1,
+            currentTrackId: t2.id,
+            positionMs: 32_000,
+            durationMs: 268_000,
+            repeatMode: .singleLoop,
+            activeQualityBadge: "HQ",
+            activeProviderName: "MockSource",
+            activeListeningSnapshot: t2Snap,
+            synchronous: true
+        )
+        let restored2 = PlaybackSessionStore(baseDirectory: tempDir).loadSession()
+        XCTAssertEqual(restored2?.activeListeningTrackId, t2.id)
+        XCTAssertEqual(restored2?.activeListeningStartedAt, startEpoch + 120_000)
+        XCTAssertEqual(restored2?.activeListeningAccumulatedMs, 32_000)
+        XCTAssertEqual(restored2?.activeListeningEventId, "evt_persist_2")
+
+        // 4. Backward compatibility: legacy JSON without activeListening* keys decodes cleanly with nils
+        let legacyCursorJson = """
+        {
+            "version": 1,
+            "currentIndex": 0,
+            "currentTrackId": "wy_s1",
+            "positionMs": 45000,
+            "durationMs": 256000,
+            "repeatMode": "listLoop",
+            "activeQualityBadge": "HQ",
+            "updatedAt": 1700000000000
+        }
+        """.data(using: .utf8)!
+        let decodedLegacy = try JSONDecoder().decode(PlaybackCursorSnapshot.self, from: legacyCursorJson)
+        XCTAssertEqual(decodedLegacy.currentTrackId, "wy_s1")
+        XCTAssertEqual(decodedLegacy.positionMs, 45_000)
+        XCTAssertNil(decodedLegacy.activeListeningTrackId)
+        XCTAssertNil(decodedLegacy.activeListeningStartedAt)
+        XCTAssertNil(decodedLegacy.activeListeningAccumulatedMs)
+        XCTAssertNil(decodedLegacy.activeListeningEventId)
+
+        // 5. resolveRestoredSession strips activeListening* when cursor track no longer matches queue
+        let unmatchedCursor = PlaybackCursorSnapshot(
+            version: 1,
+            currentIndex: 0,
+            currentTrackId: "removed_track_id",
+            positionMs: 50_000,
+            durationMs: 200_000,
+            repeatMode: .listLoop,
+            activeListeningTrackId: "removed_track_id",
+            activeListeningStartedAt: startEpoch,
+            activeListeningAccumulatedMs: 50_000,
+            activeListeningEventId: "evt_orphan"
+        )
+        let resolvedUnmatched = PlaybackSessionStore.resolveRestoredSession(
+            queueSnapshot: PlaybackQueueSnapshot(version: 1, queue: [t1, t2], savedAt: startEpoch),
+            cursorSnapshot: unmatchedCursor
+        )
+        XCTAssertNotNil(resolvedUnmatched)
+        XCTAssertNil(resolvedUnmatched?.activeListeningTrackId)
+        XCTAssertNil(resolvedUnmatched?.activeListeningStartedAt)
+        XCTAssertNil(resolvedUnmatched?.activeListeningAccumulatedMs)
+        XCTAssertNil(resolvedUnmatched?.activeListeningEventId)
+    }
+
+    @MainActor
+    func testLibraryStoreMonotonicUpsertPreventsStaleCheckpointFromDowngradingCompletedFlush() {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("LXPureMonotonicUpsertTest_\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let store = LibraryStore(baseDirectory: tempDir)
+        let startedAt = epochAt(year: 2026, month: 12, day: 25, hour: 20, minute: 15)
+
+        // 1. Completed flush lands first with resolved 240s duration, 240s listened, and real metadata
+        let completedFlush = ListeningEvent(
+            id: "evt_session_lx",
+            trackId: "wy_lx",
+            title: "练习",
+            artist: "刘德华",
+            album: "美丽的一天",
+            coverUrl: "https://cdn.example/lx.jpg",
+            sourceCode: "wy",
+            durationMs: 240_000,
+            listenedMs: 240_000,
+            startedAt: startedAt,
+            dayKey: "2026-12-25",
+            monthKey: "2026-12",
+            year: 2026,
+            hourOfDay: 20
+        )
+        store.recordListeningEvent(completedFlush)
+
+        // 2. Out-of-order stale checkpoint arrives later with inflated 300s metadata duration (240/300 = 80% < 85%!),
+        //    smaller 30s listenedMs, and placeholder title/artist — MUST NOT downgrade completion or overwrite duration/metadata
+        let staleInflatedCheckpoint = ListeningEvent(
+            id: "evt_session_lx",
+            trackId: "wy_lx",
+            title: "未知曲目",
+            artist: "未知歌手",
+            album: "旧专辑",
+            coverUrl: "https://stale.example/old.jpg",
+            sourceCode: "wy",
+            durationMs: 300_000,
+            listenedMs: 30_000,
+            startedAt: startedAt,
+            dayKey: "2026-12-25",
+            monthKey: "2026-12",
+            year: 2026,
+            hourOfDay: 20
+        )
+        store.recordListeningEvent(staleInflatedCheckpoint)
+
+        // Also test stale checkpoint with empty metadata & 0 duration, and stale checkpoint with non-placeholder old title/artist
+        let staleEmptyCheckpoint = ListeningEvent(
+            id: "evt_session_lx",
+            trackId: "wy_lx",
+            title: "",
+            artist: "",
+            album: "",
+            coverUrl: nil,
+            sourceCode: "wy",
+            durationMs: 0,
+            listenedMs: 20_000,
+            startedAt: startedAt,
+            dayKey: "2026-12-25",
+            monthKey: "2026-12",
+            year: 2026,
+            hourOfDay: 20
+        )
+        store.recordListeningEvent(staleEmptyCheckpoint)
+
+        let staleOldMetaCheckpoint = ListeningEvent(
+            id: "evt_session_lx",
+            trackId: "wy_lx",
+            title: "旧标题",
+            artist: "旧歌手",
+            album: "旧专辑2",
+            coverUrl: "https://stale.example/old2.jpg",
+            sourceCode: "wy",
+            durationMs: 310_000,
+            listenedMs: 40_000,
+            startedAt: startedAt,
+            dayKey: "2026-12-25",
+            monthKey: "2026-12",
+            year: 2026,
+            hourOfDay: 20
+        )
+        store.recordListeningEvent(staleOldMetaCheckpoint)
+
+        XCTAssertEqual(store.listeningEventCount, 1)
+        let reportAfterStale = store.loadListeningReport(
+            period: .today,
+            nowEpochMs: startedAt + 300_000,
+            timeZone: shanghaiTimeZone
+        )
+        XCTAssertEqual(reportAfterStale.totalPlayCount, 1)
+        XCTAssertEqual(reportAfterStale.totalListenedMs, 240_000)
+        XCTAssertEqual(reportAfterStale.completedTrackPlays, 1)
+        XCTAssertEqual(reportAfterStale.topTracks.first?.track.title, "练习")
+        XCTAssertEqual(reportAfterStale.topTracks.first?.track.artist, "刘德华")
+        XCTAssertEqual(reportAfterStale.topTracks.first?.track.album, "美丽的一天")
+        XCTAssertEqual(reportAfterStale.topTracks.first?.track.coverUrl, "https://cdn.example/lx.jpg")
+        XCTAssertEqual(reportAfterStale.topTracks.first?.track.durationMs, 240_000)
+
+        // 3. Fallback dedup by (trackId, startedAt) merges monotonically even if event id differs
+        let resumedFlush = ListeningEvent(
+            id: "evt_different_id_same_session",
+            trackId: "wy_lx",
+            title: "练习",
+            artist: "刘德华",
+            album: "美丽的一天",
+            coverUrl: "https://cdn.example/lx.jpg",
+            sourceCode: "wy",
+            durationMs: 240_000,
+            listenedMs: 240_000,
+            startedAt: startedAt,
+            dayKey: "2026-12-25",
+            monthKey: "2026-12",
+            year: 2026,
+            hourOfDay: 20
+        )
+        store.recordListeningEvent(resumedFlush)
+        store.flushPendingWrites()
+
+        let reloaded = LibraryStore(baseDirectory: tempDir)
+        XCTAssertEqual(reloaded.listeningEventCount, 1)
+        let reloadedReport = reloaded.loadListeningReport(
+            period: .today,
+            nowEpochMs: startedAt + 300_000,
+            timeZone: shanghaiTimeZone
+        )
+        XCTAssertEqual(reloadedReport.totalPlayCount, 1)
+        XCTAssertEqual(reloadedReport.totalListenedMs, 240_000)
+        XCTAssertEqual(reloadedReport.completedTrackPlays, 1)
+        XCTAssertEqual(reloadedReport.topTracks.first?.track.durationMs, 240_000)
+    }
+
+    func testBuilderUsesExactHourlyAndQuarterlyMillisecondsWithoutRoundingInflation() {
+        let nowEpoch = epochAt(year: 2026, month: 12, day: 25, hour: 18)
+
+        // 1. Hourly exact-ms persona: two 20s plays at 23:00 & 00:00 (40s total late night = 28.6% < 35%)
+        //    vs one 100s play at 15:00 (71.4% afternoon >= 40%).
+        //    Old hourlyMinutes rounding gave lateNight = (1+1)/(1+1+2) = 50% -> wrongly picked 深夜旋律守夜人!
+        let hourlyEvents = [
+            makeEvent(trackId: "wy_ln1", listenedMs: 20_000, year: 2026, month: 12, day: 25, hour: 23),
+            makeEvent(trackId: "wy_ln2", listenedMs: 20_000, year: 2026, month: 12, day: 25, hour: 0),
+            makeEvent(trackId: "wy_af1", listenedMs: 100_000, year: 2026, month: 12, day: 25, hour: 15)
+        ]
+        let todayReport = ListeningReportBuilder.build(
+            period: .today,
+            events: hourlyEvents,
+            nowEpochMs: nowEpoch,
+            timeZone: shanghaiTimeZone
+        )
+        XCTAssertEqual(todayReport.hourlyMinutes[23], 1)
+        XCTAssertEqual(todayReport.hourlyMinutes[0], 1)
+        XCTAssertEqual(todayReport.hourlyMinutes[15], 2)
+        XCTAssertEqual(todayReport.persona.title, "午后光影漫步者")
+
+        // 2. Quarterly exact-ms aggregation: three 20s plays across Jan, Feb, Mar = 60_000ms total = 1m (NOT 3m!)
+        let q1ShortEvents = [
+            makeEvent(trackId: "wy_jan", listenedMs: 20_000, year: 2026, month: 1, day: 10, hour: 14),
+            makeEvent(trackId: "wy_feb", listenedMs: 20_000, year: 2026, month: 2, day: 10, hour: 14),
+            makeEvent(trackId: "wy_mar", listenedMs: 20_000, year: 2026, month: 3, day: 10, hour: 14)
+        ]
+        let yearReport = ListeningReportBuilder.build(
+            period: .year,
+            events: q1ShortEvents,
+            nowEpochMs: nowEpoch,
+            timeZone: shanghaiTimeZone
+        )
+        XCTAssertEqual(yearReport.monthlyMinutes[0], 1)
+        XCTAssertEqual(yearReport.monthlyMinutes[1], 1)
+        XCTAssertEqual(yearReport.monthlyMinutes[2], 1)
+        XCTAssertEqual(yearReport.quarterlyMinutes[0], 1)
+        XCTAssertEqual(yearReport.quarterlyMinutes[1], 0)
+
+        // 3. Overlapping events maintain monotonic prevEnd so a nested short event cannot split the session
+        let overlap1 = ListeningEvent(
+            id: "ov_1",
+            trackId: "wy_ov1",
+            title: "长曲",
+            artist: "歌手A",
+            sourceCode: "wy",
+            durationMs: 600_000,
+            listenedMs: 600_000, // 10:00..10:10
+            startedAt: epochAt(year: 2026, month: 12, day: 25, hour: 10, minute: 0),
+            dayKey: "2026-12-25",
+            monthKey: "2026-12",
+            year: 2026,
+            hourOfDay: 10
+        )
+        let overlap2 = ListeningEvent(
+            id: "ov_2",
+            trackId: "wy_ov2",
+            title: "短插曲",
+            artist: "歌手B",
+            sourceCode: "wy",
+            durationMs: 60_000,
+            listenedMs: 60_000, // 10:01..10:02 (inside overlap1)
+            startedAt: epochAt(year: 2026, month: 12, day: 25, hour: 10, minute: 1),
+            dayKey: "2026-12-25",
+            monthKey: "2026-12",
+            year: 2026,
+            hourOfDay: 10
+        )
+        let overlap3 = ListeningEvent(
+            id: "ov_3",
+            trackId: "wy_ov3",
+            title: "续曲",
+            artist: "歌手C",
+            sourceCode: "wy",
+            durationMs: 300_000,
+            listenedMs: 300_000, // 10:14..10:19 (4m after 10:10 <= 5m limit)
+            startedAt: epochAt(year: 2026, month: 12, day: 25, hour: 10, minute: 14),
+            dayKey: "2026-12-25",
+            monthKey: "2026-12",
+            year: 2026,
+            hourOfDay: 10
+        )
+        let overlapReport = ListeningReportBuilder.build(
+            period: .today,
+            events: [overlap1, overlap2, overlap3],
+            nowEpochMs: nowEpoch,
+            timeZone: shanghaiTimeZone
+        )
+        XCTAssertEqual(overlapReport.sessionCount, 1)
+        XCTAssertEqual(overlapReport.longestSessionMs, 960_000)
+    }
+
+    func testCompletionDotCaptionAlignsPlayCountWithArtistAndHeroStats() {
+        let nowEpoch = epochAt(year: 2026, month: 12, day: 25, hour: 21)
+
+        // Reproduce exact user scenario: 《练习 - 刘德华》 played 4 times today (2 completed + 2 partial)
+        let events = [
+            makeEvent(trackId: "wy_lianxi", title: "练习", artist: "刘德华", durationMs: 256_000, listenedMs: 250_000, year: 2026, month: 12, day: 25, hour: 18),
+            makeEvent(trackId: "wy_lianxi", title: "练习", artist: "刘德华", durationMs: 256_000, listenedMs: 240_000, year: 2026, month: 12, day: 25, hour: 19),
+            makeEvent(trackId: "wy_lianxi", title: "练习", artist: "刘德华", durationMs: 256_000, listenedMs: 45_000, year: 2026, month: 12, day: 25, hour: 20),
+            makeEvent(trackId: "wy_lianxi", title: "练习", artist: "刘德华", durationMs: 256_000, listenedMs: 60_000, year: 2026, month: 12, day: 25, hour: 20)
+        ]
+
+        let report = ListeningReportBuilder.build(
+            period: .today,
+            events: events,
+            nowEpochMs: nowEpoch,
+            timeZone: shanghaiTimeZone
+        )
+
+        XCTAssertEqual(report.totalPlayCount, 4)
+        XCTAssertEqual(report.completedTrackPlays, 2)
+        guard let topTrack = report.topTracks.first, let topArtist = report.topArtists.first else {
+            XCTFail("Expected non-empty topTrack and topArtist")
+            return
+        }
+        XCTAssertEqual(topTrack.track.title, "练习")
+        XCTAssertEqual(topTrack.playCount, 4)
+        XCTAssertEqual(topTrack.completedPlayCount, 2)
+        XCTAssertEqual(topArtist.name, "刘德华")
+        XCTAssertEqual(topArtist.distinctTracks, 1)
+        XCTAssertEqual(topArtist.playCount, 4)
+
+        // Selected works caption now explicitly reconciles 4 plays vs 2 completions with Hero & Artist stats
+        XCTAssertEqual(JournalCopyHelper.completionDotCaption(for: topTrack), "播放 4 次 · 完播 2")
+
+        // Verify all remaining completionDotCaption branches
+        let fullStat = RankedTrackStat(track: topTrack.track, playCount: 2, listenedMs: 512_000, completedPlayCount: 2)
+        XCTAssertEqual(JournalCopyHelper.completionDotCaption(for: fullStat), "播放 2 次 · 全完播")
+
+        let shortPartialStat = RankedTrackStat(track: topTrack.track, playCount: 1, listenedMs: 45_000, completedPlayCount: 0)
+        XCTAssertEqual(JournalCopyHelper.completionDotCaption(for: shortPartialStat), "播放 1 次 · 不足1分")
+
+        let multiMinPartialStat = RankedTrackStat(track: topTrack.track, playCount: 2, listenedMs: 150_000, completedPlayCount: 0)
+        XCTAssertEqual(JournalCopyHelper.completionDotCaption(for: multiMinPartialStat), "播放 2 次 · 2分")
+
+        // Verify Monthly peakMood buckets & Annual songOfYearCaption alignment with Android
+        XCTAssertEqual(MonthlyCopyHelper.peakMood(for: 11).title, "晨间序曲")
+        XCTAssertEqual(MonthlyCopyHelper.peakMood(for: 11).range, "05:00 — 11:59")
+        XCTAssertEqual(MonthlyCopyHelper.peakMood(for: 12).title, "午后漫游")
+        XCTAssertEqual(MonthlyCopyHelper.peakMood(for: 12).range, "12:00 — 16:59")
+        XCTAssertEqual(MonthlyCopyHelper.peakMood(for: 21).title, "黄昏声场")
+        XCTAssertEqual(MonthlyCopyHelper.peakMood(for: 21).range, "17:00 — 21:59")
+        XCTAssertEqual(MonthlyCopyHelper.peakMood(for: 22).title, "深夜巡航")
+        XCTAssertEqual(MonthlyCopyHelper.peakMood(for: 22).range, "22:00 — 04:59")
+
+        let zeroListenedStat = RankedTrackStat(track: topTrack.track, playCount: 1, listenedMs: 0, completedPlayCount: 0)
+        let fractionalHourStat = RankedTrackStat(track: topTrack.track, playCount: 25, listenedMs: 5_400_000, completedPlayCount: 25)
+        let wholeHourStat = RankedTrackStat(track: topTrack.track, playCount: 30, listenedMs: 7_200_000, completedPlayCount: 30)
+        XCTAssertEqual(AnnualCopyHelper.songOfYearCaption(zeroListenedStat), "这一年播放 1 次 · 初次心动相遇")
+        XCTAssertEqual(AnnualCopyHelper.songOfYearCaption(shortPartialStat), "这一年播放 1 次 · 陪伴你 45 秒")
+        XCTAssertEqual(AnnualCopyHelper.songOfYearCaption(topTrack), "这一年播放 4 次 · 陪伴你 9 分钟")
+        XCTAssertEqual(AnnualCopyHelper.songOfYearCaption(fractionalHourStat), "这一年播放 25 次 · 陪伴你 1.5 小时")
+        XCTAssertEqual(AnnualCopyHelper.songOfYearCaption(wholeHourStat), "这一年播放 30 次 · 陪伴你 2 小时")
+    }
 }

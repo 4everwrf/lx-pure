@@ -18,6 +18,33 @@ struct ScriptInitResult: Sendable {
     }
 }
 
+struct ScriptHttpTrackMeta: Equatable, Sendable {
+    let url: String
+    let title: String?
+    let artist: String?
+    let swappedPair: (String, String)?
+
+    init(
+        url: String,
+        title: String? = nil,
+        artist: String? = nil,
+        swappedPair: (String, String)? = nil
+    ) {
+        self.url = url
+        self.title = title
+        self.artist = artist
+        self.swappedPair = swappedPair
+    }
+
+    static func == (lhs: ScriptHttpTrackMeta, rhs: ScriptHttpTrackMeta) -> Bool {
+        lhs.url == rhs.url &&
+            lhs.title == rhs.title &&
+            lhs.artist == rhs.artist &&
+            lhs.swappedPair?.0 == rhs.swappedPair?.0 &&
+            lhs.swappedPair?.1 == rhs.swappedPair?.1
+    }
+}
+
 enum LxRuntimeError: LocalizedError, Sendable {
     case message(String)
     case weakNetworkTimeout(String)
@@ -53,6 +80,27 @@ private final class LxNoRedirectDelegate: NSObject, URLSessionTaskDelegate, @unc
 final class LxJsRuntime: @unchecked Sendable {
     private static let maxActiveTimers = 256
     private static let maxHttpResponseBytes = 4 * 1024 * 1024 // 4 MB safety cap
+    private static let maxHttpHintDepth = 6
+    private static let maxHttpHintVisitedNodes = 256
+    private static let maxHttpTrackHints = 32
+    private static let httpUrlKeys: [String] = [
+        "url", "music", "music_url", "musicUrl", "play_url", "playUrl",
+        "audio", "mp3", "flac", "link", "src", "song_url", "songUrl", "play", "data"
+    ]
+    private static let explicitSingerKeys: [String] = [
+        "singer", "singername", "singer_name", "artist", "artists", "artist_name", "author", "ar"
+    ]
+    private static let explicitTrackTitleKeys: [String] = [
+        "title", "song", "song_name", "music_name", "track_name"
+    ]
+    private static let staticAudioPathExtensions: [String] = [
+        ".mp3", ".flac", ".m4a", ".aac", ".ogg", ".wav", ".opus", ".ape", ".wma", ".mp4"
+    ]
+    private static let resourceIdQueryKeys: Set<String> = [
+        "id", "mid", "rid", "hash", "songid", "songmid", "musicid",
+        "trackid", "track_id", "n", "num", "index", "idx", "key",
+        "file", "filename", "vid", "cid"
+    ]
     private static let formAllowedChars = CharacterSet(
         charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~"
     )
@@ -89,6 +137,7 @@ final class LxJsRuntime: @unchecked Sendable {
     private var timerParentKeys: [Int64: String] = [:]
     private var cancelledParentRequests = Set<String>()
     private var activeTimers: [Int64: DispatchWorkItem] = [:]
+    private var parentHttpTrackHints: [String: [ScriptHttpTrackMeta]] = [:]
     // Accessed exclusively on serial jsQueue during callJs execution
     private var currentJsParentRequestKey: String?
 
@@ -116,6 +165,381 @@ final class LxJsRuntime: @unchecked Sendable {
         activeTimers.values.forEach { $0.cancel() }
         pendingTimeouts.values.forEach { $0.cancel() }
         initTimeoutWorkItem?.cancel()
+    }
+
+    private struct ExtractedNodeMeta {
+        let title: String?
+        let artist: String?
+        let swappedPair: (String, String)?
+
+        var isEmpty: Bool {
+            title == nil && artist == nil && swappedPair == nil
+        }
+    }
+
+    private struct CanonicalHttpUrlParts {
+        let host: String
+        let nonDefaultPort: Int?
+        let path: String
+        let query: String
+        let resourceIdParams: [String: Set<String>]
+    }
+
+    static func extractUrlMetadataHints(from bodyPayload: Any) -> [ScriptHttpTrackMeta] {
+        var hints: [ScriptHttpTrackMeta] = []
+        var visitedNodes = 0
+        collectUrlMetadataHints(
+            node: bodyPayload,
+            depth: 0,
+            inheritedMeta: nil,
+            visitedNodes: &visitedNodes,
+            hints: &hints
+        )
+        return hints
+    }
+
+    private static func parseCanonicalHttpUrlParts(_ raw: String) -> CanonicalHttpUrlParts? {
+        guard let url = parseLenientURL(raw),
+              let comps = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              let scheme = comps.scheme?.lowercased(),
+              (scheme == "http" || scheme == "https"),
+              let host = comps.host?.lowercased(), !host.isEmpty else {
+            return nil
+        }
+        let nonDefaultPort: Int?
+        if let port = comps.port {
+            let defaultPort = (scheme == "http") ? 80 : 443
+            nonDefaultPort = (port == defaultPort) ? nil : port
+        } else {
+            nonDefaultPort = nil
+        }
+        let normalizedPath = comps.path.isEmpty ? "/" : comps.path
+        let normalizedQuery = comps.query ?? ""
+        var idParams: [String: Set<String>] = [:]
+        if let queryItems = comps.queryItems {
+            for item in queryItems {
+                let key = item.name.lowercased()
+                guard resourceIdQueryKeys.contains(key) else { continue }
+                let val = (item.value ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !val.isEmpty else { continue }
+                idParams[key, default: []].insert(val)
+            }
+        }
+        return CanonicalHttpUrlParts(
+            host: host,
+            nonDefaultPort: nonDefaultPort,
+            path: normalizedPath,
+            query: normalizedQuery,
+            resourceIdParams: idParams
+        )
+    }
+
+    private static func hasStaticAudioExtension(_ path: String) -> Bool {
+        let lowerPath = path.lowercased()
+        let lastSegment: Substring
+        if let slashIdx = lowerPath.lastIndex(of: "/") {
+            lastSegment = lowerPath[lowerPath.index(after: slashIdx)...]
+        } else {
+            lastSegment = Substring(lowerPath)
+        }
+        return staticAudioPathExtensions.contains { ext in
+            lastSegment.count > ext.count && lastSegment.hasSuffix(ext)
+        }
+    }
+
+    static func urlsReferToExactNormalizedResource(_ hintUrl: String, _ returnedUrl: String) -> Bool {
+        let a = hintUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        let b = returnedUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !a.isEmpty, !b.isEmpty else { return false }
+        if a == b { return true }
+        guard let partsA = parseCanonicalHttpUrlParts(a),
+              let partsB = parseCanonicalHttpUrlParts(b) else {
+            return false
+        }
+        return partsA.host == partsB.host &&
+            partsA.nonDefaultPort == partsB.nonDefaultPort &&
+            partsA.path == partsB.path &&
+            partsA.query == partsB.query
+    }
+
+    static func urlsReferToSameResource(_ hintUrl: String, _ returnedUrl: String) -> Bool {
+        let a = hintUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        let b = returnedUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !a.isEmpty, !b.isEmpty else { return false }
+        if a == b { return true }
+        guard let partsA = parseCanonicalHttpUrlParts(a),
+              let partsB = parseCanonicalHttpUrlParts(b) else {
+            return false
+        }
+        guard partsA.host == partsB.host,
+              partsA.nonDefaultPort == partsB.nonDefaultPort,
+              partsA.path == partsB.path else {
+            return false
+        }
+        if partsA.query == partsB.query {
+            return true
+        }
+        guard hasStaticAudioExtension(partsA.path) else {
+            return false
+        }
+        for (key, valsA) in partsA.resourceIdParams {
+            if let valsB = partsB.resourceIdParams[key], valsA != valsB {
+                return false
+            }
+        }
+        return true
+    }
+
+    static func hasIncompatibleMetadataHint(
+        for returnedUrl: String,
+        expectedTitle: String,
+        expectedArtist: String,
+        hints: [ScriptHttpTrackMeta]
+    ) -> Bool {
+        guard !hints.isEmpty else { return false }
+        let exactMatched = hints.filter { urlsReferToExactNormalizedResource($0.url, returnedUrl) }
+        let matchedHints = !exactMatched.isEmpty
+            ? exactMatched
+            : hints.filter { urlsReferToSameResource($0.url, returnedUrl) }
+        return matchedHints.contains { hint in
+            !isScriptHttpMetadataCompatible(
+                expectedTitle: expectedTitle,
+                expectedArtist: expectedArtist,
+                hint: hint
+            )
+        }
+    }
+
+    static func isScriptHttpMetadataCompatible(
+        expectedTitle: String,
+        expectedArtist: String,
+        hint: ScriptHttpTrackMeta
+    ) -> Bool {
+        if let (a, b) = hint.swappedPair {
+            let forwardOk = PlaybackRecoveryPolicy.evaluateStreamTrackMatch(
+                expectedTitle: expectedTitle,
+                expectedArtist: expectedArtist,
+                expectedDurationMs: 0,
+                inspection: AudioHeaderInspection(embeddedTitle: a, embeddedArtist: b)
+            ) != .wrongArtistOrVariant
+            if forwardOk { return true }
+            return PlaybackRecoveryPolicy.evaluateStreamTrackMatch(
+                expectedTitle: expectedTitle,
+                expectedArtist: expectedArtist,
+                expectedDurationMs: 0,
+                inspection: AudioHeaderInspection(embeddedTitle: b, embeddedArtist: a)
+            ) != .wrongArtistOrVariant
+        }
+        return PlaybackRecoveryPolicy.evaluateStreamTrackMatch(
+            expectedTitle: expectedTitle,
+            expectedArtist: expectedArtist,
+            expectedDurationMs: 0,
+            inspection: AudioHeaderInspection(embeddedTitle: hint.title, embeddedArtist: hint.artist)
+        ) != .wrongArtistOrVariant
+    }
+
+    private static func collectUrlMetadataHints(
+        node: Any,
+        depth: Int,
+        inheritedMeta: ExtractedNodeMeta?,
+        visitedNodes: inout Int,
+        hints: inout [ScriptHttpTrackMeta]
+    ) {
+        guard depth <= maxHttpHintDepth,
+              visitedNodes < maxHttpHintVisitedNodes,
+              hints.count < maxHttpTrackHints else {
+            return
+        }
+
+        if let dict = node as? [String: Any] {
+            visitedNodes += 1
+            var lowerMap: [String: Any] = [:]
+            lowerMap.reserveCapacity(dict.count)
+            for (k, v) in dict {
+                let lk = k.lowercased()
+                if lowerMap[lk] == nil {
+                    lowerMap[lk] = v
+                }
+            }
+
+            let ownMeta = extractNodeMetadata(from: dict, lowerMap: lowerMap)
+            let effectiveMeta: ExtractedNodeMeta
+            if ownMeta.swappedPair != nil {
+                effectiveMeta = ownMeta
+            } else if ownMeta.isEmpty, let inheritedMeta, !inheritedMeta.isEmpty {
+                effectiveMeta = inheritedMeta
+            } else if let inheritedMeta, !inheritedMeta.isEmpty, inheritedMeta.swappedPair == nil {
+                effectiveMeta = ExtractedNodeMeta(
+                    title: ownMeta.title ?? inheritedMeta.title,
+                    artist: ownMeta.artist ?? inheritedMeta.artist,
+                    swappedPair: nil
+                )
+            } else {
+                effectiveMeta = ownMeta
+            }
+
+            if !effectiveMeta.isEmpty {
+                var seenUrls = Set<String>()
+                for key in httpUrlKeys {
+                    guard hints.count < maxHttpTrackHints else { break }
+                    let val = dict[key] ?? lowerMap[key.lowercased()]
+                    if let url = trimmedHttpUrl(val), seenUrls.insert(url).inserted {
+                        hints.append(ScriptHttpTrackMeta(
+                            url: url,
+                            title: effectiveMeta.title,
+                            artist: effectiveMeta.artist,
+                            swappedPair: effectiveMeta.swappedPair
+                        ))
+                    }
+                }
+            }
+
+            guard depth < maxHttpHintDepth else { return }
+            for key in dict.keys.sorted() {
+                guard visitedNodes < maxHttpHintVisitedNodes,
+                      hints.count < maxHttpTrackHints else {
+                    break
+                }
+                guard let child = dict[key] else { continue }
+                if child is [String: Any] {
+                    let childInherited = (key.lowercased() == "data" && !effectiveMeta.isEmpty) ? effectiveMeta : nil
+                    collectUrlMetadataHints(
+                        node: child,
+                        depth: depth + 1,
+                        inheritedMeta: childInherited,
+                        visitedNodes: &visitedNodes,
+                        hints: &hints
+                    )
+                } else if child is [Any] {
+                    collectUrlMetadataHints(
+                        node: child,
+                        depth: depth + 1,
+                        inheritedMeta: nil,
+                        visitedNodes: &visitedNodes,
+                        hints: &hints
+                    )
+                }
+            }
+        } else if let array = node as? [Any] {
+            visitedNodes += 1
+            guard depth < maxHttpHintDepth else { return }
+            for item in array {
+                guard visitedNodes < maxHttpHintVisitedNodes,
+                      hints.count < maxHttpTrackHints else {
+                    break
+                }
+                if item is [String: Any] || item is [Any] {
+                    collectUrlMetadataHints(
+                        node: item,
+                        depth: depth + 1,
+                        inheritedMeta: nil,
+                        visitedNodes: &visitedNodes,
+                        hints: &hints
+                    )
+                }
+            }
+        }
+    }
+
+    private static func extractNodeMetadata(
+        from dict: [String: Any],
+        lowerMap: [String: Any]
+    ) -> ExtractedNodeMeta {
+        var explicitArtist: String?
+        for key in explicitSingerKeys {
+            if let extracted = extractArtistString(dict[key] ?? lowerMap[key.lowercased()]) {
+                explicitArtist = extracted
+                break
+            }
+        }
+
+        if let explicitArtist {
+            var explicitTitle: String?
+            for key in explicitTrackTitleKeys + ["songname", "name"] {
+                if let extracted = trimmedNonEmptyString(dict[key] ?? lowerMap[key.lowercased()]) {
+                    explicitTitle = extracted
+                    break
+                }
+            }
+            return ExtractedNodeMeta(
+                title: explicitTitle,
+                artist: explicitArtist,
+                swappedPair: nil
+            )
+        }
+
+        let rawName = trimmedNonEmptyString(dict["name"] ?? lowerMap["name"])
+        let rawSongname = trimmedNonEmptyString(dict["songname"] ?? lowerMap["songname"])
+        if let rawName, let rawSongname {
+            if MusicAggregator.normalizeText(rawName) != MusicAggregator.normalizeText(rawSongname) {
+                return ExtractedNodeMeta(
+                    title: nil,
+                    artist: nil,
+                    swappedPair: (rawName, rawSongname)
+                )
+            } else {
+                return ExtractedNodeMeta(
+                    title: rawName,
+                    artist: nil,
+                    swappedPair: nil
+                )
+            }
+        }
+
+        var explicitTitle: String?
+        for key in explicitTrackTitleKeys {
+            if let extracted = trimmedNonEmptyString(dict[key] ?? lowerMap[key.lowercased()]) {
+                explicitTitle = extracted
+                break
+            }
+        }
+        return ExtractedNodeMeta(
+            title: explicitTitle,
+            artist: nil,
+            swappedPair: nil
+        )
+    }
+
+    private static func trimmedHttpUrl(_ value: Any?) -> String? {
+        guard let raw = value as? String else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lower = trimmed.lowercased()
+        guard trimmed.count > 8,
+              (lower.hasPrefix("http://") || lower.hasPrefix("https://")) else {
+            return nil
+        }
+        return trimmed
+    }
+
+    private static func trimmedNonEmptyString(_ value: Any?) -> String? {
+        guard let raw = value as? String else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    private static func extractArtistString(_ value: Any?) -> String? {
+        if let direct = trimmedNonEmptyString(value) {
+            return direct
+        }
+        if let arr = value as? [Any] {
+            var names: [String] = []
+            for item in arr {
+                if let s = trimmedNonEmptyString(item) {
+                    names.append(s)
+                } else if let obj = item as? [String: Any] {
+                    let nameVal = obj["name"] ?? obj.first(where: { $0.key.lowercased() == "name" })?.value
+                    if let s = trimmedNonEmptyString(nameVal) {
+                        names.append(s)
+                    }
+                }
+            }
+            return names.isEmpty ? nil : names.joined(separator: "/")
+        }
+        if let obj = value as? [String: Any] {
+            let nameVal = obj["name"] ?? obj.first(where: { $0.key.lowercased() == "name" })?.value
+            return trimmedNonEmptyString(nameVal)
+        }
+        return nil
     }
 
     static func parseLenientURL(_ raw: String) -> URL? {
@@ -709,6 +1133,14 @@ final class LxJsRuntime: @unchecked Sendable {
                 }
             }
 
+            if !isBinary, let finishedParentKey,
+               bodyPayload is [String: Any] || bodyPayload is [Any] {
+                let hints = Self.extractUrlMetadataHints(from: bodyPayload)
+                if !hints.isEmpty {
+                    self.recordHttpTrackHints(hints, forParentKey: finishedParentKey)
+                }
+            }
+
             let finalUrlStr = httpResp?.url?.absoluteString ?? url.absoluteString
             let payload: [String: Any] = [
                 "requestKey": requestKey,
@@ -852,6 +1284,8 @@ final class LxJsRuntime: @unchecked Sendable {
             )
         }
 
+        let recordedHints = takeHttpTrackHints(forParentKey: requestKey)
+
         switch rawResult {
         case .success(let resultObj):
             if let dict = resultObj as? [String: Any],
@@ -860,6 +1294,14 @@ final class LxJsRuntime: @unchecked Sendable {
                 let trimmedUrl = rawUrl.trimmingCharacters(in: .whitespacesAndNewlines)
                 let lower = trimmedUrl.lowercased()
                 if lower.hasPrefix("http://") || lower.hasPrefix("https://") {
+                    if Self.hasIncompatibleMetadataHint(
+                        for: trimmedUrl,
+                        expectedTitle: track.title,
+                        expectedArtist: track.artist,
+                        hints: recordedHints
+                    ) {
+                        return .failure(LxRuntimeError.message("音源返回曲目与歌手不匹配"))
+                    }
                     return .success(trimmedUrl)
                 }
             }
@@ -886,6 +1328,7 @@ final class LxJsRuntime: @unchecked Sendable {
         parentToChildKeys.removeAll()
         timerParentKeys.removeAll()
         cancelledParentRequests.removeAll()
+        parentHttpTrackHints.removeAll()
         let timersToCancel = Array(activeTimers.values)
         activeTimers.removeAll()
         let timeoutsToCancel = Array(pendingTimeouts.values)
@@ -1025,6 +1468,27 @@ final class LxJsRuntime: @unchecked Sendable {
         let wasCancelled = cancelledRequests.remove(requestKey) != nil
         stateLock.unlock()
         return (wasCancelled, parentKey)
+    }
+
+    private func recordHttpTrackHints(_ hints: [ScriptHttpTrackMeta], forParentKey parentKey: String) {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        guard !isDestroyed,
+              pendingActions[parentKey] != nil,
+              !cancelledParentRequests.contains(parentKey) else {
+            return
+        }
+        var existing = parentHttpTrackHints[parentKey] ?? []
+        let remaining = Self.maxHttpTrackHints - existing.count
+        guard remaining > 0 else { return }
+        existing.append(contentsOf: hints.prefix(remaining))
+        parentHttpTrackHints[parentKey] = existing
+    }
+
+    private func takeHttpTrackHints(forParentKey parentKey: String) -> [ScriptHttpTrackMeta] {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return parentHttpTrackHints.removeValue(forKey: parentKey) ?? []
     }
 
     private func checkDestroyed() -> Bool {

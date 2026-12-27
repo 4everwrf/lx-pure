@@ -4,19 +4,21 @@
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
-    <!-- Minimalist soundwave + snow crystal emblem -->
+    <!-- Minimalist Mobius ribbon + frost star glint for Android 13+ monochrome themed icons -->
+    <group
+        android:pivotX="54"
+        android:pivotY="54"
+        android:rotation="-24">
+        <path
+            android:fillColor="#00000000"
+            android:pathData="M34,54 C34,43 43,38 51,45 L57,63 C65,70 74,65 74,54 C74,43 65,38 57,45 L51,63 C43,70 34,65 34,54 Z"
+            android:strokeWidth="4.8"
+            android:strokeColor="#FFFFFF"
+            android:strokeLineCap="round"
+            android:strokeLineJoin="round" />
+    </group>
+    <!-- Delicate star frost spark -->
     <path
-        android:fillColor="#60A5FA"
-        android:fillAlpha="0.22"
-        android:pathData="M54,24a30,30 0 1,0 0,60a30,30 0 1,0 0,-60z" />
-    <!-- 3 minimalist fluid sound bars forming a snow-crystal rhythm -->
-    <path
-        android:fillColor="#F8FAFC"
-        android:pathData="M39,46 C39,43.8 40.8,42 43,42 C45.2,42 47,43.8 47,46 L47,62 C47,64.2 45.2,66 43,66 C40.8,66 39,64.2 39,62 Z" />
-    <path
-        android:fillColor="#38BDF8"
-        android:pathData="M50,34 C50,31.8 51.8,30 54,30 C56.2,30 58,31.8 58,34 L58,74 C58,76.2 56.2,78 54,78 C51.8,78 50,76.2 50,74 Z" />
-    <path
-        android:fillColor="#F8FAFC"
-        android:pathData="M61,42 C61,39.8 62.8,38 65,38 C67.2,38 69,39.8 69,42 L69,66 C69,68.2 67.2,70 65,70 C62.8,70 61,68.2 61,66 Z" />
+        android:fillColor="#FFFFFF"
+        android:pathData="M68,31 L69.1,34.4 L72.5,35.5 L69.1,36.6 L68,40 L66.9,36.6 L63.5,35.5 L66.9,34.4 Z" />
 </vector>

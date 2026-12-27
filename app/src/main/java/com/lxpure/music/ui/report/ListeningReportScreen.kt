@@ -105,6 +105,7 @@ import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.pow
+import kotlin.math.roundToInt
 import kotlin.math.sin
 
 @Composable
@@ -127,7 +128,7 @@ fun ListeningReportScreen(
     val appIsDark = LocalLxColors.current.isDark
 
     val pagerState = rememberPagerState(
-        initialPage = ListeningReportPeriod.YEAR.ordinal,
+        initialPage = ListeningReportPeriod.TODAY.ordinal,
         pageCount = { ListeningReportPeriod.entries.size }
     )
     val selectedPeriod = ListeningReportPeriod.entries[
@@ -786,9 +787,9 @@ private fun AsymmetricHeroBento(
     spec: PosterPaletteSpec
 ) {
     val today = remember { LocalDate.now() }
-    val totalMinutesFloat = (report.totalListenedMs / 60_000f).coerceAtLeast(0f)
-    val showHours = totalMinutesFloat >= 60f
-    val targetPrimary = if (showHours) report.totalListenedMs / 3_600_000f else totalMinutesFloat
+    val safeMs = report.totalListenedMs.coerceAtLeast(0L)
+    val showHours = safeMs >= 3_600_000L
+    val targetPrimary = if (showHours) safeMs / 3_600_000f else safeMs / 60_000f
     var heroAppeared by remember(report.period) { mutableStateOf(false) }
     LaunchedEffect(report.period) { heroAppeared = true }
     val animatedPrimary by animateFloatAsState(
@@ -797,20 +798,24 @@ private fun AsymmetricHeroBento(
         label = "journalHeroDuration"
     )
 
-    val (heroNum, heroUnit) = remember(animatedPrimary, report.totalListenedMs, showHours, totalMinutesFloat) {
-        when {
-            showHours && targetPrimary >= 100f -> "${animatedPrimary.toInt()}" to "小时"
-            showHours -> String.format(Locale.US, "%.1f", animatedPrimary) to "小时"
-            totalMinutesFloat >= 1f -> "${animatedPrimary.toInt()}" to "分钟"
-            report.totalListenedMs > 0L -> "${(report.totalListenedMs / 1_000L).coerceAtLeast(1L)}" to "秒"
-            else -> "0" to "分钟"
+    val (heroNum, heroUnit) = remember(animatedPrimary, safeMs, showHours, targetPrimary) {
+        if (animatedPrimary == targetPrimary) {
+            formatHeroDurationNumberAndUnit(safeMs)
+        } else {
+            when {
+                showHours && targetPrimary >= 100f -> "${animatedPrimary.roundToInt()}" to "小时"
+                showHours -> String.format(Locale.US, "%.1f", animatedPrimary).removeSuffix(".0") to "小时"
+                safeMs >= 60_000L -> "${animatedPrimary.toInt()}" to "分钟"
+                safeMs > 0L -> "${(safeMs / 1_000L).coerceAtLeast(1L)}" to "秒"
+                else -> "0" to "分钟"
+            }
         }
     }
 
     val thirdPill = if (report.peakHour != null) {
         Triple("高峰时段", String.format(Locale.US, "%02d:00", report.peakHour), "")
     } else {
-        Triple("邂逅歌手", "${report.uniqueArtistCount}", " 位")
+        Triple("相遇歌手", "${report.uniqueArtistCount}", " 位")
     }
     val pills = if (report.period == ListeningReportPeriod.TODAY) {
         listOf(
@@ -1418,73 +1423,87 @@ private fun SelectedWorkRow(
             .padding(vertical = 2.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        // Guaranteed 0-overlap 66.dp thumb (50.dp cover + 15.dp peeking vinyl) + 14.dp spacer
+        // Guaranteed 0-overlap 66.dp thumb (50.dp cover + 15.dp peeking vinyl) + 12.dp spacer
         MiniVinylCoverThumb(
             coverUrl = stat.track.coverUrl,
             coverSize = 50.dp,
             spec = spec
         )
-        Spacer(Modifier.width(14.dp))
+        Spacer(Modifier.width(12.dp))
 
         Column(
             modifier = Modifier.weight(1f),
-            verticalArrangement = Arrangement.spacedBy(2.dp)
+            verticalArrangement = Arrangement.spacedBy(4.dp)
         ) {
-            Text(
-                text = String.format(Locale.US, "TRACK %02d", index),
-                style = MaterialTheme.typography.labelSmall.copy(
-                    fontFamily = FontFamily.Monospace,
-                    fontSize = 10.sp,
-                    fontWeight = FontWeight.Medium,
-                    letterSpacing = 0.6.sp
-                ),
-                color = Color(spec.accent)
-            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Text(
+                    text = String.format(Locale.US, "TRACK %02d", index),
+                    style = MaterialTheme.typography.labelSmall.copy(
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Medium,
+                        letterSpacing = 0.6.sp
+                    ),
+                    color = Color(spec.accent),
+                    maxLines = 1,
+                    softWrap = false
+                )
+                if (isCurrent && isPlaying) {
+                    Spacer(Modifier.weight(1f))
+                    MiniEqualizerIndicator(isPlaying = true, color = Color(spec.accent))
+                } else {
+                    Text(
+                        text = trailingLabel,
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 10.5.sp,
+                            fontWeight = FontWeight.Medium
+                        ),
+                        color = Color(spec.inkSub),
+                        textAlign = TextAlign.End,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+            }
+
             Text(
                 text = stat.track.title,
                 style = MaterialTheme.typography.titleMedium.copy(
                     fontFamily = FontFamily.Serif,
-                    fontSize = 16.sp,
+                    fontSize = 15.5.sp,
                     fontWeight = FontWeight.Bold
                 ),
                 color = if (isCurrent) Color(spec.accent) else Color(spec.ink),
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
-            Text(
-                text = stat.track.artist,
-                style = MaterialTheme.typography.bodyMedium.copy(fontSize = 12.sp),
-                color = Color(spec.inkSub),
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
-        }
 
-        Spacer(Modifier.width(10.dp))
-
-        Column(
-            horizontalAlignment = Alignment.End,
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-            modifier = Modifier.width(86.dp)
-        ) {
-            PearlDotMatrixBar(
-                totalDots = 16,
-                activeDots = activeDots,
-                activeColor = Color(spec.accent),
-                inactiveColor = Color(spec.blueprintStroke).copy(alpha = 0.28f),
-                dotDiameter = 3.2.dp
-            )
-            if (isCurrent && isPlaying) {
-                MiniEqualizerIndicator(isPlaying = true, color = Color(spec.accent))
-            } else {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
                 Text(
-                    text = trailingLabel,
-                    style = MaterialTheme.typography.labelSmall.copy(
-                        fontFamily = FontFamily.Serif,
-                        fontSize = 12.sp
-                    ),
+                    text = stat.track.artist,
+                    style = MaterialTheme.typography.bodyMedium.copy(fontSize = 12.sp),
                     color = Color(spec.inkSub),
-                    maxLines = 1
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                PearlDotMatrixBar(
+                    totalDots = 16,
+                    activeDots = activeDots,
+                    activeColor = Color(spec.accent),
+                    inactiveColor = Color(spec.blueprintStroke).copy(alpha = 0.28f),
+                    dotDiameter = 3.2.dp,
+                    modifier = Modifier.width(84.dp)
                 )
             }
         }
@@ -1622,9 +1641,11 @@ private fun FavoriteArtistsBlueprintCard(
                         overflow = TextOverflow.Ellipsis
                     )
                     Text(
-                        text = "${lead.distinctTracks} 首作品 · 播放 ${lead.playCount} 次",
+                        text = "${lead.distinctTracks} 首作品 · 播放 ${lead.playCount} 次 · ${formatMonthlyDurationCn(lead.listenedMs)}",
                         style = MaterialTheme.typography.bodyMedium.copy(fontSize = 12.sp),
-                        color = Color(spec.inkSub)
+                        color = Color(spec.inkSub),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                     if (lead.topTrackTitle.isNotBlank()) {
                         Text(
@@ -1707,7 +1728,7 @@ private fun ArtistPearlRow(
         Column(
             horizontalAlignment = Alignment.End,
             verticalArrangement = Arrangement.spacedBy(4.dp),
-            modifier = Modifier.width(96.dp)
+            modifier = Modifier.width(108.dp)
         ) {
             PearlDotMatrixBar(
                 totalDots = 14,
@@ -1717,12 +1738,14 @@ private fun ArtistPearlRow(
                 dotDiameter = 3.2.dp
             )
             Text(
-                text = "${artist.playCount} 次",
+                text = "${artist.playCount}次 · ${formatMonthlyCompactDurationEn(artist.listenedMs)}",
                 style = MaterialTheme.typography.labelSmall.copy(
                     fontFamily = FontFamily.Monospace,
                     fontSize = 10.sp
                 ),
-                color = Color(spec.inkSub)
+                color = Color(spec.inkSub),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
             )
         }
     }

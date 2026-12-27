@@ -1420,7 +1420,7 @@ class PlaybackResilienceHardeningTest {
 
     @Test
     fun binaryHeaderInspectionAccuratelyDetectsFlacAndMp3PreviewsIncludingLargeId3CoverArt() {
-        assertEquals(4_096, PlaybackRecoveryPolicy.STREAM_PROBE_RANGE_BYTES)
+        assertEquals(16_384, PlaybackRecoveryPolicy.STREAM_PROBE_RANGE_BYTES)
 
         // 1. FLAC 30s VIP preview (~3.5 MB) beats the 5.5 KB/s byte floor, yet STREAMINFO rejects it!
         val flac30sHeader = buildFlacHeader(sampleRate = 44_100, totalSamples = 1_323_000L)
@@ -1692,8 +1692,8 @@ class PlaybackResilienceHardeningTest {
                 )
             )
             assertTrue(
-                "Probe requests must send Range: bytes=0-4095",
-                observedRangeHeaders.any { it == "bytes=0-4095" }
+                "Probe requests must send Range: bytes=0-16383",
+                observedRangeHeaders.any { it == "bytes=0-16383" }
             )
 
             val priorityZeroPreview = UserApiSource(

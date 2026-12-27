@@ -13,10 +13,20 @@ struct SettingsView: View {
     let onToggleCellularDataSaver: (Bool) -> Void
     let onToggleDisableAutoPlayOnLaunch: (Bool) -> Void
     let onSelectTheme: (ThemeMode) -> Void
+    var dynamicIconStatus: DynamicIconStatus = DynamicIconEvaluator.evaluate(
+        summary: ListeningIconSummary(),
+        mode: .auto,
+        frostDormancyEnabled: true,
+        manualTier: .default
+    )
+    var onOpenAppIconPicker: () -> Void = {}
     let onToggleFluidAmbient: (Bool) -> Void
     let onToggleTranslation: (Bool) -> Void
     let onScanLocalMusic: () -> Void
     let onClearCache: () -> Void
+    var isProcessingPlaylistBackup: Bool = false
+    var onExportPlaylistBackup: () -> Void = {}
+    var onImportPlaylistBackup: () -> Void = {}
     var onClearListeningData: () -> Void = {}
     var onCheckUpdate: () -> Void = {}
 
@@ -145,6 +155,38 @@ struct SettingsView: View {
 
                     Divider().overlay(lx.hairline)
 
+                    Button(action: onOpenAppIconPicker) {
+                        HStack(spacing: 12) {
+                            Image(dynamicIconStatus.activeTier.previewAssetName)
+                                .resizable()
+                                .scaledToFill()
+                                .frame(width: 38, height: 38)
+                                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                        .stroke(lx.hairline, lineWidth: 1)
+                                )
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text("应用图标")
+                                    .font(.system(size: 15, weight: .semibold))
+                                    .foregroundColor(lx.textPrimary)
+                                Text("当前：\(dynamicIconStatus.activeTier.title) · \(settings.dynamicIconMode.label)")
+                                    .font(.system(size: 12))
+                                    .foregroundColor(lx.textSecondary)
+                            }
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 13))
+                                .foregroundColor(lx.textTertiary)
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 14)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+
+                    Divider().overlay(lx.hairline)
+
                     switchRow(
                         title: "流体光影氛围背景",
                         subtitle: "提取专辑封面色彩生成动态渐变光影",
@@ -160,7 +202,64 @@ struct SettingsView: View {
                     )
                 }
 
-                // 4. Local & Storage
+                // 4. Playlist Backup & Migration
+                settingsGroup(title: "歌单备份与迁移") {
+                    Button {
+                        if !isProcessingPlaylistBackup { onExportPlaylistBackup() }
+                    } label: {
+                        HStack {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text("导出歌单备份（JSON）")
+                                    .font(.system(size: 15, weight: .semibold))
+                                    .foregroundColor(lx.textPrimary)
+                                Text("打包导出“我喜欢的”与全部歌单，兼容原版洛雪音乐")
+                                    .font(.system(size: 12))
+                                    .foregroundColor(lx.textSecondary)
+                            }
+                            Spacer()
+                            if isProcessingPlaylistBackup {
+                                ProgressView().tint(lx.accent).scaleEffect(0.8)
+                            } else {
+                                Image(systemName: "chevron.right")
+                                    .font(.system(size: 13))
+                                    .foregroundColor(lx.textTertiary)
+                            }
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 14)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(isProcessingPlaylistBackup)
+
+                    Divider().overlay(lx.hairline)
+
+                    Button {
+                        if !isProcessingPlaylistBackup { onImportPlaylistBackup() }
+                    } label: {
+                        HStack {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text("导入歌单备份（JSON / LXMC）")
+                                    .font(.system(size: 15, weight: .semibold))
+                                    .foregroundColor(lx.textPrimary)
+                                Text("从 .json 或原版洛雪 .lxmc 备份文件合并恢复")
+                                    .font(.system(size: 12))
+                                    .foregroundColor(lx.textSecondary)
+                            }
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 13))
+                                .foregroundColor(lx.textTertiary)
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 14)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(isProcessingPlaylistBackup)
+                }
+
+                // 5. Local & Storage
                 settingsGroup(title: "本地与离线存储") {
                     Button(action: onScanLocalMusic) {
                         HStack {

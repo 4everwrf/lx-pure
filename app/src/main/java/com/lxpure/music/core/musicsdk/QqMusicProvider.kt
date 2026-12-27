@@ -1,6 +1,7 @@
 package com.lxpure.music.core.musicsdk
 
 import com.lxpure.music.core.userapi.LxCrypto
+import com.lxpure.music.domain.model.ArtistParser
 import com.lxpure.music.domain.model.LeaderboardItem
 import com.lxpure.music.domain.model.MusicSource
 import com.lxpure.music.domain.model.OnlinePlaylist
@@ -17,6 +18,7 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
 import java.util.Locale
 import java.util.UUID
@@ -38,58 +40,151 @@ class QqMusicProvider(private val httpClient: OkHttpClient) {
     )
 
     suspend fun search(query: String, page: Int = 1, limit: Int = 25): List<Track> = withContext(Dispatchers.IO) {
-        suspendRunCatching {
-            val searchId = UUID.randomUUID().toString().replace("-", "").uppercase(Locale.ROOT) +
-                Random.nextInt(10000, 99999).toString()
+        val trimmed = query.trim()
+        if (trimmed.isEmpty()) return@withContext emptyList()
 
-            val payload = buildJsonObject {
-                put("comm", buildJsonObject {
-                    put("_channelid", "0")
-                    put("_os_version", "6.2.9200-2")
-                    put("ct", "19")
-                    put("cv", "2151")
-                    put("guid", "1F70E520B2EAA7D25E11760783C53CA9")
-                    put("patch", "118")
-                    put("tmeAppID", "qqmusic")
-                    put("tmeLoginType", 0)
-                    put("uin", "0")
-                    put("wid", "7223299733393904640")
-                })
-                put("music.search.SearchCgiService", buildJsonObject {
-                    put("module", "music.search.SearchCgiService")
-                    put("method", "DoSearchForQQMusicDesktop")
-                    put("param", buildJsonObject {
-                        put("grp", 1)
-                        put("num_per_page", limit)
-                        put("page_num", page)
-                        put("query", query)
-                        put("remoteplace", "txt.newclient.top")
-                        put("search_type", 0)
-                        put("searchid", searchId)
-                    })
-                })
-            }.toString()
-
-            val sign = QqSign.zzcSign(payload)
-            val req = Request.Builder()
-                .url("https://u.y.qq.com/cgi-bin/musics.fcg?sign=$sign")
-                .header("User-Agent", "QQMusic 14090508(android 12)")
-                .post(payload.toRequestBody(jsonMediaType))
-                .build()
-
-            val body = httpClient.newCall(req).awaitResponse().use { if (it.isSuccessful) it.body?.string() else null }
-                ?: return@suspendRunCatching emptyList()
-            val root = json.parseToJsonElement(body).asJsonObjectOrNull() ?: return@suspendRunCatching emptyList()
-            val list = root["music.search.SearchCgiService"].asJsonObjectOrNull()
-                ?.get("data").asJsonObjectOrNull()
-                ?.get("body").asJsonObjectOrNull()
-                ?.get("song").asJsonObjectOrNull()
-                ?.get("list").asJsonArrayOrNull() ?: return@suspendRunCatching emptyList()
-
-            list.mapNotNull { el ->
-                runCatching { el.asJsonObjectOrNull()?.let { parseQqSong(it) } }.getOrNull()
-            }
+        val primary = suspendRunCatching {
+            searchViaMusicsFcg(host = "u6.y.qq.com", query = trimmed, page = page, limit = limit)
         }.getOrDefault(emptyList())
+        if (primary.isNotEmpty()) return@withContext primary
+
+        val fallback1 = suspendRunCatching {
+            searchViaMusicsFcg(host = "u.y.qq.com", query = trimmed, page = page, limit = limit)
+        }.getOrDefault(emptyList())
+        if (fallback1.isNotEmpty()) return@withContext fallback1
+
+        if (page == 1) {
+            return@withContext suspendRunCatching {
+                searchViaSmartbox(trimmed)
+            }.getOrDefault(emptyList())
+        }
+        emptyList()
+    }
+
+    private fun generateNumericSearchId(): String =
+        Random.nextLong(10_000_000_000_000_000L, 100_000_000_000_000_000L).toString()
+
+    private fun generateRandomGuid(): String =
+        UUID.randomUUID().toString().replace("-", "").uppercase(Locale.ROOT)
+
+    private fun generateRandomWid(): String = buildString(19) {
+        append(Random.nextInt(1, 10))
+        repeat(18) { append(Random.nextInt(0, 10)) }
+    }
+
+    private suspend fun searchViaMusicsFcg(
+        host: String,
+        query: String,
+        page: Int,
+        limit: Int
+    ): List<Track> {
+        val searchId = generateNumericSearchId()
+        val guid = generateRandomGuid()
+        val wid = generateRandomWid()
+
+        val payload = buildJsonObject {
+            put("comm", buildJsonObject {
+                put("_channelid", "0")
+                put("_os_version", "6.2.9200-2")
+                put("ct", "19")
+                put("cv", "2151")
+                put("guid", guid)
+                put("patch", "118")
+                put("tmeAppID", "qqmusic")
+                put("tmeLoginType", 0)
+                put("uin", "0")
+                put("wid", wid)
+            })
+            put("music.search.SearchCgiService", buildJsonObject {
+                put("module", "music.search.SearchCgiService")
+                put("method", "DoSearchForQQMusicDesktop")
+                put("param", buildJsonObject {
+                    put("grp", 1)
+                    put("num_per_page", limit)
+                    put("page_num", page)
+                    put("query", query)
+                    put("remoteplace", "txt.newclient.top")
+                    put("search_type", 0)
+                    put("searchid", searchId)
+                })
+            })
+        }.toString()
+
+        val sign = QqSign.zzcSign(payload)
+        val req = Request.Builder()
+            .url("https://$host/cgi-bin/musics.fcg?sign=$sign")
+            .header("Referer", "https://y.qq.com/")
+            .header("User-Agent", "QQMusic 14090508(android 12)")
+            .post(payload.toRequestBody(jsonMediaType))
+            .build()
+
+        val body = httpClient.newCall(req).awaitResponse().use { if (it.isSuccessful) it.body?.string() else null }
+            ?: return emptyList()
+        return parseQqSearchBody(body)
+    }
+
+    private suspend fun searchViaSmartbox(query: String): List<Track> {
+        val encoded = URLEncoder.encode(query, "UTF-8")
+        val req = Request.Builder()
+            .url("https://c.y.qq.com/splcloud/fcgi-bin/smartbox_new.fcg?key=$encoded&format=json")
+            .header("Referer", "https://y.qq.com/")
+            .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
+            .build()
+        val body = httpClient.newCall(req).awaitResponse().use { if (it.isSuccessful) it.body?.string() else null }
+            ?: return emptyList()
+        return parseSmartboxBody(body)
+    }
+
+    internal fun parseQqSearchBody(body: String): List<Track> {
+        if (body.isBlank()) return emptyList()
+        val root = runCatching { json.parseToJsonElement(body).asJsonObjectOrNull() }.getOrNull() ?: return emptyList()
+        val rootCode = root["code"].asIntOrNull()
+        if (rootCode != null && rootCode != 0) return emptyList()
+        val svc = root["music.search.SearchCgiService"].asJsonObjectOrNull() ?: return emptyList()
+        if (svc["code"].asIntOrNull() != 0) return emptyList()
+        val list = svc["data"].asJsonObjectOrNull()
+            ?.get("body").asJsonObjectOrNull()
+            ?.get("song").asJsonObjectOrNull()
+            ?.get("list").asJsonArrayOrNull() ?: return emptyList()
+
+        return list.mapNotNull { el ->
+            runCatching { el.asJsonObjectOrNull()?.let { parseQqSong(it) } }.getOrNull()
+        }
+    }
+
+    internal fun parseSmartboxBody(body: String): List<Track> {
+        if (body.isBlank()) return emptyList()
+        val root = runCatching { json.parseToJsonElement(body).asJsonObjectOrNull() }.getOrNull() ?: return emptyList()
+        val code = root["code"].asIntOrNull()
+        if (code != null && code != 0) return emptyList()
+        val items = root["data"].asJsonObjectOrNull()
+            ?.get("song").asJsonObjectOrNull()
+            ?.get("itemlist").asJsonArrayOrNull() ?: return emptyList()
+
+        return items.mapNotNull { el ->
+            runCatching {
+                val obj = el.asJsonObjectOrNull() ?: return@mapNotNull null
+                val mid = obj["mid"].asNonBlankStringOrNull() ?: return@mapNotNull null
+                val name = FormatUtils.decodeHtml(obj["name"].asNonBlankStringOrNull()).ifBlank { return@mapNotNull null }
+                val rawSinger = FormatUtils.decodeHtml(obj["singer"].asStringOrNull()).trim()
+                val artistList = ArtistParser.parseRawString(rawSinger)
+                val artist = artistList.joinToString(" / ").ifBlank { rawSinger.ifBlank { "未知歌手" } }
+                Track(
+                    id = "tx_$mid",
+                    title = name,
+                    artist = artist,
+                    album = "",
+                    source = MusicSource.TX,
+                    songmid = mid,
+                    durationMs = 0L,
+                    coverUrl = null,
+                    strMediaMid = mid,
+                    songId = obj["id"].asStringOrNull(),
+                    qualities = listOf(QualityInfo("128k")),
+                    artistNames = artistList
+                )
+            }.getOrNull()
+        }
     }
 
     suspend fun getHotPlaylists(page: Int = 1, limit: Int = 20): List<OnlinePlaylist> = withContext(Dispatchers.IO) {

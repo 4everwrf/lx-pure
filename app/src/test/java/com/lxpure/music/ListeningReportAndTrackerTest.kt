@@ -1,10 +1,18 @@
 package com.lxpure.music
 
+import android.app.Application
 import androidx.room.DatabaseConfiguration
 import androidx.room.InvalidationTracker
 import androidx.sqlite.db.SupportSQLiteDatabase
 import androidx.sqlite.db.SupportSQLiteOpenHelper
+import coil.ImageLoader
+import com.lxpure.music.core.download.DownloadManager
+import com.lxpure.music.core.musicsdk.MusicAggregator
+import com.lxpure.music.core.network.EffectiveQualityDecision
+import com.lxpure.music.core.network.NetworkQualityAdvisor
+import com.lxpure.music.core.player.MediaCacheManager
 import com.lxpure.music.core.player.PlayerController
+import com.lxpure.music.core.userapi.UserApiManager
 import com.lxpure.music.data.local.AppDatabase
 import com.lxpure.music.data.local.DownloadDao
 import com.lxpure.music.data.local.FavoriteDao
@@ -14,11 +22,18 @@ import com.lxpure.music.data.local.ListeningEventEntity
 import com.lxpure.music.data.local.ListeningLegacySnapshotDao
 import com.lxpure.music.data.local.ListeningLegacySnapshotEntity
 import com.lxpure.music.data.local.ListeningSnapshotMetaEntity
+import com.lxpure.music.data.local.PlaybackSessionStore
 import com.lxpure.music.data.local.PlaylistDao
 import com.lxpure.music.data.local.SearchHistoryDao
+import com.lxpure.music.data.local.SettingsDataStore
 import com.lxpure.music.data.local.UserApiDao
 import com.lxpure.music.data.repository.LibraryRepository
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.flow.flowOf
+import com.lxpure.music.domain.model.ActiveListeningSessionSnapshot
+import com.lxpure.music.domain.model.AppSettings
+import com.lxpure.music.domain.model.AudioQuality
 import com.lxpure.music.domain.model.LegacyHistoryRecord
 import com.lxpure.music.domain.model.ListeningEvent
 import com.lxpure.music.domain.model.ListeningReportBuilder
@@ -28,14 +43,22 @@ import com.lxpure.music.domain.model.MAX_SINGLE_SESSION_MS
 import com.lxpure.music.domain.model.MAX_TICK_DELTA_MS
 import com.lxpure.music.domain.model.MIN_EFFECTIVE_LISTEN_MS
 import com.lxpure.music.domain.model.MusicSource
+import com.lxpure.music.domain.model.PlaybackCursorSnapshot
+import com.lxpure.music.domain.model.PlaybackQueueSnapshot
+import com.lxpure.music.domain.model.RankedTrackStat
+import com.lxpure.music.domain.model.RepeatMode
 import com.lxpure.music.domain.model.Track
 import com.lxpure.music.ui.report.computeAnnualPosterHeight
 import com.lxpure.music.ui.report.computeMonthlyPosterHeight
 import com.lxpure.music.ui.report.computeTodayPosterHeight
 import com.lxpure.music.ui.report.computeTrackCompletionDots
+import com.lxpure.music.ui.report.formatHeroDurationNumberAndUnit
+import com.lxpure.music.ui.report.formatMonthlyCompactDurationEn
+import com.lxpure.music.ui.report.formatMonthlyHeroDuration
 import com.lxpure.music.ui.report.formatTrackCompletionLabel
 import com.lxpure.music.ui.report.ListeningReportPosterRenderer
 import com.lxpure.music.ui.report.QrCodeMatrix
+import com.lxpure.music.ui.report.resolveMonthlyYearMonth
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -43,9 +66,14 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
 import java.lang.reflect.Proxy
+import java.nio.file.Files
+import java.time.Instant
 import java.time.LocalDateTime
+import java.time.YearMonth
 import java.time.ZoneId
+import java.util.concurrent.CopyOnWriteArrayList
 
 class ListeningReportAndTrackerTest {
 
@@ -441,6 +469,9 @@ class ListeningReportAndTrackerTest {
                 return id
             }
 
+            override suspend fun findBySession(trackId: String, startedAt: Long): ListeningEventEntity? =
+                table.values.firstOrNull { it.trackId == trackId && it.startedAt == startedAt }
+
             override suspend fun findIdBySession(trackId: String, startedAt: Long): Long? =
                 table.values.firstOrNull { it.trackId == trackId && it.startedAt == startedAt }?.id
 
@@ -449,6 +480,8 @@ class ListeningReportAndTrackerTest {
             override suspend fun getByYearOnce(year: Int): List<ListeningEventEntity> = table.values.filter { it.year == year }
             override suspend fun getByMonthOnce(monthKey: String): List<ListeningEventEntity> = table.values.filter { it.monthKey == monthKey }
             override suspend fun getByDayOnce(dayKey: String): List<ListeningEventEntity> = table.values.filter { it.dayKey == dayKey }
+            override suspend fun getTotalListenedMsOnce(): Long = table.values.filter { it.listenedMs > 0L }.sumOf { it.listenedMs }
+            override suspend fun getDistinctActiveDayKeysOnce(): List<String> = table.values.filter { it.listenedMs > 0L }.map { it.dayKey }.distinct()
             override suspend fun pruneOlderThan(keepLimit: Int) = Unit
             override suspend fun clearAll() = table.clear()
         }
@@ -1791,6 +1824,9 @@ class ListeningReportAndTrackerTest {
                 return id
             }
 
+            override suspend fun findBySession(trackId: String, startedAt: Long): ListeningEventEntity? =
+                table.values.firstOrNull { it.trackId == trackId && it.startedAt == startedAt }
+
             override suspend fun findIdBySession(trackId: String, startedAt: Long): Long? =
                 table.values.firstOrNull { it.trackId == trackId && it.startedAt == startedAt }?.id
 
@@ -1799,6 +1835,8 @@ class ListeningReportAndTrackerTest {
             override suspend fun getByYearOnce(year: Int): List<ListeningEventEntity> = table.values.filter { it.year == year }
             override suspend fun getByMonthOnce(monthKey: String): List<ListeningEventEntity> = table.values.filter { it.monthKey == monthKey }
             override suspend fun getByDayOnce(dayKey: String): List<ListeningEventEntity> = table.values.filter { it.dayKey == dayKey }
+            override suspend fun getTotalListenedMsOnce(): Long = table.values.filter { it.listenedMs > 0L }.sumOf { it.listenedMs }
+            override suspend fun getDistinctActiveDayKeysOnce(): List<String> = table.values.filter { it.listenedMs > 0L }.map { it.dayKey }.distinct()
             override suspend fun pruneOlderThan(keepLimit: Int) = Unit
             override suspend fun clearAll() = table.clear()
         }
@@ -1982,28 +2020,28 @@ class ListeningReportAndTrackerTest {
         assertEquals(10, statHeavy.completedPlayCount)
         assertEquals(1.0f, statHeavy.bestCompletionRatio, 0.0001f)
         assertEquals(16, computeTrackCompletionDots(statHeavy.bestCompletionRatio, 16))
-        assertEquals("完播 10 次", formatTrackCompletionLabel(statHeavy))
+        assertEquals("播放 10 次 · 全完播", formatTrackCompletionLabel(statHeavy))
 
         // Critical regression assertion: Track B MUST get 100% full 16/16 dots despite Track A having >10x listenedMs!
         assertEquals(1, statDoneOnce.completedPlayCount)
         assertEquals(1.0f, statDoneOnce.bestCompletionRatio, 0.0001f)
         assertEquals(16, computeTrackCompletionDots(statDoneOnce.bestCompletionRatio, 16))
-        assertEquals("完播 1 次", formatTrackCompletionLabel(statDoneOnce))
+        assertEquals("播放 1 次 · 全完播", formatTrackCompletionLabel(statDoneOnce))
 
         assertEquals(1, statShortDone.completedPlayCount)
         assertEquals(1.0f, statShortDone.bestCompletionRatio, 0.0001f)
 
-        // Partial listen: 0 completions, ratio < 0.25f, NOT full dots, "不足 1 分钟"
+        // Partial listen: 0 completions, ratio < 0.25f, NOT full dots, "播放 1 次 · 不足1分"
         assertEquals(0, statPartial.completedPlayCount)
         assertTrue("Expected < 0.25f, got ${statPartial.bestCompletionRatio}", statPartial.bestCompletionRatio < 0.25f)
         assertEquals(0.1875f, statPartial.bestCompletionRatio, 0.001f)
         assertTrue(computeTrackCompletionDots(statPartial.bestCompletionRatio, 16) in 2..4)
-        assertEquals("不足 1 分钟", formatTrackCompletionLabel(statPartial))
+        assertEquals("播放 1 次 · 不足1分", formatTrackCompletionLabel(statPartial))
 
-        // Multiple partial listens: still 0 completions, ratio < 0.25f, "听了 2 分钟"
+        // Multiple partial listens: still 0 completions, ratio < 0.25f, "播放 3 次 · 2分"
         assertEquals(0, statPartialMulti.completedPlayCount)
         assertTrue(statPartialMulti.bestCompletionRatio < 0.25f)
-        assertEquals("听了 2 分钟", formatTrackCompletionLabel(statPartialMulti))
+        assertEquals("播放 3 次 · 2分", formatTrackCompletionLabel(statPartialMulti))
 
         // Overall completedTrackPlays = 10 + 1 + 1 = 12
         assertEquals(12, report.completedTrackPlays)
@@ -2149,5 +2187,817 @@ class ListeningReportAndTrackerTest {
         assertEquals(0f, yearReport.weekdayListenRatio, 0.0001f)
         assertTrue(yearReport.activeDayKeys.isEmpty())
         assertEquals(0, yearReport.sessionCount)
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────────
+    // 5. Permanent Regression Tests: Screen-Off Race, Cold Restart Continuity,
+    //    Monotonic Upsert, Exact Ms Aggregation & Cross-Platform Metric Alignment
+    // ─────────────────────────────────────────────────────────────────────────────
+
+    @Test
+    fun trackerRecoversScreenOffDurationWhenOnPausedFiresBeforeEndedFlush() {
+        val track = makeTrack("wy_screenoff", title = "练习", artist = "刘德华", durationMs = 240_000L)
+        val startEpoch = epochAt(2026, 12, 25, 20, 0)
+
+        // 1. Screen turns off at 10s -> UI ticker freezes -> onIsPlayingChanged(false) fires first with pos=0L
+        //    -> STATE_ENDED flush fires 80ms later with finalPositionMs=240_000L -> full 240s recovered & completed!
+        val trackerZeroPos = ListeningSessionTracker()
+        trackerZeroPos.onPlayingTick(track, nowMonotonicMs = 0L, nowEpochMs = startEpoch, zoneId = shanghaiZone, positionMs = 0L)
+        trackerZeroPos.onPlayingTick(track, nowMonotonicMs = 10_000L, nowEpochMs = startEpoch + 10_000L, zoneId = shanghaiZone, positionMs = 10_000L)
+        trackerZeroPos.onPaused(nowMonotonicMs = 240_000L, positionMs = 0L)
+        assertEquals(12_000L, trackerZeroPos.currentAccumulatedMs()) // clamped to 2s during onPaused
+        val settledZero = trackerZeroPos.flush(
+            nowEpochMs = startEpoch + 240_080L,
+            zoneId = shanghaiZone,
+            nowMonotonicMs = 240_080L,
+            finalPositionMs = 240_000L
+        )
+        assertNotNull(settledZero)
+        assertEquals(240_000L, settledZero!!.listenedMs)
+        assertTrue(ListeningReportBuilder.isEventCompleted(settledZero.listenedMs, track.durationMs))
+
+        // 2. Same race when onPaused receives stale old position (10_000L) instead of 0L
+        val trackerStalePos = ListeningSessionTracker()
+        trackerStalePos.onPlayingTick(track, nowMonotonicMs = 0L, nowEpochMs = startEpoch, zoneId = shanghaiZone, positionMs = 0L)
+        trackerStalePos.onPlayingTick(track, nowMonotonicMs = 10_000L, nowEpochMs = startEpoch + 10_000L, zoneId = shanghaiZone, positionMs = 10_000L)
+        trackerStalePos.onPaused(nowMonotonicMs = 240_000L, positionMs = 10_000L)
+        val settledStale = trackerStalePos.flush(
+            nowEpochMs = startEpoch + 240_050L,
+            zoneId = shanghaiZone,
+            nowMonotonicMs = 240_050L,
+            finalPositionMs = 240_000L
+        )
+        assertNotNull(settledStale)
+        assertEquals(240_000L, settledStale!!.listenedMs)
+
+        // 3. When onPaused already received the true end position (240_000L), flush must NOT double-count
+        val trackerExactPos = ListeningSessionTracker()
+        trackerExactPos.onPlayingTick(track, nowMonotonicMs = 0L, nowEpochMs = startEpoch, zoneId = shanghaiZone, positionMs = 0L)
+        trackerExactPos.onPlayingTick(track, nowMonotonicMs = 10_000L, nowEpochMs = startEpoch + 10_000L, zoneId = shanghaiZone, positionMs = 10_000L)
+        trackerExactPos.onPaused(nowMonotonicMs = 240_000L, positionMs = 240_000L)
+        assertEquals(240_000L, trackerExactPos.currentAccumulatedMs())
+        val settledExact = trackerExactPos.flush(
+            nowEpochMs = startEpoch + 240_050L,
+            zoneId = shanghaiZone,
+            nowMonotonicMs = 240_050L,
+            finalPositionMs = 240_000L
+        )
+        assertNotNull(settledExact)
+        assertEquals(240_000L, settledExact!!.listenedMs)
+
+        // 4. Guard: explicit onSeeked after onPaused clears recovery anchor so flush does NOT falsely credit
+        val trackerSeeked = ListeningSessionTracker()
+        trackerSeeked.onPlayingTick(track, nowMonotonicMs = 0L, nowEpochMs = startEpoch, zoneId = shanghaiZone, positionMs = 0L)
+        trackerSeeked.onPlayingTick(track, nowMonotonicMs = 10_000L, nowEpochMs = startEpoch + 10_000L, zoneId = shanghaiZone, positionMs = 10_000L)
+        trackerSeeked.onPaused(nowMonotonicMs = 240_000L, positionMs = 10_000L)
+        trackerSeeked.onSeeked(oldPositionMs = 10_000L, newPositionMs = 220_000L, nowMonotonicMs = 240_100L)
+        assertNull(
+            trackerSeeked.flush(
+                nowEpochMs = startEpoch + 240_200L,
+                zoneId = shanghaiZone,
+                nowMonotonicMs = 240_200L,
+                finalPositionMs = 240_000L
+            )
+        )
+
+        // 5. Guard: long pause (> 3_000ms) before flush does NOT recover
+        val trackerLongPause = ListeningSessionTracker()
+        trackerLongPause.onPlayingTick(track, nowMonotonicMs = 0L, nowEpochMs = startEpoch, zoneId = shanghaiZone, positionMs = 0L)
+        trackerLongPause.onPlayingTick(track, nowMonotonicMs = 10_000L, nowEpochMs = startEpoch + 10_000L, zoneId = shanghaiZone, positionMs = 10_000L)
+        trackerLongPause.onPaused(nowMonotonicMs = 240_000L, positionMs = 10_000L)
+        assertNull(
+            trackerLongPause.flush(
+                nowEpochMs = startEpoch + 245_000L,
+                zoneId = shanghaiZone,
+                nowMonotonicMs = 245_000L,
+                finalPositionMs = 240_000L
+            )
+        )
+
+        // 6. Guard: recovery cap uses ONLY the pre-pause active window (pausedAt - pausedFrom),
+        //    excluding the post-pause 0..3s delay so paused time cannot widen wallDelta * 2!
+        val trackerTightWall = ListeningSessionTracker()
+        trackerTightWall.onPlayingTick(track, nowMonotonicMs = 0L, nowEpochMs = startEpoch, zoneId = shanghaiZone, positionMs = 0L)
+        trackerTightWall.onPlayingTick(track, nowMonotonicMs = 12_000L, nowEpochMs = startEpoch + 12_000L, zoneId = shanghaiZone, positionMs = 12_000L)
+        // Active for 1s more (12s -> 13s), then paused for 2.9s (13s -> 15.9s) with jumped finalPos = 25s
+        trackerTightWall.onPaused(nowMonotonicMs = 13_000L, positionMs = 12_000L)
+        val settledTight = trackerTightWall.flush(
+            nowEpochMs = startEpoch + 15_900L,
+            zoneId = shanghaiZone,
+            nowMonotonicMs = 15_900L,
+            finalPositionMs = 25_000L
+        )
+        assertNotNull(settledTight)
+        // Pre-pause window is 1_000ms -> desired <= 1_000 * 2 + 1_500 = 3_500 -> total <= 12_000 + 3_500 = 15_500ms
+        // (If post-pause 2_900ms were included, total would have inflated to 12_000 + 9_300 = 21_300ms!)
+        assertEquals(15_500L, settledTight!!.listenedMs)
+    }
+
+    @Test
+    fun trackerExportsAndRestoresPausedSessionAcrossColdRestartSameDayOnly() {
+        val track = makeTrack("wy_cold", title = "练习", artist = "刘德华", durationMs = 250_000L)
+        val startEpoch = epochAt(2026, 12, 25, 10, 0)
+
+        // Before accumulating any positive duration, export returns null
+        val beforeKill = ListeningSessionTracker()
+        assertNull(beforeKill.exportActiveSessionSnapshot())
+        beforeKill.onPlayingTick(track, nowMonotonicMs = 0L, nowEpochMs = startEpoch, zoneId = shanghaiZone, positionMs = 0L)
+        assertNull(beforeKill.exportActiveSessionSnapshot())
+
+        // Play 100s then process is killed
+        var mono = 0L
+        repeat(100) {
+            mono += 1_000L
+            beforeKill.onPlayingTick(track, nowMonotonicMs = mono, nowEpochMs = startEpoch + mono, zoneId = shanghaiZone, positionMs = mono)
+        }
+        val exported = beforeKill.exportActiveSessionSnapshot()
+        assertNotNull(exported)
+        assertEquals("wy_cold", exported!!.trackId)
+        assertEquals(startEpoch, exported.startedAtEpochMs)
+        assertEquals(100_000L, exported.accumulatedMs)
+        assertEquals(100_000L, exported.lastPositionMs)
+
+        // Same-day cold restart 1 hour later -> restores cleanly and resumes into 1 single completed session
+        val afterRestart = ListeningSessionTracker()
+        val resumeEpoch = epochAt(2026, 12, 25, 11, 0)
+        assertTrue(
+            afterRestart.restorePausedSession(
+                track = track,
+                startedAtEpochMs = exported.startedAtEpochMs,
+                accumulatedMs = exported.accumulatedMs,
+                lastPositionMs = exported.lastPositionMs,
+                nowEpochMs = resumeEpoch,
+                zoneId = shanghaiZone
+            )
+        )
+        assertEquals(100_000L, afterRestart.currentAccumulatedMs())
+        // Already checkpointed at 100s -> immediate checkpointIfEffective returns null until new playback occurs
+        assertNull(afterRestart.checkpointIfEffective(zoneId = shanghaiZone))
+
+        // Resume playing the remaining 150s
+        var newMono = 5_000L
+        afterRestart.onPlayingTick(track, nowMonotonicMs = newMono, nowEpochMs = resumeEpoch, zoneId = shanghaiZone, positionMs = 100_000L)
+        assertEquals(100_000L, afterRestart.currentAccumulatedMs())
+        repeat(150) { step ->
+            newMono += 1_000L
+            afterRestart.onPlayingTick(
+                track,
+                nowMonotonicMs = newMono,
+                nowEpochMs = resumeEpoch + (step + 1) * 1_000L,
+                zoneId = shanghaiZone,
+                positionMs = 100_000L + (step + 1) * 1_000L
+            )
+        }
+        val merged = afterRestart.flush(
+            nowEpochMs = resumeEpoch + 150_000L,
+            zoneId = shanghaiZone,
+            nowMonotonicMs = newMono,
+            finalPositionMs = 250_000L
+        )
+        assertNotNull(merged)
+        assertEquals(startEpoch, merged!!.startedAt)
+        assertEquals(250_000L, merged.listenedMs)
+        assertTrue(ListeningReportBuilder.isEventCompleted(merged.listenedMs, track.durationMs))
+
+        // Cross-day (even only 15m elapsed across midnight) MUST be rejected
+        val crossDayTracker = ListeningSessionTracker()
+        assertFalse(
+            crossDayTracker.restorePausedSession(
+                track = track,
+                startedAtEpochMs = epochAt(2026, 12, 25, 23, 50),
+                accumulatedMs = 100_000L,
+                lastPositionMs = 100_000L,
+                nowEpochMs = epochAt(2026, 12, 26, 0, 5),
+                zoneId = shanghaiZone
+            )
+        )
+        assertEquals(0L, crossDayTracker.currentAccumulatedMs())
+        assertNull(crossDayTracker.exportActiveSessionSnapshot())
+
+        // Same day but > 12 hours gap MUST be rejected
+        val staleTracker = ListeningSessionTracker()
+        assertFalse(
+            staleTracker.restorePausedSession(
+                track = track,
+                startedAtEpochMs = epochAt(2026, 12, 25, 8, 0),
+                accumulatedMs = 100_000L,
+                lastPositionMs = 100_000L,
+                nowEpochMs = epochAt(2026, 12, 25, 20, 1),
+                zoneId = shanghaiZone
+            )
+        )
+        assertEquals(0L, staleTracker.currentAccumulatedMs())
+
+        // Invalid parameters (clock backwards, 0 accumulated, exceeding cap) MUST be rejected
+        assertFalse(
+            staleTracker.restorePausedSession(
+                track = track,
+                startedAtEpochMs = epochAt(2026, 12, 25, 12, 0),
+                accumulatedMs = 100_000L,
+                lastPositionMs = 100_000L,
+                nowEpochMs = epochAt(2026, 12, 25, 11, 59),
+                zoneId = shanghaiZone
+            )
+        )
+        assertFalse(
+            staleTracker.restorePausedSession(
+                track = track,
+                startedAtEpochMs = startEpoch,
+                accumulatedMs = 0L,
+                lastPositionMs = 0L,
+                nowEpochMs = startEpoch + 10_000L,
+                zoneId = shanghaiZone
+            )
+        )
+        assertFalse(
+            staleTracker.restorePausedSession(
+                track = track,
+                startedAtEpochMs = startEpoch,
+                accumulatedMs = MAX_SINGLE_SESSION_MS + 1L,
+                lastPositionMs = 100_000L,
+                nowEpochMs = startEpoch + 10_000L,
+                zoneId = shanghaiZone
+            )
+        )
+    }
+
+    @Test
+    fun playbackSessionStorePersistsAndBackwardCompatiblyLoadsActiveListeningSession() {
+        val tempDir = Files.createTempDirectory("lx_listening_cursor_test_").toFile()
+        try {
+            val store = PlaybackSessionStore(tempDir)
+            val track1 = makeTrack("wy_lx", title = "练习", artist = "刘德华", durationMs = 259_000L)
+            val track2 = makeTrack("wy_qt", title = "晴天", artist = "周杰伦", durationMs = 269_000L)
+            val startedAt = epochAt(2026, 12, 25, 14, 30)
+
+            // 1. Round-trip active listening session via saveQueueAndCursor
+            store.saveQueueAndCursor(
+                queue = listOf(track1, track2),
+                queueSource = null,
+                currentIndex = 0,
+                positionMs = 120_000L,
+                durationMs = 259_000L,
+                repeatMode = RepeatMode.LIST_LOOP,
+                activeQualityBadge = "HQ",
+                activeProviderName = "测试源",
+                activeListeningSnapshot = ActiveListeningSessionSnapshot(
+                    trackId = track1.id,
+                    startedAtEpochMs = startedAt,
+                    accumulatedMs = 115_000L,
+                    lastPositionMs = 120_000L
+                )
+            )
+            val loaded1 = PlaybackSessionStore(tempDir).loadSession()
+            assertNotNull(loaded1)
+            assertEquals(track1.id, loaded1!!.activeListeningTrackId)
+            assertEquals(startedAt, loaded1.activeListeningStartedAt)
+            assertEquals(115_000L, loaded1.activeListeningAccumulatedMs)
+
+            // 2. Mismatched snapshot trackId must NOT be persisted under active track
+            store.saveCursorOnly(
+                currentIndex = 0,
+                currentTrackId = track1.id,
+                positionMs = 130_000L,
+                durationMs = 259_000L,
+                repeatMode = RepeatMode.LIST_LOOP,
+                activeQualityBadge = "HQ",
+                activeProviderName = "测试源",
+                activeListeningSnapshot = ActiveListeningSessionSnapshot(
+                    trackId = track2.id,
+                    startedAtEpochMs = startedAt,
+                    accumulatedMs = 50_000L,
+                    lastPositionMs = 50_000L
+                )
+            )
+            val loadedMismatch = PlaybackSessionStore(tempDir).loadSession()
+            assertNotNull(loadedMismatch)
+            assertNull(loadedMismatch!!.activeListeningTrackId)
+            assertNull(loadedMismatch.activeListeningStartedAt)
+            assertNull(loadedMismatch.activeListeningAccumulatedMs)
+
+            // 3. saveCursorOnly with matching snapshot updates persisted fields; null clears them
+            store.saveCursorOnly(
+                currentIndex = 0,
+                currentTrackId = track1.id,
+                positionMs = 150_000L,
+                durationMs = 259_000L,
+                repeatMode = RepeatMode.SINGLE_LOOP,
+                activeQualityBadge = "SQ",
+                activeProviderName = "测试源",
+                activeListeningSnapshot = ActiveListeningSessionSnapshot(
+                    trackId = track1.id,
+                    startedAtEpochMs = startedAt,
+                    accumulatedMs = 148_000L,
+                    lastPositionMs = 150_000L
+                )
+            )
+            val loadedUpdated = PlaybackSessionStore(tempDir).loadSession()
+            assertNotNull(loadedUpdated)
+            assertEquals(track1.id, loadedUpdated!!.activeListeningTrackId)
+            assertEquals(startedAt, loadedUpdated.activeListeningStartedAt)
+            assertEquals(148_000L, loadedUpdated.activeListeningAccumulatedMs)
+
+            // 4. Backward compatibility: legacy playback_cursor_v1.json lacking the 3 new keys loads cleanly
+            val legacyCursorJson = """
+                {
+                  "version": 1,
+                  "currentIndex": 0,
+                  "currentTrackId": "wy_lx",
+                  "positionMs": 88000,
+                  "durationMs": 259000,
+                  "repeatMode": "SEQUENTIAL",
+                  "activeQualityBadge": "HQ",
+                  "activeProviderName": "旧版源",
+                  "updatedAt": 1766640000000
+                }
+            """.trimIndent()
+            File(tempDir, "playback_cursor_v1.json").writeText(legacyCursorJson)
+            val loadedLegacy = PlaybackSessionStore(tempDir).loadSession()
+            assertNotNull(loadedLegacy)
+            assertEquals(88_000L, loadedLegacy!!.positionMs)
+            assertEquals(RepeatMode.SEQUENTIAL, loadedLegacy.repeatMode)
+            assertNull(loadedLegacy.activeListeningTrackId)
+            assertNull(loadedLegacy.activeListeningStartedAt)
+            assertNull(loadedLegacy.activeListeningAccumulatedMs)
+
+            // 5. resolveRestoredSession strips activeListening fields when trackMatched is false
+            val unmatched = PlaybackSessionStore.resolveRestoredSession(
+                queueSnapshot = PlaybackQueueSnapshot(queue = listOf(track1)),
+                cursorSnapshot = PlaybackCursorSnapshot(
+                    currentIndex = 0,
+                    currentTrackId = "missing_track_id",
+                    positionMs = 90_000L,
+                    durationMs = 259_000L,
+                    activeListeningTrackId = "missing_track_id",
+                    activeListeningStartedAt = startedAt,
+                    activeListeningAccumulatedMs = 90_000L
+                )
+            )
+            assertNotNull(unmatched)
+            assertNull(unmatched!!.activeListeningTrackId)
+            assertNull(unmatched.activeListeningStartedAt)
+            assertNull(unmatched.activeListeningAccumulatedMs)
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun repositoryMonotonicUpsertPreventsStaleCheckpointFromDowngradingCompletedFlush() {
+        val table = LinkedHashMap<Long, ListeningEventEntity>()
+        var nextAutoId = 1L
+
+        val fakeListeningDao = object : ListeningEventDao {
+            override suspend fun insert(entity: ListeningEventEntity): Long {
+                val id = if (entity.id == 0L) nextAutoId++ else entity.id
+                table[id] = entity.copy(id = id)
+                return id
+            }
+
+            override suspend fun findBySession(trackId: String, startedAt: Long): ListeningEventEntity? =
+                table.values.firstOrNull { it.trackId == trackId && it.startedAt == startedAt }
+
+            override suspend fun findIdBySession(trackId: String, startedAt: Long): Long? =
+                findBySession(trackId, startedAt)?.id
+
+            override suspend fun countAll(): Int = table.size
+            override suspend fun getAllOnce(): List<ListeningEventEntity> = table.values.toList()
+            override suspend fun getByYearOnce(year: Int): List<ListeningEventEntity> = table.values.filter { it.year == year }
+            override suspend fun getByMonthOnce(monthKey: String): List<ListeningEventEntity> = table.values.filter { it.monthKey == monthKey }
+            override suspend fun getByDayOnce(dayKey: String): List<ListeningEventEntity> = table.values.filter { it.dayKey == dayKey }
+            override suspend fun getTotalListenedMsOnce(): Long = table.values.filter { it.listenedMs > 0L }.sumOf { it.listenedMs }
+            override suspend fun getDistinctActiveDayKeysOnce(): List<String> = table.values.filter { it.listenedMs > 0L }.map { it.dayKey }.distinct()
+            override suspend fun pruneOlderThan(keepLimit: Int) = Unit
+            override suspend fun clearAll() = table.clear()
+        }
+
+        @Suppress("UNCHECKED_CAST")
+        fun <T> emptyFlowDaoProxy(clazz: Class<T>): T =
+            Proxy.newProxyInstance(clazz.classLoader, arrayOf(clazz)) { _, method, _ ->
+                if (method.returnType == kotlinx.coroutines.flow.Flow::class.java) emptyFlow<Any>() else null
+            } as T
+
+        val stubDb = object : AppDatabase() {
+            override fun favoriteDao(): FavoriteDao = emptyFlowDaoProxy(FavoriteDao::class.java)
+            override fun playlistDao(): PlaylistDao = emptyFlowDaoProxy(PlaylistDao::class.java)
+            override fun historyDao(): HistoryDao = emptyFlowDaoProxy(HistoryDao::class.java)
+            override fun userApiDao(): UserApiDao = emptyFlowDaoProxy(UserApiDao::class.java)
+            override fun downloadDao(): DownloadDao = emptyFlowDaoProxy(DownloadDao::class.java)
+            override fun searchHistoryDao(): SearchHistoryDao = emptyFlowDaoProxy(SearchHistoryDao::class.java)
+            override fun listeningEventDao(): ListeningEventDao = fakeListeningDao
+            override fun listeningLegacySnapshotDao(): ListeningLegacySnapshotDao =
+                emptyFlowDaoProxy(ListeningLegacySnapshotDao::class.java)
+            override fun clearAllTables() = Unit
+            override fun createInvalidationTracker(): InvalidationTracker =
+                InvalidationTracker(this, emptyMap(), emptyMap(), "listening_events")
+            override fun createOpenHelper(config: DatabaseConfiguration): SupportSQLiteOpenHelper =
+                throw UnsupportedOperationException("Not used in unit test")
+        }
+
+        val repo = LibraryRepository(stubDb)
+        val completedFlush = makeEvent(
+            trackId = "wy_lx",
+            title = "练习",
+            artist = "刘德华",
+            durationMs = 240_000L,
+            listenedMs = 240_000L,
+            year = 2026,
+            month = 12,
+            day = 25,
+            hour = 19,
+            coverUrl = "https://cdn/lx.jpg"
+        )
+        // Out-of-order stale checkpoint carrying bloated API durationMs=300_000 & placeholder title/artist
+        val staleCheckpoint = completedFlush.copy(
+            listenedMs = 30_000L,
+            durationMs = 300_000L,
+            title = "未知曲目",
+            artist = "未知歌手",
+            album = "旧专辑",
+            coverUrl = "https://cdn/stale.jpg"
+        )
+
+        kotlinx.coroutines.runBlocking {
+            // 1. Final completed flush persists first
+            repo.recordListeningEventInternal(
+                event = completedFlush,
+                notifyVersion = true,
+                runInTransaction = { it() },
+                daoProvider = { fakeListeningDao }
+            )
+            // 2. Delayed stale 30s checkpoint arrives out-of-order for the exact same (trackId, startedAt)
+            repo.recordListeningEventInternal(
+                event = staleCheckpoint,
+                notifyVersion = false,
+                runInTransaction = { it() },
+                daoProvider = { fakeListeningDao }
+            )
+
+            assertEquals(1, table.size)
+            val saved = table.values.single()
+            assertEquals(240_000L, saved.listenedMs)
+            assertEquals(240_000L, saved.durationMs) // NOT overwritten to 300_000L!
+            assertEquals("练习", saved.title) // NOT overwritten to 未知曲目!
+            assertEquals("刘德华", saved.artist) // NOT overwritten to 未知歌手!
+            assertEquals("Album", saved.album) // NOT overwritten by stale album!
+            assertEquals("https://cdn/lx.jpg", saved.coverUrl) // NOT overwritten by stale cover!
+
+            // Critical end-to-end check: report builder MUST still aggregate this row as completed!
+            val reportAfterStale = ListeningReportBuilder.build(
+                period = ListeningReportPeriod.TODAY,
+                events = table.values.map { it.toDomain() },
+                nowEpochMs = epochAt(2026, 12, 25, 20, 0),
+                zoneId = shanghaiZone
+            )
+            assertEquals(1, reportAfterStale.completedTrackPlays)
+            assertEquals(1, reportAfterStale.topTracks.single().completedPlayCount)
+
+            // 3. Subsequent longer update advances listenedMs monotonically while filtering placeholder text
+            repo.recordListeningEventInternal(
+                event = completedFlush.copy(
+                    listenedMs = 245_000L,
+                    durationMs = 245_000L,
+                    title = "未知曲目",
+                    artist = "未知歌手"
+                ),
+                notifyVersion = true,
+                runInTransaction = { it() },
+                daoProvider = { fakeListeningDao }
+            )
+            assertEquals(1, table.size)
+            val upgraded = table.values.single()
+            assertEquals(245_000L, upgraded.listenedMs)
+            assertEquals(245_000L, upgraded.durationMs)
+            assertEquals("练习", upgraded.title)
+            assertEquals("刘德华", upgraded.artist)
+
+            // 4. Stale row can still backfill missing duration/placeholders when existing row had none
+            val missingMetaEvent = makeEvent(
+                trackId = "wy_backfill",
+                title = "未知曲目",
+                artist = "未知歌手",
+                durationMs = 0L,
+                listenedMs = 180_000L,
+                year = 2026,
+                month = 12,
+                day = 25,
+                hour = 20,
+                coverUrl = null
+            )
+            repo.recordListeningEventInternal(
+                event = missingMetaEvent,
+                notifyVersion = false,
+                runInTransaction = { it() },
+                daoProvider = { fakeListeningDao }
+            )
+            repo.recordListeningEventInternal(
+                event = missingMetaEvent.copy(
+                    listenedMs = 45_000L,
+                    durationMs = 210_000L,
+                    title = "海阔天空",
+                    artist = "Beyond",
+                    coverUrl = "https://cdn/beyond.jpg"
+                ),
+                notifyVersion = false,
+                runInTransaction = { it() },
+                daoProvider = { fakeListeningDao }
+            )
+            val backfilled = table.values.first { it.trackId == "wy_backfill" }
+            assertEquals(180_000L, backfilled.listenedMs)
+            assertEquals(210_000L, backfilled.durationMs)
+            assertEquals("海阔天空", backfilled.title)
+            assertEquals("Beyond", backfilled.artist)
+            assertEquals("https://cdn/beyond.jpg", backfilled.coverUrl)
+        }
+    }
+
+    @Test
+    fun builderUsesExactHourlyAndQuarterlyMillisecondsWithoutRoundingInflation() {
+        val nowEpoch = epochAt(2026, 12, 25, 21, 0)
+
+        // 1. Two 20s late-night listens (40s total) vs one 90s neutral-hour listen (90s total):
+        //    Exact late-night ratio = 40/130 = 30.77% (< 35%) -> MUST NOT misclassify as 深夜旋律守夜人!
+        //    (Previously hourlyMinutes rounded each 20s bucket to 1m, giving 2m/(2m+2m) = 50% >= 35%.)
+        val shortNightEvents = listOf(
+            makeEvent("n1", artist = "歌手甲", durationMs = 240_000L, listenedMs = 20_000L, year = 2026, month = 12, day = 25, hour = 23),
+            makeEvent("n2", artist = "歌手乙", durationMs = 240_000L, listenedMs = 20_000L, year = 2026, month = 12, day = 25, hour = 0),
+            makeEvent("d1", artist = "歌手丙", durationMs = 240_000L, listenedMs = 90_000L, year = 2026, month = 12, day = 25, hour = 10)
+        )
+        val nightCheckReport = ListeningReportBuilder.build(
+            period = ListeningReportPeriod.TODAY,
+            events = shortNightEvents,
+            nowEpochMs = nowEpoch,
+            zoneId = shanghaiZone
+        )
+        assertNotEquals("深夜旋律守夜人", nightCheckReport.persona.title)
+
+        // 2. Quarterly minutes must sum exact monthly milliseconds first:
+        //    Jan 20s + Feb 20s + Mar 20s = 60s -> Q1 = 1m (NOT 1m + 1m + 1m = 3m!)
+        val q1ShortEvents = listOf(
+            makeEvent("q_jan", listenedMs = 20_000L, year = 2026, month = 1, day = 10, hour = 10),
+            makeEvent("q_feb", listenedMs = 20_000L, year = 2026, month = 2, day = 10, hour = 10),
+            makeEvent("q_mar", listenedMs = 20_000L, year = 2026, month = 3, day = 10, hour = 10)
+        )
+        val q1Report = ListeningReportBuilder.build(
+            period = ListeningReportPeriod.YEAR,
+            events = q1ShortEvents,
+            nowEpochMs = nowEpoch,
+            zoneId = shanghaiZone
+        )
+        assertEquals(listOf(1, 1, 1), q1Report.monthlyMinutes.take(3))
+        assertEquals(listOf(1, 0, 0, 0), q1Report.quarterlyMinutes)
+
+        // 3. Overlapping events must not move prevEnd backwards in computeSessionMetrics
+        val base = epochAt(2026, 12, 25, 10, 0)
+        val overlappingEvents = listOf(
+            makeEvent("ov_1", listenedMs = 1_200_000L, year = 2026, month = 12, day = 25, hour = 10).copy(startedAt = base),
+            makeEvent("ov_2", listenedMs = 60_000L, year = 2026, month = 12, day = 25, hour = 10).copy(startedAt = base + 60_000L),
+            makeEvent("ov_3", listenedMs = 120_000L, year = 2026, month = 12, day = 25, hour = 10).copy(startedAt = base + 1_320_000L)
+        )
+        val overlapReport = ListeningReportBuilder.build(
+            period = ListeningReportPeriod.TODAY,
+            events = overlappingEvents,
+            nowEpochMs = nowEpoch,
+            zoneId = shanghaiZone
+        )
+        assertEquals(1, overlapReport.sessionCount)
+    }
+
+    @Test
+    fun trackCompletionLabelAlwaysAlignsPlayCountWithArtistAndHeroStats() {
+        val nowEpoch = epochAt(2026, 12, 25, 21, 0)
+        val baseStart = epochAt(2026, 12, 25, 18, 0)
+
+        // Reproduce exact user scenario: 《练习 - 刘德华》 4 effective plays, 2 completed + 2 partial
+        val events = listOf(
+            makeEvent("wy_lx", title = "练习", artist = "刘德华", durationMs = 259_000L, listenedMs = 259_000L, year = 2026, month = 12, day = 25, hour = 18)
+                .copy(startedAt = baseStart),
+            makeEvent("wy_lx", title = "练习", artist = "刘德华", durationMs = 259_000L, listenedMs = 240_000L, year = 2026, month = 12, day = 25, hour = 18)
+                .copy(startedAt = baseStart + 300_000L),
+            makeEvent("wy_lx", title = "练习", artist = "刘德华", durationMs = 259_000L, listenedMs = 45_000L, year = 2026, month = 12, day = 25, hour = 19)
+                .copy(startedAt = baseStart + 600_000L),
+            makeEvent("wy_lx", title = "练习", artist = "刘德华", durationMs = 259_000L, listenedMs = 90_000L, year = 2026, month = 12, day = 25, hour = 19)
+                .copy(startedAt = baseStart + 900_000L)
+        )
+
+        val todayReport = ListeningReportBuilder.build(
+            period = ListeningReportPeriod.TODAY,
+            events = events,
+            nowEpochMs = nowEpoch,
+            zoneId = shanghaiZone
+        )
+
+        // Hero totalPlayCount == 4, Artist playCount == 4, Selected Works label shows BOTH playCount=4 and completed=2
+        assertEquals(4, todayReport.totalPlayCount)
+        assertEquals(2, todayReport.completedTrackPlays)
+
+        val trackStat = todayReport.topTracks.single()
+        assertEquals(4, trackStat.playCount)
+        assertEquals(2, trackStat.completedPlayCount)
+        assertEquals("播放 4 次 · 完播 2", formatTrackCompletionLabel(trackStat))
+
+        val artistStat = todayReport.topArtists.single()
+        assertEquals("刘德华", artistStat.name)
+        assertEquals(1, artistStat.distinctTracks)
+        assertEquals(4, artistStat.playCount)
+
+        // All-completed and 0-completed label formatting
+        val track = makeTrack("wy_sample", durationMs = 240_000L)
+        assertEquals(
+            "播放 3 次 · 全完播",
+            formatTrackCompletionLabel(RankedTrackStat(track, playCount = 3, listenedMs = 720_000L, completedPlayCount = 3))
+        )
+        assertEquals(
+            "播放 2 次 · 不足1分",
+            formatTrackCompletionLabel(RankedTrackStat(track, playCount = 2, listenedMs = 45_000L, completedPlayCount = 0))
+        )
+        assertEquals(
+            "播放 2 次 · 2分",
+            formatTrackCompletionLabel(RankedTrackStat(track, playCount = 2, listenedMs = 135_000L, completedPlayCount = 0))
+        )
+
+        // Cross-platform unified Hero duration formatting (CN & Monthly EN)
+        assertEquals("0" to "分钟", formatHeroDurationNumberAndUnit(0L))
+        assertEquals("0" to "MINUTES", formatMonthlyHeroDuration(0L))
+        assertEquals("1" to "秒", formatHeroDurationNumberAndUnit(500L))
+        assertEquals("1" to "SECONDS", formatMonthlyHeroDuration(500L))
+        assertEquals("45" to "秒", formatHeroDurationNumberAndUnit(45_000L))
+        assertEquals("45" to "SECONDS", formatMonthlyHeroDuration(45_000L))
+        assertEquals("30" to "分钟", formatHeroDurationNumberAndUnit(1_800_000L))
+        assertEquals("30" to "MINUTES", formatMonthlyHeroDuration(1_800_000L))
+        assertEquals("1" to "小时", formatHeroDurationNumberAndUnit(3_600_000L))
+        assertEquals("1" to "HOURS", formatMonthlyHeroDuration(3_600_000L))
+        assertEquals("1.5" to "小时", formatHeroDurationNumberAndUnit(5_400_000L))
+        assertEquals("1.5" to "HOURS", formatMonthlyHeroDuration(5_400_000L))
+        assertEquals("100" to "小时", formatHeroDurationNumberAndUnit(361_440_000L))
+        assertEquals("100" to "HOURS", formatMonthlyHeroDuration(361_440_000L))
+        assertEquals("101" to "小时", formatHeroDurationNumberAndUnit(361_800_000L))
+        assertEquals("101" to "HOURS", formatMonthlyHeroDuration(361_800_000L))
+
+        // Cross-platform unified compact short duration formatting (aligned with iOS compactShortDuration)
+        assertEquals("0m", formatMonthlyCompactDurationEn(0L))
+        assertEquals("1s", formatMonthlyCompactDurationEn(500L))
+        assertEquals("45s", formatMonthlyCompactDurationEn(45_000L))
+        assertEquals("30m", formatMonthlyCompactDurationEn(1_800_000L))
+        assertEquals("1h", formatMonthlyCompactDurationEn(3_600_000L))
+        assertEquals("1.5h", formatMonthlyCompactDurationEn(5_400_000L))
+        assertEquals("100h", formatMonthlyCompactDurationEn(361_440_000L))
+        assertEquals("101h", formatMonthlyCompactDurationEn(361_800_000L))
+
+        // Monthly calendar YearMonth fallback parses periodLabel when activeDayKeys is empty
+        val legacyFebReport = ListeningReportBuilder.build(
+            period = ListeningReportPeriod.MONTH,
+            events = emptyList(),
+            legacyHistory = listOf(LegacyHistoryRecord(track, playCount = 3, playedAt = epochAt(2026, 2, 14, 12))),
+            nowEpochMs = epochAt(2026, 2, 20, 12),
+            zoneId = shanghaiZone,
+            legacySnapshotYear = 2026,
+            legacySnapshotMonthKey = "2026-02"
+        )
+        assertTrue(legacyFebReport.activeDayKeys.isEmpty())
+        assertEquals(YearMonth.of(2026, 2), resolveMonthlyYearMonth(legacyFebReport))
+    }
+
+    @Test
+    fun playerControllerFlushesRestoredColdStartSessionOnDirectNextAndPrevious() {
+        @Suppress("UNCHECKED_CAST")
+        fun <T> allocateStub(clazz: Class<T>): T {
+            val unsafeClass = Class.forName("sun.misc.Unsafe")
+            val field = unsafeClass.getDeclaredField("theUnsafe").apply { isAccessible = true }
+            val unsafe = field.get(null)
+            return unsafeClass.getMethod("allocateInstance", Class::class.java).invoke(unsafe, clazz) as T
+        }
+
+        val dummyImageLoader = Proxy.newProxyInstance(
+            ImageLoader::class.java.classLoader,
+            arrayOf(ImageLoader::class.java)
+        ) { _, method, _ ->
+            when (method.returnType) {
+                java.lang.Boolean.TYPE -> false
+                java.lang.Integer.TYPE -> 0
+                java.lang.Long.TYPE -> 0L
+                else -> null
+            }
+        } as ImageLoader
+
+        val tempDir = Files.createTempDirectory("lx_cold_skip_flush_test_").toFile()
+        try {
+            val trackA = makeTrack("local_a", title = "练习", artist = "刘德华", source = MusicSource.LOCAL, durationMs = 240_000L)
+                .copy(localUri = "content://media/external/audio/media/101")
+            val trackB = makeTrack("local_b", title = "晴天", artist = "周杰伦", source = MusicSource.LOCAL, durationMs = 250_000L)
+                .copy(localUri = "content://media/external/audio/media/102")
+            val zone = ZoneId.systemDefault()
+            val nowMs = System.currentTimeMillis()
+            val startOfTodayMs = Instant.ofEpochMilli(nowMs).atZone(zone).toLocalDate().atStartOfDay(zone).toInstant().toEpochMilli()
+            val startedAt = maxOf(startOfTodayMs, nowMs - 300_000L)
+
+            // 1. Cold-start restore on trackA (115s accumulated), then directly tap Next -> MUST flush trackA!
+            val storeNext = PlaybackSessionStore(File(tempDir, "next_case"))
+            storeNext.saveQueueAndCursor(
+                queue = listOf(trackA, trackB),
+                queueSource = null,
+                currentIndex = 0,
+                positionMs = 120_000L,
+                durationMs = 240_000L,
+                repeatMode = RepeatMode.LIST_LOOP,
+                activeQualityBadge = "LOCAL",
+                activeProviderName = "本地音频",
+                activeListeningSnapshot = ActiveListeningSessionSnapshot(
+                    trackId = trackA.id,
+                    startedAtEpochMs = startedAt,
+                    accumulatedMs = 115_000L,
+                    lastPositionMs = 120_000L
+                )
+            )
+            val flushedOnNext = CopyOnWriteArrayList<ListeningEvent>()
+            val controllerNext = PlayerController.createForTesting(
+                context = allocateStub(Application::class.java),
+                imageLoader = dummyImageLoader,
+                networkAdvisor = allocateStub(NetworkQualityAdvisor::class.java),
+                mediaCacheManager = allocateStub(MediaCacheManager::class.java),
+                settingsDataStore = allocateStub(SettingsDataStore::class.java),
+                libraryRepository = allocateStub(LibraryRepository::class.java),
+                playbackSessionStore = storeNext,
+                userApiManager = allocateStub(UserApiManager::class.java),
+                musicAggregator = allocateStub(MusicAggregator::class.java),
+                downloadManager = allocateStub(DownloadManager::class.java),
+                mainDispatcher = Dispatchers.Unconfined,
+                settingsFlow = flowOf(AppSettings(disableAutoPlayOnLaunch = true)),
+                qualityDecisionOverride = { EffectiveQualityDecision(AudioQuality.FLAC, downgradedForCellular = false) },
+                onStartPlaybackForTesting = {},
+                onRecordListeningEventForTesting = { flushedOnNext.add(it) }
+            )
+
+            kotlinx.coroutines.runBlocking {
+                controllerNext.restoreSessionOnLaunchForTesting()
+                val restoredSnap = controllerNext.exportActiveListeningSessionForTesting()
+                assertNotNull(restoredSnap)
+                assertEquals(trackA.id, restoredSnap!!.trackId)
+                assertEquals(115_000L, restoredSnap.accumulatedMs)
+
+                // Offline seekTo (!canSeekActiveItem) updates tracker lastPositionMs cleanly
+                controllerNext.seekTo(50_000L)
+                assertEquals(50_000L, controllerNext.exportActiveListeningSessionForTesting()?.lastPositionMs)
+
+                // Direct Next without pressing Play first
+                controllerNext.next()
+                assertEquals(1, flushedOnNext.size)
+                assertEquals(trackA.id, flushedOnNext[0].trackId)
+                assertEquals(115_000L, flushedOnNext[0].listenedMs)
+                assertEquals(startedAt, flushedOnNext[0].startedAt)
+                assertNull(controllerNext.exportActiveListeningSessionForTesting())
+            }
+
+            // 2. Cold-start restore on trackB (position 1.5s < 3s rewind threshold, 80s accumulated), then directly tap Previous -> MUST flush trackB!
+            val storePrev = PlaybackSessionStore(File(tempDir, "prev_case"))
+            storePrev.saveQueueAndCursor(
+                queue = listOf(trackA, trackB),
+                queueSource = null,
+                currentIndex = 1,
+                positionMs = 1_500L,
+                durationMs = 250_000L,
+                repeatMode = RepeatMode.LIST_LOOP,
+                activeQualityBadge = "LOCAL",
+                activeProviderName = "本地音频",
+                activeListeningSnapshot = ActiveListeningSessionSnapshot(
+                    trackId = trackB.id,
+                    startedAtEpochMs = startedAt,
+                    accumulatedMs = 80_000L,
+                    lastPositionMs = 1_500L
+                )
+            )
+            val flushedOnPrev = CopyOnWriteArrayList<ListeningEvent>()
+            val controllerPrev = PlayerController.createForTesting(
+                context = allocateStub(Application::class.java),
+                imageLoader = dummyImageLoader,
+                networkAdvisor = allocateStub(NetworkQualityAdvisor::class.java),
+                mediaCacheManager = allocateStub(MediaCacheManager::class.java),
+                settingsDataStore = allocateStub(SettingsDataStore::class.java),
+                libraryRepository = allocateStub(LibraryRepository::class.java),
+                playbackSessionStore = storePrev,
+                userApiManager = allocateStub(UserApiManager::class.java),
+                musicAggregator = allocateStub(MusicAggregator::class.java),
+                downloadManager = allocateStub(DownloadManager::class.java),
+                mainDispatcher = Dispatchers.Unconfined,
+                settingsFlow = flowOf(AppSettings(disableAutoPlayOnLaunch = true)),
+                qualityDecisionOverride = { EffectiveQualityDecision(AudioQuality.FLAC, downgradedForCellular = false) },
+                onStartPlaybackForTesting = {},
+                onRecordListeningEventForTesting = { flushedOnPrev.add(it) }
+            )
+
+            kotlinx.coroutines.runBlocking {
+                controllerPrev.restoreSessionOnLaunchForTesting()
+                assertEquals(trackB.id, controllerPrev.exportActiveListeningSessionForTesting()?.trackId)
+
+                controllerPrev.previous()
+                assertEquals(1, flushedOnPrev.size)
+                assertEquals(trackB.id, flushedOnPrev[0].trackId)
+                assertEquals(80_000L, flushedOnPrev[0].listenedMs)
+                assertEquals(startedAt, flushedOnPrev[0].startedAt)
+                assertNull(controllerPrev.exportActiveListeningSessionForTesting())
+            }
+        } finally {
+            tempDir.deleteRecursively()
+        }
     }
 }

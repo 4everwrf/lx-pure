@@ -1,10 +1,34 @@
 import Foundation
 
 final class MusicAggregator: Sendable {
-    private static let variantMarkers: [String] = [
-        "伴奏", "纯音乐", "instrumental", "dj", "remix", "live", "现场", "cover", "翻唱", "ktv", "伴唱"
+    private static let cjkVariantMarkers: [String] = [
+        "伴奏", "纯音乐", "现场", "演唱会", "翻唱", "原唱", "伴唱",
+        "钢琴", "吉他", "弹唱", "清唱", "女声", "男声", "女生版", "男生版",
+        "烟嗓", "戏腔", "改编", "网友改编", "自白版", "混音", "变速", "加速版",
+        "降调", "铃声", "片段", "口哨", "古筝", "笛子", "二胡", "萨克斯",
+        "小提琴", "大提琴", "八音盒", "串烧"
     ]
-    private static let artistSeparators = CharacterSet(charactersIn: "/、,，&")
+    private static let asciiVariantMarkerRegexes: [NSRegularExpression] = [
+        "instrumental", "dj", "remix", "live", "cover", "ktv",
+        "beat", "bgm", "musicbox", "music\\s+box", "medley"
+    ].map { marker in
+        try! NSRegularExpression(pattern: "(?<![a-z])\(marker)(?![a-z])", options: [.caseInsensitive])
+    }
+    private static let vsVariantRegex = try! NSRegularExpression(
+        pattern: "(?:^|[\\s(（\\[\\-_])vs(?:$|[\\s)）\\]\\-_])|\\([^)]*vs[^)]*\\)|（[^）]*vs[^）]*）",
+        options: [.caseInsensitive]
+    )
+    private static let unofficialArtistMarkers: [String] = [
+        "+", "＋", "翻唱", "原唱", "网友", "翻自"
+    ]
+    private static let unofficialArtistCoverRegex = try! NSRegularExpression(
+        pattern: "(?<![a-z])cover(?![a-z])",
+        options: [.caseInsensitive]
+    )
+    private static let unknownArtistTokens: Set<String> = [
+        "未知歌手", "未知", "未知艺术家", "未知艺人", "佚名", "unknown", "unknownartist", "variousartists", "va"
+    ]
+    private static let artistSeparators = CharacterSet(charactersIn: "/／、,，&＆;；|｜")
     private static let stripPunctuation = CharacterSet(charactersIn: "'.,，&\"、()（）`~-<>|/[]!！·")
 
     let netEase: NetEaseProvider
@@ -85,16 +109,117 @@ final class MusicAggregator: Sendable {
         Set(
             artist.components(separatedBy: artistSeparators)
                 .map { normalizeText($0) }
-                .filter { !$0.isEmpty && $0 != "未知歌手" && $0 != "unknown" }
+                .filter { !$0.isEmpty && !unknownArtistTokens.contains($0) }
         )
+    }
+
+    private static func isCjkScalar(_ scalar: UnicodeScalar) -> Bool {
+        let v = scalar.value
+        return (0x4E00...0x9FFF).contains(v) ||
+            (0x3400...0x4DBF).contains(v) ||
+            (0xF900...0xFAFF).contains(v) ||
+            (0x3040...0x30FF).contains(v) ||
+            (0xAC00...0xD7AF).contains(v) ||
+            (0x20000...0x2A6DF).contains(v)
+    }
+
+    static func containsCjk(_ text: String) -> Bool {
+        text.unicodeScalars.contains { isCjkScalar($0) }
+    }
+
+    private static func isPureAsciiAlias(_ text: String) -> Bool {
+        guard text.count >= 2 else { return false }
+        var hasLetter = false
+        for scalar in text.unicodeScalars {
+            let v = scalar.value
+            let isLower = (0x61...0x7A).contains(v)
+            let isUpper = (0x41...0x5A).contains(v)
+            let isDigit = (0x30...0x39).contains(v)
+            if isLower || isUpper {
+                hasLetter = true
+            } else if !isDigit {
+                return false
+            }
+        }
+        return hasLetter
+    }
+
+    private static func splitCjkAndNonCjk(_ text: String) -> (cjk: String, nonCjk: String) {
+        var cjkScalars = String.UnicodeScalarView()
+        var nonCjkScalars = String.UnicodeScalarView()
+        for scalar in text.unicodeScalars {
+            if isCjkScalar(scalar) {
+                cjkScalars.append(scalar)
+            } else {
+                nonCjkScalars.append(scalar)
+            }
+        }
+        return (String(cjkScalars), String(nonCjkScalars))
+    }
+
+    static func isArtistTokenMatch(_ a: String, _ b: String) -> Bool {
+        guard !a.isEmpty, !b.isEmpty else { return false }
+        if a == b { return true }
+        let partA = splitCjkAndNonCjk(a)
+        let partB = splitCjkAndNonCjk(b)
+        let nonCjkAValid = partA.nonCjk.isEmpty || isPureAsciiAlias(partA.nonCjk)
+        let nonCjkBValid = partB.nonCjk.isEmpty || isPureAsciiAlias(partB.nonCjk)
+        if nonCjkAValid && nonCjkBValid {
+            if partA.cjk.count >= 2 && partA.cjk == partB.cjk {
+                return true
+            }
+            if !partA.nonCjk.isEmpty && partA.nonCjk == partB.nonCjk &&
+                (partA.cjk.isEmpty || partB.cjk.isEmpty) {
+                return true
+            }
+        }
+        return false
+    }
+
+    static func extractBaseTitle(_ title: String) -> String {
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        let delimiters = ["(", "（", "【", "[", " - ", " — ", " – ", "-《", "—《", "–《", "《"]
+        var cutIndex: String.Index?
+        for delim in delimiters {
+            if let range = trimmed.range(of: delim), range.lowerBound > trimmed.startIndex {
+                if let existing = cutIndex {
+                    if range.lowerBound < existing { cutIndex = range.lowerBound }
+                } else {
+                    cutIndex = range.lowerBound
+                }
+            }
+        }
+        let prefix = cutIndex.map { String(trimmed[..<$0]) } ?? trimmed
+        let cleaned = prefix.trimmingCharacters(in: .whitespacesAndNewlines)
+        return cleaned.isEmpty ? trimmed : cleaned
+    }
+
+    private static func matchesRegex(_ regex: NSRegularExpression, in text: String) -> Bool {
+        let ns = text as NSString
+        return regex.firstMatch(in: text, options: [], range: NSRange(location: 0, length: ns.length)) != nil
+    }
+
+    static func hasUnofficialArtistMismatch(sourceArtist: String, candidateArtist: String) -> Bool {
+        let src = sourceArtist.lowercased()
+        let cand = candidateArtist.lowercased()
+        if unofficialArtistMarkers.contains(where: { cand.contains($0) != src.contains($0) }) {
+            return true
+        }
+        return matchesRegex(unofficialArtistCoverRegex, in: candidateArtist) !=
+            matchesRegex(unofficialArtistCoverRegex, in: sourceArtist)
     }
 
     static func hasVariantMismatch(_ titleA: String, _ titleB: String) -> Bool {
         let a = titleA.lowercased()
         let b = titleB.lowercased()
-        return variantMarkers.contains { marker in
-            a.contains(marker) != b.contains(marker)
+        if cjkVariantMarkers.contains(where: { a.contains($0) != b.contains($0) }) {
+            return true
         }
+        if asciiVariantMarkerRegexes.contains(where: { matchesRegex($0, in: titleA) != matchesRegex($0, in: titleB) }) {
+            return true
+        }
+        return matchesRegex(vsVariantRegex, in: titleA) != matchesRegex(vsVariantRegex, in: titleB)
     }
 
     static func isTrackMatch(_ source: Track, _ candidate: Track, maxDurationDiffMs: Int64 = 7_000) -> Bool {
@@ -102,20 +227,25 @@ final class MusicAggregator: Sendable {
         let cTitle = normalizeText(candidate.title)
         guard !fTitle.isEmpty, !cTitle.isEmpty else { return false }
         if hasVariantMismatch(source.title, candidate.title) { return false }
-
-        let titleMatch: Bool
-        if fTitle.count <= 1 || cTitle.count <= 1 {
-            titleMatch = (fTitle == cTitle)
-        } else {
-            titleMatch = (cTitle == fTitle) || cTitle.contains(fTitle) || fTitle.contains(cTitle)
+        if hasUnofficialArtistMismatch(sourceArtist: source.artist, candidateArtist: candidate.artist) {
+            return false
         }
+
+        let srcHasPlus = source.title.contains("+") || source.title.contains("＋")
+        let candHasPlus = candidate.title.contains("+") || candidate.title.contains("＋")
+        if srcHasPlus != candHasPlus { return false }
+
+        let fBase = normalizeText(extractBaseTitle(source.title))
+        let cBase = normalizeText(extractBaseTitle(candidate.title))
+        let titleMatch = (cTitle == fTitle) || (!fBase.isEmpty && cBase == fBase)
         guard titleMatch else { return false }
 
         let fTokens = artistTokens(source.artist)
         let cTokens = artistTokens(candidate.artist)
-        if !fTokens.isEmpty && !cTokens.isEmpty {
+        if !fTokens.isEmpty {
+            if cTokens.isEmpty { return false }
             let hasOverlap = fTokens.contains { ft in
-                cTokens.contains { ct in ct == ft || ct.contains(ft) || ft.contains(ct) }
+                cTokens.contains { ct in isArtistTokenMatch(ft, ct) }
             }
             if !hasOverlap { return false }
         }
@@ -172,9 +302,9 @@ final class MusicAggregator: Sendable {
                 let group = groups[gIdx]
                 guard let head = group.first else { continue }
                 let samePlatformExists = group.contains { $0.source == track.source }
-                let variantClash = Self.hasVariantMismatch(head.title, track.title)
-                let durationOk = head.durationMs <= 0 || track.durationMs <= 0 || abs(head.durationMs - track.durationMs) <= 12_000
-                if !samePlatformExists && !variantClash && durationOk {
+                if !samePlatformExists &&
+                    Self.isTrackMatch(head, track, maxDurationDiffMs: 12_000) &&
+                    Self.isTrackMatch(track, head, maxDurationDiffMs: 12_000) {
                     matchedGroupIdx = gIdx
                     break
                 }

@@ -1,5 +1,28 @@
 import SwiftUI
+import UIKit
 import UniformTypeIdentifiers
+
+struct ExportTextFileDocument: FileDocument {
+    static var readableContentTypes: [UTType] { [.json, .plainText] }
+    static var writableContentTypes: [UTType] { [.json, .plainText] }
+
+    let data: Data
+
+    init(text: String) {
+        self.data = Data(text.utf8)
+    }
+
+    init(configuration: ReadConfiguration) throws {
+        self.data = configuration.file.regularFileContents ?? Data()
+    }
+
+    func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper {
+        FileWrapper(regularFileWithContents: data)
+    }
+}
+
+typealias PlainTextExportDocument = ExportTextFileDocument
+typealias PlaylistJsonExportDocument = ExportTextFileDocument
 
 struct IndexedPlaylistTrack: Identifiable, Hashable, Sendable {
     let originalIndex: Int
@@ -55,6 +78,8 @@ struct CollectionDetailView: View {
     let bottomInset: CGFloat
     var enableTrackSearch: Bool = false
     var searchScopeKey: String = ""
+    var enableExportAction: Bool = false
+    var shareableSourceUrl: String? = nil
     let onPlayTracks: ([Track], Int) -> Void
     let onTrackMore: (Track) -> Void
     var onScanLocal: (() -> Void)? = nil
@@ -62,13 +87,30 @@ struct CollectionDetailView: View {
     var onClearHistory: (() -> Void)? = nil
     var onRemoveTrack: ((Track) -> Void)? = nil
     var onDeletePlaylist: (() -> Void)? = nil
+    var onBuildExportJson: (@MainActor () async -> Result<(filename: String, json: String), Error>)? = nil
+    var onMessage: ((String) -> Void)? = nil
 
     @Environment(\.lxPalette) private var lx
     @State private var showAudioFileImporter = false
     @State private var showDeletePlaylistConfirm = false
+    @State private var showExportDialog = false
+    @State private var showCollectionFileExporter = false
+    @State private var isPreparingExport = false
+    @State private var activeExportDocument: ExportTextFileDocument?
+    @State private var activeExportContentType: UTType = .plainText
+    @State private var activeExportFilename = "playlist.txt"
+    @State private var pendingExportSuccessToast: String?
     @State private var isSearchActive = false
     @State private var searchQuery = ""
     @FocusState private var isSearchFocused: Bool
+
+    private var hasShareableSourceUrl: Bool {
+        !(shareableSourceUrl?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+    }
+
+    private var showExportToolbarButton: Bool {
+        enableExportAction && (!tracks.isEmpty || hasShareableSourceUrl)
+    }
 
     private var normalizedQuery: String {
         enableTrackSearch ? PlaylistTrackSearchHelper.normalizeQuery(searchQuery) : ""
@@ -151,10 +193,13 @@ struct CollectionDetailView: View {
             }
         }
         .background(lx.background)
+        .background {
+            collectionExporterHost
+        }
         .navigationTitle(title)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            if (enableTrackSearch && !tracks.isEmpty) || onDeletePlaylist != nil {
+            if (enableTrackSearch && !tracks.isEmpty) || showExportToolbarButton || onDeletePlaylist != nil {
                 ToolbarItemGroup(placement: .navigationBarTrailing) {
                     if enableTrackSearch && !tracks.isEmpty {
                         Button {
@@ -164,6 +209,22 @@ struct CollectionDetailView: View {
                                 .foregroundColor(isSearchActive ? lx.accent : lx.textPrimary)
                         }
                         .accessibilityLabel("搜索歌单内歌曲")
+                    }
+                    if showExportToolbarButton {
+                        Button {
+                            isSearchFocused = false
+                            showExportDialog = true
+                        } label: {
+                            if isPreparingExport {
+                                ProgressView()
+                                    .tint(lx.accent)
+                            } else {
+                                Image(systemName: "square.and.arrow.up")
+                                    .foregroundColor(lx.textPrimary)
+                            }
+                        }
+                        .disabled(isPreparingExport)
+                        .accessibilityLabel("导出或分享歌单")
                     }
                     if onDeletePlaylist != nil {
                         Button(role: .destructive) {
@@ -176,6 +237,28 @@ struct CollectionDetailView: View {
                     }
                 }
             }
+        }
+        .confirmationDialog("导出歌单", isPresented: $showExportDialog, titleVisibility: .visible) {
+            if !tracks.isEmpty {
+                Button("复制曲目文本（歌名 - 歌手）") {
+                    copyPlainTextTrackList()
+                }
+                Button("导出纯文本文件 (.txt)") {
+                    startPlainTextFileExport()
+                }
+                if onBuildExportJson != nil {
+                    Button("导出洛雪兼容歌单 (.json)") {
+                        startJsonFileExport()
+                    }
+                }
+            }
+            if let url = shareableSourceUrl?.trimmingCharacters(in: .whitespacesAndNewlines), !url.isEmpty {
+                Button("复制原歌单链接") {
+                    UIPasteboard.general.string = url
+                    onMessage?("已复制原歌单链接")
+                }
+            }
+            Button("取消", role: .cancel) {}
         }
         .onChange(of: searchScopeKey) { _ in
             closeSearch()
@@ -413,6 +496,106 @@ struct CollectionDetailView: View {
                 } label: {
                     Label(isLocalCollection ? "删除本地文件" : "移出歌单", systemImage: "trash")
                 }
+            }
+        }
+    }
+
+    private var collectionExporterHost: some View {
+        Color.clear
+            .fileExporter(
+                isPresented: $showCollectionFileExporter,
+                document: activeExportDocument,
+                contentType: activeExportContentType,
+                defaultFilename: activeExportFilename
+            ) { result in
+                let successToast = pendingExportSuccessToast
+                activeExportDocument = nil
+                pendingExportSuccessToast = nil
+                switch result {
+                case .success:
+                    if let successToast {
+                        onMessage?(successToast)
+                    }
+                case .failure(let err):
+                    let nsErr = err as NSError
+                    let isCancel = (nsErr.domain == NSCocoaErrorDomain && nsErr.code == NSUserCancelledError)
+                    if !isCancel {
+                        onMessage?("导出失败：\(err.localizedDescription)")
+                    }
+                }
+            }
+            .onChange(of: showCollectionFileExporter) { presented in
+                if !presented {
+                    DispatchQueue.main.async {
+                        if !showCollectionFileExporter {
+                            activeExportDocument = nil
+                            pendingExportSuccessToast = nil
+                        }
+                    }
+                }
+            }
+            .onDisappear {
+                activeExportDocument = nil
+                pendingExportSuccessToast = nil
+            }
+    }
+
+    @MainActor
+    private func copyPlainTextTrackList() {
+        let formatted = PlaylistBackupCodec.formatPlainTextTrackList(tracks)
+        let lineCount = formatted.isEmpty ? 0 : (formatted.reduce(0) { $1 == "\n" ? $0 + 1 : $0 } + 1)
+        guard lineCount > 0 else {
+            onMessage?("当前歌单没有可导出的有效曲目")
+            return
+        }
+        UIPasteboard.general.string = formatted
+        onMessage?("已复制 \(lineCount) 首曲目文本，可粘贴至其他播放器导入")
+    }
+
+    @MainActor
+    private func startPlainTextFileExport() {
+        guard !isPreparingExport else { return }
+        let tracksSnapshot = tracks
+        let titleSnapshot = title
+        isPreparingExport = true
+        Task { @MainActor in
+            defer { isPreparingExport = false }
+            let formatted = await Task.detached(priority: .userInitiated) {
+                PlaylistBackupCodec.formatPlainTextTrackList(tracksSnapshot)
+            }.value
+            let lineCount = formatted.isEmpty ? 0 : (formatted.reduce(0) { $1 == "\n" ? $0 + 1 : $0 } + 1)
+            guard lineCount > 0 else {
+                onMessage?("当前歌单没有可导出的有效曲目")
+                return
+            }
+            try? await Task.sleep(nanoseconds: 120_000_000)
+            guard !Task.isCancelled else { return }
+            activeExportDocument = ExportTextFileDocument(text: formatted)
+            activeExportContentType = .plainText
+            activeExportFilename = PlaylistBackupCodec.defaultPlainTextFileName(playlistName: titleSnapshot)
+            pendingExportSuccessToast = "已导出纯文本歌单（\(lineCount) 首）"
+            showCollectionFileExporter = true
+        }
+    }
+
+    @MainActor
+    private func startJsonFileExport() {
+        guard !isPreparingExport, let onBuildExportJson else { return }
+        isPreparingExport = true
+        Task { @MainActor in
+            defer { isPreparingExport = false }
+            let res = await onBuildExportJson()
+            switch res {
+            case .success(let payload):
+                try? await Task.sleep(nanoseconds: 120_000_000)
+                guard !Task.isCancelled else { return }
+                activeExportDocument = ExportTextFileDocument(text: payload.json)
+                activeExportContentType = .json
+                activeExportFilename = payload.filename
+                pendingExportSuccessToast = "已导出洛雪兼容歌单"
+                showCollectionFileExporter = true
+            case .failure(let err):
+                onMessage?(err.localizedDescription)
             }
         }
     }

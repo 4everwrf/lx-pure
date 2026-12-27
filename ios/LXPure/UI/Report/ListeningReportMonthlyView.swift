@@ -17,20 +17,20 @@ private enum MonthlyPalette {
     static let darkTextSub = Color(hex: 0x9BA3B4)
 }
 
-private enum MonthlyCopyHelper {
+internal enum MonthlyCopyHelper {
     static func peakMood(for peakHour: Int?) -> (title: String, range: String) {
         guard let hour = peakHour else {
             return ("静待声波", "24H 节律观测")
         }
         switch hour {
-        case 5...10:
-            return ("晨间序曲", "05:00 — 10:59")
-        case 11...16:
-            return ("午后漫游", "11:00 — 16:59")
-        case 17...20:
-            return ("黄昏声场", "17:00 — 20:59")
+        case 5...11:
+            return ("晨间序曲", "05:00 — 11:59")
+        case 12...16:
+            return ("午后漫游", "12:00 — 16:59")
+        case 17...21:
+            return ("黄昏声场", "17:00 — 21:59")
         default:
-            return ("深夜巡航", "21:00 — 04:59")
+            return ("深夜巡航", "22:00 — 04:59")
         }
     }
 
@@ -168,7 +168,7 @@ private struct MonthlyBand1VinylHero: View {
                     .frame(width: 1, height: 34)
                 MonthlyHeroStatCell(
                     value: "\(report.completedTrackPlays)",
-                    label: "完播曲目"
+                    label: "完播次数"
                 )
                 Rectangle()
                     .fill(MonthlyPalette.inkBlack.opacity(0.32))
@@ -574,7 +574,11 @@ private struct MonthlyBand3StudioMatrix: View {
                     .font(.system(size: 10, weight: .bold, design: .monospaced))
                     .foregroundColor(MonthlyPalette.inkBlack.opacity(0.65))
                 Spacer()
-                Text("● 实心为有声之日")
+                Text(
+                    calMeta.activeDayNumbers.isEmpty && report.activeDays > 0
+                        ? "历史估算 · 后续聆听逐日点亮"
+                        : "● 实心为有声之日"
+                )
                     .font(.system(size: 10, weight: .semibold))
                     .foregroundColor(MonthlyPalette.inkBlack.opacity(0.70))
             }
@@ -671,7 +675,7 @@ private struct MonthlyBand4HeavyRotation: View {
 
     var body: some View {
         let topFive = Array(report.topTracks.prefix(5))
-        let maxListened = max(topFive.first?.listenedMs ?? 1, 1)
+        let maxListened = max(topFive.map(\.listenedMs).max() ?? 1, 1)
 
         VStack(alignment: .leading, spacing: 16) {
             HStack(alignment: .top) {
@@ -736,9 +740,11 @@ private struct MonthlyBand4HeavyRotation: View {
                                 .font(.system(size: 14, weight: .black, design: .monospaced))
                                 .foregroundColor(MonthlyPalette.inkBlack)
 
-                            Text("占总时长 \(MonthlyCopyHelper.percentText(share))")
+                            Text("播放 \(first.playCount) 次 · 占总时长 \(MonthlyCopyHelper.percentText(share))")
                                 .font(.system(size: 11, weight: .semibold))
                                 .foregroundColor(MonthlyPalette.paperInkMuted)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.85)
 
                             MonthlyEditorialBar(ratio: max(share, 0.14), fillColor: MonthlyPalette.inkBlack, trackColor: MonthlyPalette.inkBlack.opacity(0.14), height: 4.5)
                         }
@@ -798,9 +804,10 @@ private struct MonthlyBand4HeavyRotation: View {
                                     if isCurrentlyPlaying {
                                         JournalEqualizerBars(color: MonthlyPalette.kleinBlue, active: true, barHeight: 12)
                                     } else {
-                                        Text(ListeningReportFormatter.compactShortDuration(item.listenedMs))
-                                            .font(.system(size: 12, weight: .bold, design: .monospaced))
+                                        Text("\(item.playCount)次 · \(ListeningReportFormatter.compactShortDuration(item.listenedMs))")
+                                            .font(.system(size: 11.5, weight: .bold, design: .monospaced))
                                             .foregroundColor(MonthlyPalette.inkBlack)
+                                            .lineLimit(1)
                                             .fixedSize(horizontal: true, vertical: false)
                                     }
                                 }
@@ -1470,7 +1477,7 @@ private struct MonthlyPosterBand1Hero: View {
             HStack(spacing: 0) {
                 posterStat(value: "\(report.uniqueTrackCount)", label: "落针唱片")
                 Rectangle().fill(MonthlyPalette.inkBlack.opacity(0.3)).frame(width: 0.8, height: 24)
-                posterStat(value: "\(report.completedTrackPlays)", label: "完播曲目")
+                posterStat(value: "\(report.completedTrackPlays)", label: "完播次数")
                 Rectangle().fill(MonthlyPalette.inkBlack.opacity(0.3)).frame(width: 0.8, height: 24)
                 posterStat(value: "\(report.longestStreakDays) 天", label: "最长连听")
             }
@@ -1655,7 +1662,11 @@ private struct MonthlyPosterBand3Matrix: View {
                     .font(.system(size: 8, weight: .bold, design: .monospaced))
                     .foregroundColor(MonthlyPalette.inkBlack.opacity(0.66))
                 Spacer()
-                Text("● 实心为有声之日")
+                Text(
+                    calMeta.activeDayNumbers.isEmpty && report.activeDays > 0
+                        ? "历史估算 · 后续聆听逐日点亮"
+                        : "● 实心为有声之日"
+                )
                     .font(.system(size: 8, weight: .semibold))
                     .foregroundColor(MonthlyPalette.inkBlack.opacity(0.70))
             }
@@ -1709,7 +1720,7 @@ private struct MonthlyPosterBand4Tracks: View {
 
     var body: some View {
         let topFive = Array(report.topTracks.prefix(5))
-        let maxMs = max(topFive.first?.listenedMs ?? 1, 1)
+        let maxListened = max(topFive.map(\.listenedMs).max() ?? 1, 1)
 
         VStack(alignment: .leading, spacing: 12) {
             HStack(alignment: .top) {
@@ -1781,9 +1792,11 @@ private struct MonthlyPosterBand4Tracks: View {
                             .font(.system(size: 11, weight: .black, design: .monospaced))
                             .foregroundColor(MonthlyPalette.inkBlack)
                             .padding(.top, 2)
-                        Text("占总时长 \(MonthlyCopyHelper.percentText(share))")
+                        Text("播放 \(first.playCount) 次 · 占总时长 \(MonthlyCopyHelper.percentText(share))")
                             .font(.system(size: 9, weight: .semibold))
                             .foregroundColor(MonthlyPalette.paperInkMuted)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
                         MonthlyEditorialBar(
                             ratio: max(share, 0.14),
                             fillColor: MonthlyPalette.inkBlack,
@@ -1803,7 +1816,7 @@ private struct MonthlyPosterBand4Tracks: View {
                 VStack(spacing: 0) {
                     ForEach(Array(topFive.dropFirst().enumerated()), id: \.element.id) { idx, item in
                         let rank = idx + 2
-                        let ratio = Double(max(item.listenedMs, 0)) / Double(maxMs)
+                        let ratio = Double(max(item.listenedMs, 0)) / Double(maxListened)
                         let thumb = lookupPosterCover(item.track.coverUrl, in: posterCoverImages)
 
                         VStack(spacing: 5.5) {
@@ -1847,9 +1860,10 @@ private struct MonthlyPosterBand4Tracks: View {
 
                                 Spacer(minLength: 4)
 
-                                Text(ListeningReportFormatter.compactShortDuration(item.listenedMs))
+                                Text("\(item.playCount)次 · \(ListeningReportFormatter.compactShortDuration(item.listenedMs))")
                                     .font(.system(size: 9.5, weight: .bold, design: .monospaced))
                                     .foregroundColor(MonthlyPalette.inkBlack)
+                                    .lineLimit(1)
                                     .fixedSize(horizontal: true, vertical: false)
                             }
 

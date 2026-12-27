@@ -2518,7 +2518,7 @@ final class CoreProtocolTests: XCTestCase {
     }
 
     func testFlacAndMp3BinaryHeaderInspectionPolicy() {
-        XCTAssertEqual(PlaybackRecoveryPolicy.streamProbeRangeBytes, 4_096)
+        XCTAssertEqual(PlaybackRecoveryPolicy.streamProbeRangeBytes, 16_384)
 
         func makeFlacHeader(sampleRateHz: Int, totalSamples: Int64) -> Data {
             var bytes = [UInt8](repeating: 0, count: 42)
@@ -3696,6 +3696,1198 @@ final class CoreProtocolTests: XCTestCase {
                 isNetworkConnected: true,
                 isTransientNetworkFailure: false
             )
+        )
+    }
+
+    func testNetEaseCloudSearchParsingAndErrorCodeRejection() {
+        let provider = NetEaseProvider(session: .shared)
+        let validJson = """
+        {
+          "code": 200,
+          "result": {
+            "songCount": 2,
+            "songs": [
+              {
+                "id": 186016,
+                "name": "晴天",
+                "ar": [{"id": 6452, "name": "周杰伦"}],
+                "al": {"id": 18905, "name": "叶惠美", "picUrl": "http://p1.music.126.net/cover.jpg"},
+                "dt": 269000,
+                "l": {"size": 4300000},
+                "h": {"size": 10760000},
+                "sq": {"size": 28900000},
+                "privilege": {"maxbr": 999000, "maxBrLevel": "lossless"}
+              },
+              {
+                "id": 185809,
+                "name": "彩虹",
+                "ar": [{"id": 6452, "name": "周杰伦"}],
+                "al": {"id": 18877, "name": "我很忙", "picUrl": "https://p2.music.126.net/rainbow.jpg"},
+                "dt": 263000,
+                "privilege": {"maxbr": 320000}
+              }
+            ]
+          }
+        }
+        """
+
+        let tracks = provider.parseCloudSearchSongs(from: validJson)
+        XCTAssertEqual(tracks.count, 2)
+        XCTAssertEqual(tracks[0].id, "wy_186016")
+        XCTAssertEqual(tracks[0].title, "晴天")
+        XCTAssertEqual(tracks[0].artist, "周杰伦")
+        XCTAssertEqual(tracks[0].album, "叶惠美")
+        XCTAssertEqual(tracks[0].coverUrl, "https://p1.music.126.net/cover.jpg")
+        XCTAssertEqual(tracks[0].durationMs, 269_000)
+        XCTAssertEqual(tracks[0].qualities.map(\.type), ["128k", "320k", "flac"])
+        XCTAssertEqual(tracks[1].id, "wy_185809")
+        XCTAssertEqual(tracks[1].qualities.map(\.type), ["128k", "320k"])
+
+        XCTAssertTrue(provider.parseCloudSearchSongs(from: #"{"code":400,"message":"bad request"}"#).isEmpty)
+        XCTAssertTrue(provider.parseCloudSearchSongs(from: #"{"code":50000005,"msg":"blocked"}"#).isEmpty)
+        XCTAssertTrue(provider.parseCloudSearchSongs(from: "not json").isEmpty)
+    }
+
+    func testQqMusicSearchBodyAndSmartboxParsing() {
+        let provider = QqMusicProvider(session: .shared)
+
+        let validSearchJson = """
+        {
+          "code": 0,
+          "music.search.SearchCgiService": {
+            "code": 0,
+            "data": {
+              "code": 0,
+              "body": {
+                "song": {
+                  "list": [
+                    {
+                      "id": 97773,
+                      "mid": "0039MnYb0qxYhV",
+                      "title": "晴天",
+                      "interval": 269,
+                      "singer": [{"mid": "0025NhlN2yWrP4", "name": "周杰伦"}],
+                      "album": {"mid": "000MkMni19ClKG", "name": "叶惠美"},
+                      "file": {"media_mid": "0039MnYb0qxYhV", "size_128mp3": 4300000, "size_320mp3": 10760000, "size_flac": 29000000}
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        }
+        """
+        let qqTracks = provider.parseQqSearchBody(Data(validSearchJson.utf8))
+        XCTAssertEqual(qqTracks.count, 1)
+        XCTAssertEqual(qqTracks[0].id, "tx_0039MnYb0qxYhV")
+        XCTAssertEqual(qqTracks[0].title, "晴天")
+        XCTAssertEqual(qqTracks[0].artist, "周杰伦")
+        XCTAssertEqual(qqTracks[0].durationMs, 269_000)
+        XCTAssertEqual(qqTracks[0].qualities.map(\.type), ["128k", "320k", "flac"])
+
+        // svcCode = 2001 MUST be rejected even if song.list were somehow populated
+        let svc2001Json = validSearchJson.replacingOccurrences(
+            of: "\"music.search.SearchCgiService\": {\n            \"code\": 0,",
+            with: "\"music.search.SearchCgiService\": {\n            \"code\": 2001,"
+        )
+        XCTAssertTrue(provider.parseQqSearchBody(Data(svc2001Json.utf8)).isEmpty)
+
+        // Smartbox fallback JSON
+        let smartboxJson = """
+        {
+          "code": 0,
+          "data": {
+            "song": {
+              "count": 2,
+              "itemlist": [
+                {"docid": "97773", "id": "97773", "mid": "0039MnYb0qxYhV", "name": "晴天", "singer": "周杰伦"},
+                {"docid": "102", "id": "102", "mid": "001AbCdEf", "name": "千里之外", "singer": "周杰伦 / 费玉清"}
+              ]
+            }
+          }
+        }
+        """
+        let smartboxTracks = provider.parseSmartboxBody(Data(smartboxJson.utf8))
+        XCTAssertEqual(smartboxTracks.count, 2)
+        XCTAssertEqual(smartboxTracks[0].id, "tx_0039MnYb0qxYhV")
+        XCTAssertEqual(smartboxTracks[0].source, .tx)
+        XCTAssertEqual(smartboxTracks[0].title, "晴天")
+        XCTAssertEqual(smartboxTracks[0].artist, "周杰伦")
+        XCTAssertEqual(smartboxTracks[0].qualities, [QualityInfo(type: "128k")])
+        XCTAssertEqual(smartboxTracks[0].songId, "97773")
+        XCTAssertEqual(smartboxTracks[1].artistNames, ["周杰伦", "费玉清"])
+
+        XCTAssertTrue(provider.parseSmartboxBody(Data(#"{"code":500,"data":{}}"#.utf8)).isEmpty)
+    }
+
+    func testMusicAggregatorStrictAntiCoverMatchingRegressions() {
+        let rainbowOriginal = Track(
+            id: "wy_rainbow",
+            title: "彩虹",
+            artist: "周杰伦",
+            source: .wy,
+            songmid: "185809",
+            durationMs: 263_000
+        )
+
+        // Genuine cross-platform studio versions must match
+        let rainbowTx = Track(id: "tx_1", title: "彩虹", artist: "周杰伦", source: .tx, durationMs: 263_000)
+        let rainbowOst = Track(id: "kw_1", title: "彩虹 (电影《命运呼叫转移》插曲)", artist: "周杰伦", source: .kw, durationMs: 264_000)
+        XCTAssertTrue(MusicAggregator.isTrackMatch(rainbowOriginal, rainbowTx))
+        XCTAssertTrue(MusicAggregator.isTrackMatch(rainbowOriginal, rainbowOst))
+
+        // Clean CJK + Latin alias artist matching (including reordered alias forms) must succeed
+        let gemSource = Track(id: "wy_gem", title: "泡沫", artist: "G.E.M.邓紫棋", source: .wy, durationMs: 258_000)
+        let gemCand = Track(id: "tx_gem", title: "泡沫", artist: "邓紫棋", source: .tx, durationMs: 258_000)
+        let gemReordered = Track(id: "kw_gem", title: "泡沫", artist: "邓紫棋 (G.E.M.)", source: .kw, durationMs: 258_000)
+        XCTAssertTrue(MusicAggregator.isTrackMatch(gemSource, gemCand))
+        XCTAssertTrue(MusicAggregator.isTrackMatch(gemSource, gemReordered))
+
+        let jaySource = Track(id: "wy_jay", title: "晴天", artist: "周杰伦 (Jay Chou)", source: .wy, durationMs: 269_000)
+        let jayReordered = Track(id: "tx_jay", title: "晴天", artist: "Jay Chou (周杰伦)", source: .tx, durationMs: 269_000)
+        XCTAssertTrue(MusicAggregator.isTrackMatch(jaySource, jayReordered))
+
+        let chiSource = Track(id: "wy_chi", title: "某曲", artist: "纪钧瀚 (Bryan Chi)", source: .wy, durationMs: 200_000)
+        let chiCand = Track(id: "tx_chi", title: "某曲", artist: "纪钧瀚", source: .tx, durationMs: 200_000)
+        XCTAssertTrue(MusicAggregator.isTrackMatch(chiSource, chiCand))
+
+        // Real-world cover / remix / piano / pirate / live / unknown-artist cases MUST be rejected
+        let pianoCover = Track(id: "kw_piano", title: "彩虹(钢琴曲)(原唱：周杰伦)", artist: "纪钧瀚", source: .kw, durationMs: 263_000)
+        let adaptedCover = Track(id: "kw_adapt", title: "彩虹 (网友改编)", artist: "周杰伦&张艺兴", source: .kw, durationMs: 259_000)
+        let piratePlus = Track(id: "kg_plus", title: "+彩虹", artist: "周杰伦+", source: .kg, durationMs: 262_000)
+        let pirateArtistPlus = Track(id: "kg_aplus", title: "彩虹", artist: "周杰伦+", source: .kg, durationMs: 263_000)
+        let coverArtistPrefix = Track(id: "kg_fc", title: "彩虹", artist: "翻唱周杰伦", source: .kg, durationMs: 263_000)
+        let medleyTitle = Track(id: "tx_medley", title: "大笨钟 + 暗号 + 彩虹", artist: "周杰伦", source: .tx, durationMs: 263_000)
+        let concertLive = Track(id: "tx_live", title: "彩虹 (2024嘉年华世界巡回演唱会长沙站)", artist: "周杰伦", source: .tx, durationMs: 263_000)
+        let wrongSinger = Track(id: "kw_wrong", title: "彩虹", artist: "熊晓雯", source: .kw, durationMs: 263_000)
+        let unknownArtist = Track(id: "kw_unknown", title: "彩虹", artist: "未知歌手", source: .kw, durationMs: 263_000)
+
+        XCTAssertFalse(MusicAggregator.isTrackMatch(rainbowOriginal, pianoCover))
+        XCTAssertFalse(MusicAggregator.isTrackMatch(rainbowOriginal, adaptedCover))
+        XCTAssertFalse(MusicAggregator.isTrackMatch(rainbowOriginal, piratePlus))
+        XCTAssertFalse(MusicAggregator.isTrackMatch(rainbowOriginal, pirateArtistPlus))
+        XCTAssertFalse(MusicAggregator.isTrackMatch(rainbowOriginal, coverArtistPrefix))
+        XCTAssertFalse(MusicAggregator.isTrackMatch(rainbowOriginal, medleyTitle))
+        XCTAssertFalse(MusicAggregator.isTrackMatch(rainbowOriginal, concertLive))
+        XCTAssertFalse(MusicAggregator.isTrackMatch(rainbowOriginal, wrongSinger))
+        XCTAssertFalse(MusicAggregator.isTrackMatch(rainbowOriginal, unknownArtist))
+
+        // 明年依然好时节 - 许飞 (226s) vs real-world covers
+        let xufeiOriginal = Track(
+            id: "wy_xufei",
+            title: "明年依然好时节",
+            artist: "许飞",
+            source: .wy,
+            songmid: "55555",
+            durationMs: 226_000
+        )
+        let xufeiGenuine = Track(id: "kw_xufei", title: "明年依然好时节", artist: "许飞", source: .kw, durationMs: 226_000)
+        let vsCover = Track(id: "kw_vs", title: "明年依然好时节 (许飞vs娜飞)", artist: "是沛沛呀", source: .kw, durationMs: 249_000)
+        let xiachuanCover = Track(id: "kw_xc", title: "明年依然好时节", artist: "夏川", source: .kw, durationMs: 164_000)
+
+        XCTAssertTrue(MusicAggregator.isTrackMatch(xufeiOriginal, xufeiGenuine))
+        XCTAssertFalse(MusicAggregator.isTrackMatch(xufeiOriginal, vsCover))
+        XCTAssertFalse(MusicAggregator.isTrackMatch(xufeiOriginal, xiachuanCover))
+    }
+
+    func testAudioHeaderEmbeddedMetadataParsingAndStreamTrackMatchVerdict() {
+        func appendBE32(_ out: inout [UInt8], _ value: UInt32) {
+            out.append(UInt8((value >> 24) & 0xFF))
+            out.append(UInt8((value >> 16) & 0xFF))
+            out.append(UInt8((value >> 8) & 0xFF))
+            out.append(UInt8(value & 0xFF))
+        }
+        func appendLE32(_ out: inout [UInt8], _ value: UInt32) {
+            out.append(UInt8(value & 0xFF))
+            out.append(UInt8((value >> 8) & 0xFF))
+            out.append(UInt8((value >> 16) & 0xFF))
+            out.append(UInt8((value >> 24) & 0xFF))
+        }
+        func makeId3Tag(version: UInt8, frames: [(id: String, encoding: UInt8, payload: [UInt8])]) -> Data {
+            var body: [UInt8] = []
+            for f in frames {
+                body.append(contentsOf: Array(f.id.utf8.prefix(4)))
+                let sz = UInt32(1 + f.payload.count)
+                if version == 4 {
+                    body.append(UInt8((sz >> 21) & 0x7F))
+                    body.append(UInt8((sz >> 14) & 0x7F))
+                    body.append(UInt8((sz >> 7) & 0x7F))
+                    body.append(UInt8(sz & 0x7F))
+                } else {
+                    appendBE32(&body, sz)
+                }
+                body.append(0x00); body.append(0x00) // frame flags
+                body.append(f.encoding)
+                body.append(contentsOf: f.payload)
+            }
+            var tag: [UInt8] = [0x49, 0x44, 0x33, version, 0x00, 0x00]
+            let total = body.count
+            tag.append(UInt8((total >> 21) & 0x7F))
+            tag.append(UInt8((total >> 14) & 0x7F))
+            tag.append(UInt8((total >> 7) & 0x7F))
+            tag.append(UInt8(total & 0x7F))
+            tag.append(contentsOf: body)
+            return Data(tag)
+        }
+
+        // 1. ID3v2.3 UTF-8 TIT2 + TPE1
+        let id3Utf8 = makeId3Tag(version: 3, frames: [
+            ("TIT2", 3, Array("彩虹 (翻唱版)".utf8)),
+            ("TPE1", 3, Array("熊晓雯".utf8))
+        ])
+        let id3Utf8Insp = PlaybackRecoveryPolicy.inspectAudioHeader(id3Utf8, totalBytes: 4_200_000)
+        XCTAssertEqual(id3Utf8Insp.container, .mp3)
+        XCTAssertEqual(id3Utf8Insp.embeddedTitle, "彩虹 (翻唱版)")
+        XCTAssertEqual(id3Utf8Insp.embeddedArtist, "熊晓雯")
+        XCTAssertEqual(
+            PlaybackRecoveryPolicy.evaluateStreamTrackMatch(
+                expectedTitle: "彩虹",
+                expectedArtist: "周杰伦",
+                expectedDurationMs: 263_000,
+                inspection: id3Utf8Insp
+            ),
+            .wrongArtistOrVariant
+        )
+
+        // 2. ID3v2.3 UTF-16 LE BOM (encoding = 1) + ASCII artist alias ("Jay Chou" vs "周杰伦")
+        var utf16LeTitle: [UInt8] = [0xFF, 0xFE]
+        utf16LeTitle.append(contentsOf: Array("彩虹".data(using: .utf16LittleEndian)!))
+        var utf16LeArtist: [UInt8] = [0xFF, 0xFE]
+        utf16LeArtist.append(contentsOf: Array("Jay Chou".data(using: .utf16LittleEndian)!))
+        let id3Utf16 = makeId3Tag(version: 3, frames: [
+            ("TIT2", 1, utf16LeTitle),
+            ("TPE1", 1, utf16LeArtist)
+        ])
+        let id3Utf16Insp = PlaybackRecoveryPolicy.inspectAudioHeader(id3Utf16, totalBytes: 4_200_000)
+        XCTAssertEqual(id3Utf16Insp.embeddedTitle, "彩虹")
+        XCTAssertEqual(id3Utf16Insp.embeddedArtist, "Jay Chou")
+        XCTAssertEqual(
+            PlaybackRecoveryPolicy.evaluateStreamTrackMatch(
+                expectedTitle: "彩虹",
+                expectedArtist: "周杰伦",
+                expectedDurationMs: 263_000,
+                inspection: id3Utf16Insp
+            ),
+            .matchOrUnknown,
+            "ASCII artist alias like Jay Chou must never be false-rejected for CJK artist 周杰伦"
+        )
+
+        // 3. ID3v2.4 syncsafe + UTF-16BE (encoding = 2) + ISO-8859-1 (encoding = 0)
+        let utf16BeArtist = Array("夏川".data(using: .utf16BigEndian)!)
+        let id3v24 = makeId3Tag(version: 4, frames: [
+            ("TIT2", 0, Array("Demo".utf8)),
+            ("TPE1", 2, utf16BeArtist)
+        ])
+        let id3v24Insp = PlaybackRecoveryPolicy.inspectAudioHeader(id3v24, totalBytes: 3_000_000)
+        XCTAssertEqual(id3v24Insp.embeddedTitle, "Demo")
+        XCTAssertEqual(id3v24Insp.embeddedArtist, "夏川")
+
+        // 4. FLAC STREAMINFO + VORBIS_COMMENT (TITLE=明年依然好时节, ARTIST=夏川)
+        var flacBytes = [UInt8](repeating: 0, count: 42)
+        flacBytes[0] = 0x66; flacBytes[1] = 0x4C; flacBytes[2] = 0x61; flacBytes[3] = 0x43
+        flacBytes[4] = 0x00 // STREAMINFO, not last
+        flacBytes[5] = 0x00; flacBytes[6] = 0x00; flacBytes[7] = 0x22
+        let sr = 44_100
+        let totalSamples: Int64 = 44_100 * 164
+        flacBytes[18] = UInt8((sr >> 12) & 0xFF)
+        flacBytes[19] = UInt8((sr >> 4) & 0xFF)
+        flacBytes[20] = UInt8(((sr & 0x0F) << 4) | 0x02)
+        flacBytes[21] = UInt8(0xF0 | Int((totalSamples >> 32) & 0x0F))
+        flacBytes[22] = UInt8((totalSamples >> 24) & 0xFF)
+        flacBytes[23] = UInt8((totalSamples >> 16) & 0xFF)
+        flacBytes[24] = UInt8((totalSamples >> 8) & 0xFF)
+        flacBytes[25] = UInt8(totalSamples & 0xFF)
+
+        var vcPayload: [UInt8] = []
+        let vendor = Array("LXPureTest".utf8)
+        appendLE32(&vcPayload, UInt32(vendor.count))
+        vcPayload.append(contentsOf: vendor)
+        let comments = ["TITLE=明年依然好时节", "ARTIST=夏川"]
+        appendLE32(&vcPayload, UInt32(comments.count))
+        for c in comments {
+            let cb = Array(c.utf8)
+            appendLE32(&vcPayload, UInt32(cb.count))
+            vcPayload.append(contentsOf: cb)
+        }
+        flacBytes.append(0x84) // isLast = true, type = 4 (VORBIS_COMMENT)
+        flacBytes.append(UInt8((vcPayload.count >> 16) & 0xFF))
+        flacBytes.append(UInt8((vcPayload.count >> 8) & 0xFF))
+        flacBytes.append(UInt8(vcPayload.count & 0xFF))
+        flacBytes.append(contentsOf: vcPayload)
+
+        let flacInsp = PlaybackRecoveryPolicy.inspectAudioHeader(Data(flacBytes), totalBytes: 18_000_000)
+        XCTAssertEqual(flacInsp.container, .flac)
+        XCTAssertEqual(flacInsp.durationMs, 164_000)
+        XCTAssertEqual(flacInsp.embeddedTitle, "明年依然好时节")
+        XCTAssertEqual(flacInsp.embeddedArtist, "夏川")
+        XCTAssertEqual(
+            PlaybackRecoveryPolicy.evaluateStreamTrackMatch(
+                expectedTitle: "明年依然好时节",
+                expectedArtist: "许飞",
+                expectedDurationMs: 226_000,
+                inspection: flacInsp
+            ),
+            .wrongArtistOrVariant
+        )
+
+        // 5. MP4 / M4A ftyp + moov -> mvhd (263s) + udta/meta/ilst/(©nam, ©ART)
+        func makeMp4Box(_ type: [UInt8], payload: [UInt8]) -> [UInt8] {
+            var box: [UInt8] = []
+            appendBE32(&box, UInt32(8 + payload.count))
+            box.append(contentsOf: type)
+            box.append(contentsOf: payload)
+            return box
+        }
+        func makeMp4DataAtom(text: String) -> [UInt8] {
+            var payload: [UInt8] = [0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00] // UTF-8 type = 1
+            payload.append(contentsOf: Array(text.utf8))
+            return makeMp4Box([0x64, 0x61, 0x74, 0x61], payload: payload)
+        }
+        var mvhdPayload = [UInt8](repeating: 0, count: 20)
+        mvhdPayload[0] = 0 // version 0
+        let ts: UInt32 = 1_000
+        let dur: UInt32 = 263_000
+        mvhdPayload[12] = UInt8((ts >> 24) & 0xFF); mvhdPayload[13] = UInt8((ts >> 16) & 0xFF)
+        mvhdPayload[14] = UInt8((ts >> 8) & 0xFF); mvhdPayload[15] = UInt8(ts & 0xFF)
+        mvhdPayload[16] = UInt8((dur >> 24) & 0xFF); mvhdPayload[17] = UInt8((dur >> 16) & 0xFF)
+        mvhdPayload[18] = UInt8((dur >> 8) & 0xFF); mvhdPayload[19] = UInt8(dur & 0xFF)
+        let mvhdBox = makeMp4Box([0x6D, 0x76, 0x68, 0x64], payload: mvhdPayload)
+        let namBox = makeMp4Box([0xA9, 0x6E, 0x61, 0x6D], payload: makeMp4DataAtom(text: "彩虹"))
+        let artBox = makeMp4Box([0xA9, 0x41, 0x52, 0x54], payload: makeMp4DataAtom(text: "周杰伦"))
+        let ilstBox = makeMp4Box([0x69, 0x6C, 0x73, 0x74], payload: namBox + artBox)
+        let metaBox = makeMp4Box([0x6D, 0x65, 0x74, 0x61], payload: [0x00, 0x00, 0x00, 0x00] + ilstBox)
+        let udtaBox = makeMp4Box([0x75, 0x64, 0x74, 0x61], payload: metaBox)
+        let moovBox = makeMp4Box([0x6D, 0x6F, 0x6F, 0x76], payload: mvhdBox + udtaBox)
+        let ftypBox = makeMp4Box([0x66, 0x74, 0x79, 0x70], payload: [0x4D, 0x34, 0x41, 0x20, 0x00, 0x00, 0x00, 0x00])
+
+        let mp4Insp = PlaybackRecoveryPolicy.inspectAudioHeader(Data(ftypBox + moovBox), totalBytes: 8_400_000)
+        XCTAssertEqual(mp4Insp.container, .mp4)
+        XCTAssertEqual(mp4Insp.durationMs, 263_000)
+        XCTAssertEqual(mp4Insp.embeddedTitle, "彩虹")
+        XCTAssertEqual(mp4Insp.embeddedArtist, "周杰伦")
+        XCTAssertEqual(
+            PlaybackRecoveryPolicy.evaluateStreamTrackMatch(
+                expectedTitle: "彩虹",
+                expectedArtist: "周杰伦",
+                expectedDurationMs: 263_000,
+                inspection: mp4Insp
+            ),
+            .matchOrUnknown
+        )
+
+        // 6. Severe duration mismatch without ID3 (263s expected vs 170s stream) -> .severeDurationMismatch
+        let durationMismatchInsp = AudioHeaderInspection(
+            container: .flac,
+            durationMs: 170_000,
+            bitrateKbps: 900,
+            sampleRateHz: 44_100,
+            audioDataOffsetBytes: 0
+        )
+        XCTAssertEqual(
+            PlaybackRecoveryPolicy.evaluateStreamTrackMatch(
+                expectedTitle: "彩虹",
+                expectedArtist: "周杰伦",
+                expectedDurationMs: 263_000,
+                inspection: durationMismatchInsp
+            ),
+            .severeDurationMismatch
+        )
+
+        // Unrelated CJK title in ID3 -> .wrongArtistOrVariant
+        let wrongSongInsp = AudioHeaderInspection(
+            container: .mp3,
+            durationMs: 263_000,
+            bitrateKbps: 320,
+            sampleRateHz: 44_100,
+            audioDataOffsetBytes: 0,
+            embeddedTitle: "稻香",
+            embeddedArtist: "周杰伦"
+        )
+        XCTAssertEqual(
+            PlaybackRecoveryPolicy.evaluateStreamTrackMatch(
+                expectedTitle: "彩虹",
+                expectedArtist: "周杰伦",
+                expectedDurationMs: 263_000,
+                inspection: wrongSongInsp
+            ),
+            .wrongArtistOrVariant
+        )
+
+        // 7. Authentic "Artist - Title" / "Album - Title" ID3 titles & reordered CJK+ASCII artist aliases must NOT false-reject
+        let artistDashTitleInsp = AudioHeaderInspection(
+            container: .mp3,
+            durationMs: 263_000,
+            bitrateKbps: 320,
+            sampleRateHz: 44_100,
+            audioDataOffsetBytes: 0,
+            embeddedTitle: "周杰伦 - 彩虹",
+            embeddedArtist: "Jay Chou (周杰伦)"
+        )
+        XCTAssertEqual(
+            PlaybackRecoveryPolicy.evaluateStreamTrackMatch(
+                expectedTitle: "彩虹",
+                expectedArtist: "周杰伦 (Jay Chou)",
+                expectedDurationMs: 263_000,
+                inspection: artistDashTitleInsp
+            ),
+            .matchOrUnknown
+        )
+
+        let albumDashTitleInsp = AudioHeaderInspection(
+            container: .mp3,
+            durationMs: 263_000,
+            bitrateKbps: 320,
+            sampleRateHz: 44_100,
+            audioDataOffsetBytes: 0,
+            embeddedTitle: "我很忙 - 彩虹",
+            embeddedArtist: "周杰伦"
+        )
+        XCTAssertEqual(
+            PlaybackRecoveryPolicy.evaluateStreamTrackMatch(
+                expectedTitle: "彩虹",
+                expectedArtist: "周杰伦",
+                expectedDurationMs: 263_000,
+                inspection: albumDashTitleInsp
+            ),
+            .matchOrUnknown
+        )
+
+        // 8. Unofficial artist markers in embedded TPE1 (e.g. "周杰伦 / 翻唱", "周杰伦 / cover", "Jay Chou (cover)") must be rejected
+        for rogueArtist in ["周杰伦 / 翻唱", "周杰伦 / cover", "Jay Chou (cover)"] {
+            let rogueInsp = AudioHeaderInspection(
+                container: .mp3,
+                durationMs: 263_000,
+                bitrateKbps: 320,
+                sampleRateHz: 44_100,
+                audioDataOffsetBytes: 0,
+                embeddedTitle: "彩虹",
+                embeddedArtist: rogueArtist
+            )
+            XCTAssertEqual(
+                PlaybackRecoveryPolicy.evaluateStreamTrackMatch(
+                    expectedTitle: "彩虹",
+                    expectedArtist: "周杰伦",
+                    expectedDurationMs: 263_000,
+                    inspection: rogueInsp
+                ),
+                .wrongArtistOrVariant,
+                "Expected unofficial embedded artist \(rogueArtist) to be rejected"
+            )
+        }
+
+        // 9. MP4 mvhd v0/v1 unknown-duration sentinels & extreme v1 overflow fuzz must NEVER trap or emit bogus duration
+        func appendBE64(_ out: inout [UInt8], _ value: UInt64) {
+            appendBE32(&out, UInt32((value >> 32) & 0xFFFF_FFFF))
+            appendBE32(&out, UInt32(value & 0xFFFF_FFFF))
+        }
+        // v0 unknown duration sentinel (UInt32.max)
+        var mvhdV0Unknown = [UInt8](repeating: 0, count: 20)
+        mvhdV0Unknown[0] = 0
+        mvhdV0Unknown[15] = 1 // timescale = 1
+        mvhdV0Unknown[16] = 0xFF; mvhdV0Unknown[17] = 0xFF; mvhdV0Unknown[18] = 0xFF; mvhdV0Unknown[19] = 0xFF
+        let mp4V0Sentinel = ftypBox + makeMp4Box([0x6D, 0x6F, 0x6F, 0x76], payload: makeMp4Box([0x6D, 0x76, 0x68, 0x64], payload: mvhdV0Unknown))
+        let mp4V0SentinelInsp = PlaybackRecoveryPolicy.inspectAudioHeader(Data(mp4V0Sentinel), totalBytes: 8_000_000)
+        XCTAssertEqual(mp4V0SentinelInsp.container, .mp4)
+        XCTAssertNil(mp4V0SentinelInsp.durationMs)
+
+        // v1 unknown duration sentinel (UInt64.max) and extreme overflow (UInt64.max / 1_000 with timescale = 1 -> > Int64.max)
+        for v1Dur in [UInt64.max, UInt64.max / 1_000, UInt64(Int64.max)] {
+            var mvhdV1 = [UInt8](repeating: 0, count: 20)
+            mvhdV1[0] = 1 // version 1
+            appendBE32(&mvhdV1, 1) // timescale = 1 at offset 20
+            appendBE64(&mvhdV1, v1Dur) // duration at offset 24
+            let mp4V1 = ftypBox + makeMp4Box([0x6D, 0x6F, 0x6F, 0x76], payload: makeMp4Box([0x6D, 0x76, 0x68, 0x64], payload: mvhdV1))
+            let mp4V1Insp = PlaybackRecoveryPolicy.inspectAudioHeader(Data(mp4V1), totalBytes: 8_000_000)
+            XCTAssertEqual(mp4V1Insp.container, .mp4)
+            XCTAssertNil(mp4V1Insp.durationMs, "mvhd v1 duration \(v1Dur) with timescale=1 must safely yield nil without Int64 overflow trap")
+        }
+
+        // Valid mvhd v1 duration (timescale = 1_000_000, dur = 263_000_000 -> 263,000ms)
+        var mvhdV1Valid = [UInt8](repeating: 0, count: 20)
+        mvhdV1Valid[0] = 1
+        appendBE32(&mvhdV1Valid, 1_000_000)
+        appendBE64(&mvhdV1Valid, 263_000_000)
+        let mp4V1Valid = ftypBox + makeMp4Box([0x6D, 0x6F, 0x6F, 0x76], payload: makeMp4Box([0x6D, 0x76, 0x68, 0x64], payload: mvhdV1Valid))
+        let mp4V1ValidInsp = PlaybackRecoveryPolicy.inspectAudioHeader(Data(mp4V1Valid), totalBytes: 8_400_000)
+        XCTAssertEqual(mp4V1ValidInsp.container, .mp4)
+        XCTAssertEqual(mp4V1ValidInsp.durationMs, 263_000)
+    }
+
+    func testTrackShareFormatterOfficialUrlsShareTextAndLyricExcerpt() {
+        let wyTrack = Track(id: "wy_186016", title: "晴天", artist: "周杰伦", album: "叶惠美", source: .wy, songmid: "186016")
+        let txTrack = Track(id: "tx_0039", title: "晴天", artist: "周杰伦", source: .tx, songmid: "0039MnYb0qxYhV")
+        let kwTrack = Track(id: "kw_1122", title: "晴天", artist: "周杰伦", source: .kw, songmid: "112233")
+        let sodaTrack = Track(id: "soda_7788", title: "晴天", artist: "周杰伦", source: .soda, songmid: "778899")
+        let kgTrack = Track(id: "kg_abc", title: "晴天", artist: "周杰伦", source: .kg, songmid: "abc")
+        let mgTrack = Track(id: "mg_abc", title: "晴天", artist: "周杰伦", source: .mg, songmid: "abc")
+        let localTrack = Track(id: "local_1", title: "本地Demo", artist: "独立音乐人", source: .local, songmid: "123", localUri: "file:///a.mp3")
+        let blankMidTrack = Track(id: "wy_blank", title: "空白ID", artist: "歌手", source: .wy, songmid: "   ")
+
+        XCTAssertEqual(TrackShareFormatter.buildOfficialTrackUrl(for: wyTrack), "https://music.163.com/#/song?id=186016")
+        XCTAssertEqual(TrackShareFormatter.buildOfficialTrackUrl(for: txTrack), "https://y.qq.com/n/ryqq/songDetail/0039MnYb0qxYhV")
+        XCTAssertEqual(TrackShareFormatter.buildOfficialTrackUrl(for: kwTrack), "https://www.kuwo.cn/play_detail/112233")
+        XCTAssertEqual(TrackShareFormatter.buildOfficialTrackUrl(for: sodaTrack), "https://music.douyin.com/qishui/share/track?track_id=778899")
+        XCTAssertNil(TrackShareFormatter.buildOfficialTrackUrl(for: kgTrack))
+        XCTAssertNil(TrackShareFormatter.buildOfficialTrackUrl(for: mgTrack))
+        XCTAssertNil(TrackShareFormatter.buildOfficialTrackUrl(for: localTrack))
+        XCTAssertNil(TrackShareFormatter.buildOfficialTrackUrl(for: blankMidTrack))
+
+        let lyrics = ParsedLyrics(lines: [
+            LyricLine(timeMs: 1_000, text: "故事的小黄花", lineIndex: 0),
+            LyricLine(timeMs: 5_000, text: "从出生那年就飘着", lineIndex: 1),
+            LyricLine(timeMs: 9_000, text: "童年的荡秋千", lineIndex: 2),
+            LyricLine(timeMs: 13_000, text: "随记忆一直晃到现在", lineIndex: 3),
+            LyricLine(timeMs: 17_000, text: "吹着前奏望着天空", lineIndex: 4)
+        ])
+        XCTAssertEqual(
+            TrackShareFormatter.extractLyricExcerpt(from: lyrics, activeIndex: -1),
+            ["故事的小黄花", "从出生那年就飘着", "童年的荡秋千"]
+        )
+        XCTAssertEqual(
+            TrackShareFormatter.extractLyricExcerpt(from: lyrics, activeIndex: 2),
+            ["从出生那年就飘着", "童年的荡秋千", "随记忆一直晃到现在"]
+        )
+        XCTAssertEqual(
+            TrackShareFormatter.extractLyricExcerpt(from: lyrics, activeIndex: 4),
+            ["童年的荡秋千", "随记忆一直晃到现在", "吹着前奏望着天空"]
+        )
+        XCTAssertTrue(TrackShareFormatter.extractLyricExcerpt(from: ParsedLyrics(), activeIndex: 0).isEmpty)
+        let instrumental = ParsedLyrics(lines: [LyricLine(timeMs: 0, text: "纯音乐，请欣赏", lineIndex: 0)])
+        XCTAssertTrue(TrackShareFormatter.extractLyricExcerpt(from: instrumental, activeIndex: 0).isEmpty)
+
+        let textWithLyric = TrackShareFormatter.buildShareText(for: wyTrack, lyricExcerpt: "故事的小黄花")
+        XCTAssertTrue(textWithLyric.contains("《晴天》- 周杰伦"))
+        XCTAssertTrue(textWithLyric.contains("「故事的小黄花」"))
+        XCTAssertTrue(textWithLyric.contains("https://music.163.com/#/song?id=186016"))
+        XCTAssertTrue(textWithLyric.contains("https://github.com/4everwrf/lx-pure/releases"))
+
+        let localText = TrackShareFormatter.buildShareText(for: localTrack, lyricExcerpt: nil)
+        XCTAssertTrue(localText.contains("《本地Demo》- 独立音乐人"))
+        XCTAssertFalse(localText.contains("music.163.com"))
+        XCTAssertTrue(localText.contains("https://github.com/4everwrf/lx-pure/releases"))
+    }
+
+    func testScriptHttpMetadataGuardExtractsAndValidatesSwappedStandardAndOfficialApis() throws {
+        func parseJson(_ json: String) throws -> Any {
+            try JSONSerialization.jsonObject(with: Data(json.utf8), options: [])
+        }
+
+        // 1. yaohud swapped-key wrong singer ("彩虹" / "熊晓雯") -> REJECTED for ("彩虹", "周杰伦")
+        let yaohudCoverJson = try parseJson("""
+        {"code":200,"data":{"name":"彩虹","songname":"熊晓雯","url":"https://m701.music.126.net/abc/123.mp3?auth=1"}}
+        """)
+        let yaohudCoverHints = LxJsRuntime.extractUrlMetadataHints(from: yaohudCoverJson)
+        XCTAssertEqual(yaohudCoverHints.count, 1)
+        XCTAssertEqual(yaohudCoverHints[0].url, "https://m701.music.126.net/abc/123.mp3?auth=1")
+        XCTAssertNil(yaohudCoverHints[0].title)
+        XCTAssertNil(yaohudCoverHints[0].artist)
+        XCTAssertEqual(yaohudCoverHints[0].swappedPair?.0, "彩虹")
+        XCTAssertEqual(yaohudCoverHints[0].swappedPair?.1, "熊晓雯")
+        XCTAssertFalse(
+            LxJsRuntime.isScriptHttpMetadataCompatible(
+                expectedTitle: "彩虹",
+                expectedArtist: "周杰伦",
+                hint: yaohudCoverHints[0]
+            )
+        )
+
+        // 2. yaohud swapped-key wrong singer ("明年依然好时节" / "夏川") -> REJECTED for ("明年依然好时节", "许飞")
+        let yaohudXiachuanJson = try parseJson("""
+        {"code":200,"data":{"name":"明年依然好时节","songname":"夏川","url":"https://cdn.example.com/a.mp3"}}
+        """)
+        let xiachuanHints = LxJsRuntime.extractUrlMetadataHints(from: yaohudXiachuanJson)
+        XCTAssertEqual(xiachuanHints.count, 1)
+        XCTAssertFalse(
+            LxJsRuntime.isScriptHttpMetadataCompatible(
+                expectedTitle: "明年依然好时节",
+                expectedArtist: "许飞",
+                hint: xiachuanHints[0]
+            )
+        )
+
+        // 3. yaohud authentic ("彩虹" / "周杰伦") & reversed authentic ("周杰伦" / "彩虹") -> COMPATIBLE
+        let yaohudAuthJson = try parseJson("""
+        {"code":200,"data":{"name":"彩虹","songname":"周杰伦","url":"https://m701.music.126.net/ok/123.mp3"}}
+        """)
+        let yaohudAuthHints = LxJsRuntime.extractUrlMetadataHints(from: yaohudAuthJson)
+        XCTAssertEqual(yaohudAuthHints.count, 1)
+        XCTAssertTrue(
+            LxJsRuntime.isScriptHttpMetadataCompatible(
+                expectedTitle: "彩虹",
+                expectedArtist: "周杰伦",
+                hint: yaohudAuthHints[0]
+            )
+        )
+
+        let yaohudRevAuthJson = try parseJson("""
+        {"data":{"name":"周杰伦","songname":"彩虹","url":"https://cdn.example.com/rev/123.mp3"}}
+        """)
+        let yaohudRevHints = LxJsRuntime.extractUrlMetadataHints(from: yaohudRevAuthJson)
+        XCTAssertEqual(yaohudRevHints.count, 1)
+        XCTAssertTrue(
+            LxJsRuntime.isScriptHttpMetadataCompatible(
+                expectedTitle: "彩虹",
+                expectedArtist: "周杰伦",
+                hint: yaohudRevHints[0]
+            )
+        )
+
+        // 4. Duplicate name == songname without explicit singer -> treated as duplicate title, NOT swappedPair
+        let dupTitleJson = try parseJson("""
+        {"data":{"name":"彩虹","songname":"彩虹","url":"https://cdn.example.com/dup/123.mp3"}}
+        """)
+        let dupHints = LxJsRuntime.extractUrlMetadataHints(from: dupTitleJson)
+        XCTAssertEqual(dupHints.count, 1)
+        XCTAssertNil(dupHints[0].swappedPair)
+        XCTAssertEqual(dupHints[0].title, "彩虹")
+        XCTAssertNil(dupHints[0].artist)
+        XCTAssertTrue(
+            LxJsRuntime.isScriptHttpMetadataCompatible(
+                expectedTitle: "彩虹",
+                expectedArtist: "周杰伦",
+                hint: dupHints[0]
+            )
+        )
+
+        // 5. Standard APIs: explicit singer, nested ar array, sibling parent metadata + child data.url, ASCII alias
+        let stdWrongJson = try parseJson("""
+        {"data":{"title":"彩虹","singer":"熊晓雯","url":"https://cdn.example.com/std/1.mp3"}}
+        """)
+        let stdWrongHints = LxJsRuntime.extractUrlMetadataHints(from: stdWrongJson)
+        XCTAssertEqual(stdWrongHints.count, 1)
+        XCTAssertFalse(
+            LxJsRuntime.isScriptHttpMetadataCompatible(expectedTitle: "彩虹", expectedArtist: "周杰伦", hint: stdWrongHints[0])
+        )
+        XCTAssertTrue(
+            LxJsRuntime.isScriptHttpMetadataCompatible(expectedTitle: "彩虹", expectedArtist: "熊晓雯", hint: stdWrongHints[0])
+        )
+
+        let nestedArJson = try parseJson("""
+        {"data":{"title":"彩虹","ar":[{"name":"梁静茹"}],"play_url":"https://cdn.example.com/ar/2.mp3"}}
+        """)
+        let nestedArHints = LxJsRuntime.extractUrlMetadataHints(from: nestedArJson)
+        XCTAssertEqual(nestedArHints.count, 1)
+        XCTAssertEqual(nestedArHints[0].artist, "梁静茹")
+        XCTAssertFalse(
+            LxJsRuntime.isScriptHttpMetadataCompatible(expectedTitle: "彩虹", expectedArtist: "周杰伦", hint: nestedArHints[0])
+        )
+
+        let asciiAliasJson = try parseJson("""
+        {"data":{"title":"彩虹","artist":"Jay Chou","music_url":"https://cdn.example.com/ascii/3.mp3"}}
+        """)
+        let asciiAliasHints = LxJsRuntime.extractUrlMetadataHints(from: asciiAliasJson)
+        XCTAssertEqual(asciiAliasHints.count, 1)
+        XCTAssertTrue(
+            LxJsRuntime.isScriptHttpMetadataCompatible(expectedTitle: "彩虹", expectedArtist: "周杰伦", hint: asciiAliasHints[0])
+        )
+
+        let siblingJson = try parseJson("""
+        {"code":200,"title":"彩虹","singer":"熊晓雯","data":{"url":"https://cdn.example.com/sib/4.mp3"}}
+        """)
+        let siblingHints = LxJsRuntime.extractUrlMetadataHints(from: siblingJson)
+        XCTAssertEqual(siblingHints.count, 1)
+        XCTAssertEqual(siblingHints[0].title, "彩虹")
+        XCTAssertEqual(siblingHints[0].artist, "熊晓雯")
+        XCTAssertFalse(
+            LxJsRuntime.isScriptHttpMetadataCompatible(expectedTitle: "彩虹", expectedArtist: "周杰伦", hint: siblingHints[0])
+        )
+
+        // Wrapper generic "name" alone (nested object, flat data string, quality-tier array, route item) must yield ZERO hints
+        let wrapperNameJson = try parseJson("""
+        {"code":200,"name":"酷我聚合接口","data":{"url":"https://cdn.example.com/wrap/5.mp3","br":320000}}
+        """)
+        XCTAssertTrue(LxJsRuntime.extractUrlMetadataHints(from: wrapperNameJson).isEmpty)
+
+        let flatWrapperNameJson = try parseJson("""
+        {"code":200,"name":"解析成功","data":"https://cdn.example.com/wrap/flat.mp3"}
+        """)
+        XCTAssertTrue(LxJsRuntime.extractUrlMetadataHints(from: flatWrapperNameJson).isEmpty)
+
+        let qualityTierArrayJson = try parseJson("""
+        {"code":200,"name":"解析成功","data":[{"name":"无损音质","br":999000,"url":"https://cdn.example.com/wrap/flac.flac"},{"name":"备用线路","url":"https://cdn.example.com/wrap/backup.mp3"}]}
+        """)
+        XCTAssertTrue(LxJsRuntime.extractUrlMetadataHints(from: qualityTierArrayJson).isEmpty)
+
+        // Sibling partial merge: parent provides artist, child data provides title + url
+        let partialSiblingJson = try parseJson("""
+        {"code":200,"singer":"熊晓雯","data":{"title":"彩虹","url":"https://cdn.example.com/sib/merged.mp3"}}
+        """)
+        let partialSiblingHints = LxJsRuntime.extractUrlMetadataHints(from: partialSiblingJson)
+        XCTAssertEqual(partialSiblingHints.count, 1)
+        XCTAssertEqual(partialSiblingHints[0].title, "彩虹")
+        XCTAssertEqual(partialSiblingHints[0].artist, "熊晓雯")
+        XCTAssertFalse(
+            LxJsRuntime.isScriptHttpMetadataCompatible(expectedTitle: "彩虹", expectedArtist: "周杰伦", hint: partialSiblingHints[0])
+        )
+
+        // When explicit singer is present alongside both "name" and "songname", prefer "songname" over generic "name"
+        let explicitSingerSongnameJson = try parseJson("""
+        {"data":{"name":"线路一","songname":"彩虹","singer":"周杰伦","url":"https://cdn.example.com/ok/song.mp3"}}
+        """)
+        let explicitSingerSongnameHints = LxJsRuntime.extractUrlMetadataHints(from: explicitSingerSongnameJson)
+        XCTAssertEqual(explicitSingerSongnameHints.count, 1)
+        XCTAssertEqual(explicitSingerSongnameHints[0].title, "彩虹")
+        XCTAssertEqual(explicitSingerSongnameHints[0].artist, "周杰伦")
+        XCTAssertTrue(
+            LxJsRuntime.isScriptHttpMetadataCompatible(expectedTitle: "彩虹", expectedArtist: "周杰伦", hint: explicitSingerSongnameHints[0])
+        )
+
+        // 6. Official ID-only API (QQ vkey / NetEase song/url/v1) -> empty hints (zero false positives)
+        let officialIdOnlyJson = try parseJson("""
+        {"code":200,"data":[{"id":185809,"url":"https://m701.music.126.net/official/185809.mp3","br":320000,"size":10485760}]}
+        """)
+        XCTAssertTrue(LxJsRuntime.extractUrlMetadataHints(from: officialIdOnlyJson).isEmpty)
+
+        // 7. URL equivalence matching:
+        // - HTTP/HTTPS scheme + host case + identical path/query matches even on query-dispatched proxy URLs
+        XCTAssertTrue(
+            LxJsRuntime.urlsReferToSameResource(
+                "http://API.EXAMPLE.COM/play.php?id=101",
+                "https://api.example.com/play.php?id=101"
+            )
+        )
+        XCTAssertTrue(
+            LxJsRuntime.urlsReferToSameResource(
+                "http://cdn.example.com/?id=42",
+                "https://cdn.example.com/?id=42"
+            )
+        )
+        // - Query-dispatched proxy URLs with different query IDs NEVER collide
+        XCTAssertFalse(
+            LxJsRuntime.urlsReferToSameResource(
+                "https://api.example.com/play.php?id=101",
+                "https://api.example.com/play.php?id=202"
+            )
+        )
+        XCTAssertFalse(
+            LxJsRuntime.urlsReferToSameResource(
+                "https://cdn.example.com/?id=1",
+                "https://cdn.example.com/?id=2"
+            )
+        )
+        // - Static audio extension CDN URLs ignore auth/token query differences when no resource-id params conflict
+        XCTAssertTrue(
+            LxJsRuntime.urlsReferToSameResource(
+                "http://m701.music.126.net/abc/123.mp3?auth=1",
+                "https://M701.MUSIC.126.NET/abc/123.mp3?token=2"
+            )
+        )
+        // - Static audio URLs WITH conflicting resource-id query params or explicit port mismatch NEVER collide
+        XCTAssertFalse(
+            LxJsRuntime.urlsReferToSameResource(
+                "https://cdn.example.com/proxy/audio.mp3?id=101&auth=1",
+                "https://cdn.example.com/proxy/audio.mp3?id=202&auth=2"
+            )
+        )
+        XCTAssertFalse(
+            LxJsRuntime.urlsReferToSameResource(
+                "http://cdn.example.com:8080/abc/123.mp3",
+                "https://cdn.example.com/abc/123.mp3"
+            )
+        )
+        XCTAssertFalse(
+            LxJsRuntime.urlsReferToSameResource(
+                "https://cdn.example.com/song-1.mp3",
+                "https://cdn.example.com/song-2.mp3"
+            )
+        )
+
+        // 8. Multi-item query-dispatched & shared-path arrays: exact match wins and never false-rejects authentic sibling
+        let queryDispatchedArrayJson = try parseJson("""
+        {"data":[
+          {"name":"彩虹","songname":"熊晓雯","url":"https://api.example.com/play.php?id=101"},
+          {"name":"彩虹","songname":"周杰伦","url":"https://api.example.com/play.php?id=202"}
+        ]}
+        """)
+        let queryDispatchedHints = LxJsRuntime.extractUrlMetadataHints(from: queryDispatchedArrayJson)
+        XCTAssertEqual(queryDispatchedHints.count, 2)
+        XCTAssertFalse(
+            LxJsRuntime.hasIncompatibleMetadataHint(
+                for: "https://api.example.com/play.php?id=202",
+                expectedTitle: "彩虹",
+                expectedArtist: "周杰伦",
+                hints: queryDispatchedHints
+            )
+        )
+        XCTAssertTrue(
+            LxJsRuntime.hasIncompatibleMetadataHint(
+                for: "https://api.example.com/play.php?id=101",
+                expectedTitle: "彩虹",
+                expectedArtist: "周杰伦",
+                hints: queryDispatchedHints
+            )
+        )
+
+        // Exact normalized match takes priority over query-stripped fallback when two hints share a .mp3 path
+        let sharedMp3PathJson = try parseJson("""
+        {"data":[
+          {"name":"彩虹","songname":"熊晓雯","url":"https://cdn.example.com/track/stream.mp3?auth=wrong"},
+          {"name":"彩虹","songname":"周杰伦","url":"https://cdn.example.com/track/stream.mp3?auth=right"}
+        ]}
+        """)
+        let sharedMp3Hints = LxJsRuntime.extractUrlMetadataHints(from: sharedMp3PathJson)
+        XCTAssertFalse(
+            LxJsRuntime.hasIncompatibleMetadataHint(
+                for: "https://cdn.example.com/track/stream.mp3?auth=right",
+                expectedTitle: "彩虹",
+                expectedArtist: "周杰伦",
+                hints: sharedMp3Hints
+            )
+        )
+        XCTAssertTrue(
+            LxJsRuntime.hasIncompatibleMetadataHint(
+                for: "https://cdn.example.com/track/stream.mp3?auth=wrong",
+                expectedTitle: "彩虹",
+                expectedArtist: "周杰伦",
+                hints: sharedMp3Hints
+            )
+        )
+
+        // Distinct .mp3 paths still fall back to query-stripped matching when auth token changes
+        let multiArrayJson = try parseJson("""
+        {"data":[
+          {"name":"彩虹","songname":"熊晓雯","url":"https://cdn.example.com/track/wrong.mp3?auth=1"},
+          {"name":"彩虹","songname":"周杰伦","url":"https://cdn.example.com/track/right.mp3?auth=1"}
+        ]}
+        """)
+        let multiHints = LxJsRuntime.extractUrlMetadataHints(from: multiArrayJson)
+        XCTAssertEqual(multiHints.count, 2)
+        XCTAssertFalse(
+            LxJsRuntime.hasIncompatibleMetadataHint(
+                for: "https://cdn.example.com/track/right.mp3?sig=9",
+                expectedTitle: "彩虹",
+                expectedArtist: "周杰伦",
+                hints: multiHints
+            )
+        )
+        XCTAssertTrue(
+            LxJsRuntime.hasIncompatibleMetadataHint(
+                for: "https://cdn.example.com/track/wrong.mp3?sig=9",
+                expectedTitle: "彩虹",
+                expectedArtist: "周杰伦",
+                hints: multiHints
+            )
+        )
+    }
+
+    func testRound2DeterministicMissBudgetDurationAndKuwoBaseTitle() {
+        // 1. Deterministic track miss recognizes script metadata mismatch errors
+        XCTAssertTrue(UserApiManager.isDeterministicTrackMiss("音源返回曲目与歌手不匹配"))
+        XCTAssertTrue(UserApiManager.isDeterministicTrackMiss("歌手不匹配"))
+        XCTAssertTrue(UserApiManager.isDeterministicTrackMiss("曲目不匹配"))
+
+        // 2. Reserved cross-platform fallback budget constants
+        XCTAssertEqual(UserApiManager.resolveTotalBudgetSec, 22.0, accuracy: 0.001)
+        XCTAssertEqual(UserApiManager.crossPlatformReserveSec, 10.0, accuracy: 0.001)
+
+        // 3. Kuwo OST hyphenated subtitle base title extraction (preserves leading "《")
+        XCTAssertEqual(MusicAggregator.extractBaseTitle("彩虹-《命运呼叫转移》电影主题曲"), "彩虹")
+        XCTAssertEqual(MusicAggregator.extractBaseTitle("彩虹—《命运呼叫转移》"), "彩虹")
+        XCTAssertEqual(MusicAggregator.extractBaseTitle("彩虹–《命运呼叫转移》"), "彩虹")
+        XCTAssertEqual(MusicAggregator.extractBaseTitle("彩虹《命运呼叫转移》主题曲"), "彩虹")
+        XCTAssertEqual(MusicAggregator.extractBaseTitle("《海阔天空》"), "《海阔天空》")
+
+        let kwOstTrack = Track(
+            id: "kw_ost_1",
+            title: "彩虹-《命运呼叫转移》电影主题曲",
+            artist: "周杰伦",
+            source: .kw,
+            songmid: "112233",
+            durationMs: 263_000
+        )
+        let wyCleanTrack = Track(
+            id: "wy_clean_1",
+            title: "彩虹",
+            artist: "周杰伦",
+            source: .wy,
+            songmid: "185809",
+            durationMs: 263_000
+        )
+        XCTAssertTrue(MusicAggregator.isTrackMatch(kwOstTrack, wyCleanTrack))
+        XCTAssertTrue(MusicAggregator.isTrackMatch(wyCleanTrack, kwOstTrack))
+
+        // 4. Tightened Layer B duration mismatch threshold: max(18s, 14%)
+        // 303s vs 263s (40s diff > 36.82s) -> .severeDurationMismatch
+        let cover303s = AudioHeaderInspection(container: .mp3, durationMs: 303_000)
+        XCTAssertEqual(
+            PlaybackRecoveryPolicy.evaluateStreamTrackMatch(
+                expectedTitle: "彩虹",
+                expectedArtist: "周杰伦",
+                expectedDurationMs: 263_000,
+                inspection: cover303s
+            ),
+            .severeDurationMismatch
+        )
+        // 275s vs 263s (12s diff <= 36.82s) -> .matchOrUnknown
+        let mastering275s = AudioHeaderInspection(container: .mp3, durationMs: 275_000)
+        XCTAssertEqual(
+            PlaybackRecoveryPolicy.evaluateStreamTrackMatch(
+                expectedTitle: "彩虹",
+                expectedArtist: "周杰伦",
+                expectedDurationMs: 263_000,
+                inspection: mastering275s
+            ),
+            .matchOrUnknown
+        )
+        // 140s vs 120s (20s diff > 18s floor) -> .severeDurationMismatch; 135s vs 120s (15s <= 18s) -> .matchOrUnknown
+        XCTAssertEqual(
+            PlaybackRecoveryPolicy.evaluateStreamTrackMatch(
+                expectedTitle: "短歌测试",
+                expectedArtist: "歌手A",
+                expectedDurationMs: 120_000,
+                inspection: AudioHeaderInspection(container: .flac, durationMs: 140_000)
+            ),
+            .severeDurationMismatch
+        )
+        XCTAssertEqual(
+            PlaybackRecoveryPolicy.evaluateStreamTrackMatch(
+                expectedTitle: "短歌测试",
+                expectedArtist: "歌手A",
+                expectedDurationMs: 120_000,
+                inspection: AudioHeaderInspection(container: .flac, durationMs: 135_000)
+            ),
+            .matchOrUnknown
+        )
+    }
+
+    func testTrackShareManualLyricSelectionHelpers() {
+        let lyrics = ParsedLyrics(lines: [
+            LyricLine(timeMs: 0, text: "   ", lineIndex: 0),
+            LyricLine(timeMs: 1_000, text: "纯音乐，请欣赏", lineIndex: 1),
+            LyricLine(timeMs: 2_000, text: "故事的小黄花", lineIndex: 2),
+            LyricLine(timeMs: 5_000, text: "从出生那年就飘着", lineIndex: 3),
+            LyricLine(timeMs: 9_000, text: "童年的荡秋千", lineIndex: 4),
+            LyricLine(timeMs: 13_000, text: "随记忆一直晃到现在", lineIndex: 5),
+            LyricLine(timeMs: 17_000, text: "吹着前奏望着天空", lineIndex: 6)
+        ])
+
+        // 1. extractSelectableLyricLines filters blanks & instrumental placeholders while keeping original indices
+        let selectable = TrackShareFormatter.extractSelectableLyricLines(from: lyrics)
+        XCTAssertEqual(selectable.map(\.index), [2, 3, 4, 5, 6])
+        XCTAssertEqual(selectable.first?.text, "故事的小黄花")
+        XCTAssertEqual(selectable.last?.text, "吹着前奏望着天空")
+        XCTAssertTrue(TrackShareFormatter.extractSelectableLyricLines(from: ParsedLyrics()).isEmpty)
+
+        // 2. defaultSelectedLyricIndices matches extractLyricExcerpt centering
+        let defaultCentered = TrackShareFormatter.defaultSelectedLyricIndices(from: lyrics, activeIndex: 4)
+        XCTAssertEqual(defaultCentered, Set([3, 4, 5]))
+        XCTAssertEqual(
+            TrackShareFormatter.resolveSelectedLyricLines(from: selectable, selectedIndices: defaultCentered),
+            TrackShareFormatter.extractLyricExcerpt(from: lyrics, activeIndex: 4)
+        )
+        XCTAssertEqual(
+            TrackShareFormatter.defaultSelectedLyricIndices(from: lyrics, activeIndex: -1),
+            Set([2, 3, 4])
+        )
+        XCTAssertEqual(
+            TrackShareFormatter.defaultSelectedLyricIndices(from: lyrics, activeIndex: 99),
+            Set([4, 5, 6])
+        )
+
+        // 3. toggleLyricSelection: default is UNLIMITED (5+ lines allowed), tapping removes, deselecting all the way to 0 works
+        var selected = defaultCentered // {3, 4, 5}
+        selected = TrackShareFormatter.toggleLyricSelection(selectedIndices: selected, targetIndex: 6)
+        XCTAssertEqual(selected, Set([3, 4, 5, 6]))
+        // 5th and 6th additions are allowed with default maxLines == nil (no upper cap)
+        selected = TrackShareFormatter.toggleLyricSelection(selectedIndices: selected, targetIndex: 2)
+        XCTAssertEqual(selected, Set([2, 3, 4, 5, 6]))
+        selected = TrackShareFormatter.toggleLyricSelection(selectedIndices: selected, targetIndex: 7)
+        XCTAssertEqual(selected, Set([2, 3, 4, 5, 6, 7]))
+        // Explicit maxLines still enforces cap when passed by caller
+        XCTAssertEqual(
+            TrackShareFormatter.toggleLyricSelection(selectedIndices: Set([2, 3, 4, 5]), targetIndex: 6, maxLines: 4),
+            Set([2, 3, 4, 5])
+        )
+        // Toggling off an existing line removes it cleanly
+        selected = TrackShareFormatter.toggleLyricSelection(selectedIndices: selected, targetIndex: 7)
+        XCTAssertEqual(selected, Set([2, 3, 4, 5, 6]))
+        selected = TrackShareFormatter.toggleLyricSelection(selectedIndices: selected, targetIndex: 4)
+        XCTAssertEqual(selected, Set([2, 3, 5, 6]))
+
+        // 4. resolveSelectedLyricLines always outputs in ascending chronological lyric index order
+        XCTAssertEqual(
+            TrackShareFormatter.resolveSelectedLyricLines(from: Array(selectable.reversed()), selectedIndices: selected),
+            ["故事的小黄花", "从出生那年就飘着", "随记忆一直晃到现在", "吹着前奏望着天空"]
+        )
+        // Selecting all 5 lines preserves every line in chronological order
+        let allSelected = TrackShareFormatter.toggleLyricSelection(selectedIndices: selected, targetIndex: 4)
+        XCTAssertEqual(
+            TrackShareFormatter.resolveSelectedLyricLines(from: Array(selectable.reversed()), selectedIndices: allSelected),
+            ["故事的小黄花", "从出生那年就飘着", "童年的荡秋千", "随记忆一直晃到现在", "吹着前奏望着天空"]
+        )
+
+        // Deselect all the way down to 0 lines
+        var cleared = allSelected
+        for idx in [6, 2, 5, 4, 3] {
+            cleared = TrackShareFormatter.toggleLyricSelection(selectedIndices: cleared, targetIndex: idx)
+        }
+        XCTAssertTrue(cleared.isEmpty)
+        XCTAssertTrue(TrackShareFormatter.resolveSelectedLyricLines(from: selectable, selectedIndices: cleared).isEmpty)
+    }
+
+    func testTrackShareStyleAndLyricPosterHelpers() {
+        // 1. V2 Gallery Edition themes (darkAmbient / ivoryPaper) & reference poster heights (1760 vs 1420)
+        XCTAssertEqual(TrackShareTheme.allCases, [.darkAmbient, .ivoryPaper])
+        XCTAssertEqual(TrackShareTheme.darkAmbient.title, "暗夜氛围")
+        XCTAssertEqual(TrackShareTheme.darkAmbient.fileToken, "dark")
+        XCTAssertTrue(TrackShareTheme.darkAmbient.isDark)
+        XCTAssertEqual(TrackShareTheme.ivoryPaper.title, "象牙暖纸")
+        XCTAssertEqual(TrackShareTheme.ivoryPaper.fileToken, "ivory")
+        XCTAssertFalse(TrackShareTheme.ivoryPaper.isDark)
+        XCTAssertEqual(TrackShareFormatter.posterExportPixelWidth, 1080)
+        XCTAssertEqual(TrackShareFormatter.resolveReferencePosterHeightPx(hasLyrics: true), 1760)
+        XCTAssertEqual(TrackShareFormatter.resolveReferencePosterHeightPx(hasLyrics: false), 1420)
+
+        // 2. Unified progress & header timestamp formatting (negative/zero clamping, MM:SS, >= 60m)
+        XCTAssertEqual(TrackShareFormatter.formatProgressTimestamp(-1_500), "00:00")
+        XCTAssertEqual(TrackShareFormatter.formatProgressTimestamp(0), "00:00")
+        XCTAssertEqual(TrackShareFormatter.formatProgressTimestamp(999), "00:00")
+        XCTAssertEqual(TrackShareFormatter.formatProgressTimestamp(102_000), "01:42")
+        XCTAssertEqual(TrackShareFormatter.formatProgressTimestamp(263_000), "04:23")
+        XCTAssertEqual(TrackShareFormatter.formatProgressTimestamp(3_661_000), "61:01")
+
+        XCTAssertEqual(
+            TrackShareFormatter.formatHeaderTimestamp(positionMs: 102_000, durationMs: 263_000, isCompact: false),
+            "01:42 / 04:23"
+        )
+        XCTAssertEqual(
+            TrackShareFormatter.formatHeaderTimestamp(positionMs: 102_000, durationMs: 263_000, isCompact: true),
+            "04:23"
+        )
+        XCTAssertEqual(
+            TrackShareFormatter.formatHeaderTimestamp(positionMs: 0, durationMs: 263_000, isCompact: false),
+            "04:23"
+        )
+        XCTAssertEqual(
+            TrackShareFormatter.formatHeaderTimestamp(positionMs: 500_000, durationMs: 263_000, isCompact: false),
+            "04:23 / 04:23"
+        )
+        XCTAssertEqual(
+            TrackShareFormatter.formatHeaderTimestamp(positionMs: 50_000, durationMs: 0, isCompact: false),
+            ""
+        )
+
+        // 3. Clamped playback progress fraction (safe for 0/negative duration & overflow position)
+        XCTAssertEqual(TrackShareFormatter.computeProgressFraction(positionMs: 50_000, durationMs: 0), 0.0, accuracy: 0.0001)
+        XCTAssertEqual(TrackShareFormatter.computeProgressFraction(positionMs: 50_000, durationMs: -10_000), 0.0, accuracy: 0.0001)
+        XCTAssertEqual(TrackShareFormatter.computeProgressFraction(positionMs: -5_000, durationMs: 200_000), 0.0, accuracy: 0.0001)
+        XCTAssertEqual(TrackShareFormatter.computeProgressFraction(positionMs: 0, durationMs: 200_000), 0.0, accuracy: 0.0001)
+        XCTAssertEqual(TrackShareFormatter.computeProgressFraction(positionMs: 100_000, durationMs: 200_000), 0.5, accuracy: 0.0001)
+        XCTAssertEqual(TrackShareFormatter.computeProgressFraction(positionMs: 102_000, durationMs: 263_000), 102_000.0 / 263_000.0, accuracy: 0.0001)
+        XCTAssertEqual(TrackShareFormatter.computeProgressFraction(positionMs: 300_000, durationMs: 200_000), 1.0, accuracy: 0.0001)
+
+        // 4. Effective lyric resolution: strictly empty (NO placeholder) when toggled OFF, empty, or blank; preserves ALL 6+ lines without truncation
+        let sampleLines = ["故事的小黄花", "从出生那年就飘着"]
+        XCTAssertTrue(TrackShareFormatter.resolveEffectiveLyricLines(showLyrics: false, selectedLines: sampleLines).isEmpty)
+        XCTAssertTrue(TrackShareFormatter.resolveEffectiveLyricLines(showLyrics: true, selectedLines: []).isEmpty)
+        XCTAssertTrue(TrackShareFormatter.resolveEffectiveLyricLines(showLyrics: true, selectedLines: ["   ", "\n"]).isEmpty)
+        XCTAssertEqual(
+            TrackShareFormatter.resolveEffectiveLyricLines(
+                showLyrics: true,
+                selectedLines: ["  第一句  ", "", "第二句", "第三句", "第四句", "第五句", "第六句", "第七句"]
+            ),
+            ["第一句", "第二句", "第三句", "第四句", "第五句", "第六句", "第七句"]
+        )
+
+        // Pure lyrics copy text: ONLY trimmed non-empty lyric lines joined by "\n" (ZERO title/artist/URL/LX Pure promo)
+        let pureLyricsCopy = TrackShareFormatter.buildLyricsCopyText(
+            from: ["  故事的小黄花  ", " ", "从出生那年就飘着", "\n", "童年的荡秋千"]
+        )
+        XCTAssertEqual(pureLyricsCopy, "故事的小黄花\n从出生那年就飘着\n童年的荡秋千")
+        XCTAssertFalse(pureLyricsCopy.contains("《"))
+        XCTAssertFalse(pureLyricsCopy.contains("http"))
+        XCTAssertFalse(pureLyricsCopy.contains("LX Pure"))
+        XCTAssertFalse(pureLyricsCopy.contains("轻雪音乐"))
+        XCTAssertTrue(TrackShareFormatter.buildLyricsCopyText(from: []).isEmpty)
+        XCTAssertTrue(TrackShareFormatter.buildLyricsCopyText(from: ["   ", "\n\t"]).isEmpty)
+        XCTAssertTrue(
+            TrackShareFormatter.buildLyricsCopyText(
+                from: TrackShareFormatter.resolveEffectiveLyricLines(showLyrics: false, selectedLines: sampleLines)
+            ).isEmpty
+        )
+
+        // Share text mirrors showLyrics toggle cleanly (backwards compatibility)
+        let wyTrack = Track(id: "wy_186016", title: "晴天", artist: "周杰伦", album: "叶惠美", source: .wy, songmid: "186016")
+        let hiddenLyrics = TrackShareFormatter.resolveEffectiveLyricLines(showLyrics: false, selectedLines: sampleLines)
+        let textHidden = TrackShareFormatter.buildShareText(
+            for: wyTrack,
+            lyricExcerpt: hiddenLyrics.isEmpty ? nil : hiddenLyrics.joined(separator: "\n")
+        )
+        XCTAssertFalse(textHidden.contains("「"))
+        XCTAssertTrue(textHidden.contains("《晴天》- 周杰伦"))
+        let shownLyrics = TrackShareFormatter.resolveEffectiveLyricLines(showLyrics: true, selectedLines: sampleLines)
+        let textShown = TrackShareFormatter.buildShareText(
+            for: wyTrack,
+            lyricExcerpt: shownLyrics.isEmpty ? nil : shownLyrics.joined(separator: "\n")
+        )
+        XCTAssertTrue(textShown.contains("「故事的小黄花 / 从出生那年就飘着」"))
+
+        // Re-enabling lyrics restores default 3-line active window when 0 selected, and preserves existing valid picks
+        let toggleLyrics = ParsedLyrics(lines: [
+            LyricLine(timeMs: 1_000, text: "故事的小黄花", lineIndex: 0),
+            LyricLine(timeMs: 5_000, text: "从出生那年就飘着", lineIndex: 1),
+            LyricLine(timeMs: 9_000, text: "童年的荡秋千", lineIndex: 2),
+            LyricLine(timeMs: 13_000, text: "随记忆一直晃到现在", lineIndex: 3)
+        ])
+        XCTAssertEqual(
+            TrackShareFormatter.resolveSelectionOnEnableLyrics(
+                currentSelection: [],
+                lyrics: toggleLyrics,
+                activeIndex: 2
+            ),
+            Set([1, 2, 3])
+        )
+        XCTAssertEqual(
+            TrackShareFormatter.resolveSelectionOnEnableLyrics(
+                currentSelection: Set([0, 3]),
+                lyrics: toggleLyrics,
+                activeIndex: 2
+            ),
+            Set([0, 3])
+        )
+        XCTAssertTrue(
+            TrackShareFormatter.resolveSelectionOnEnableLyrics(
+                currentSelection: [],
+                lyrics: ParsedLyrics(),
+                activeIndex: 0
+            ).isEmpty
+        )
+
+        // 5. Adaptive editorial lyric typography (1-2: 15pt, 3: 14pt, 4-6: 13pt, 7+: 12pt)
+        XCTAssertEqual(TrackShareFormatter.lyricBlockFontSize(forLineCount: 1), 15.0, accuracy: 0.001)
+        XCTAssertEqual(TrackShareFormatter.lyricBlockFontSize(forLineCount: 2), 15.0, accuracy: 0.001)
+        XCTAssertEqual(TrackShareFormatter.lyricBlockFontSize(forLineCount: 3), 14.0, accuracy: 0.001)
+        XCTAssertEqual(TrackShareFormatter.lyricBlockFontSize(forLineCount: 4), 13.0, accuracy: 0.001)
+        XCTAssertEqual(TrackShareFormatter.lyricBlockFontSize(forLineCount: 6), 13.0, accuracy: 0.001)
+        XCTAssertEqual(TrackShareFormatter.lyricBlockFontSize(forLineCount: 7), 12.0, accuracy: 0.001)
+        XCTAssertEqual(TrackShareFormatter.lyricBlockFontSize(forLineCount: 12), 12.0, accuracy: 0.001)
+        XCTAssertEqual(TrackShareFormatter.lyricBlockLineSpacing(forLineCount: 2), 5.5, accuracy: 0.001)
+        XCTAssertEqual(TrackShareFormatter.lyricBlockLineSpacing(forLineCount: 3), 4.5, accuracy: 0.001)
+        XCTAssertEqual(TrackShareFormatter.lyricBlockLineSpacing(forLineCount: 4), 3.5, accuracy: 0.001)
+        XCTAssertEqual(TrackShareFormatter.lyricBlockLineSpacing(forLineCount: 6), 3.5, accuracy: 0.001)
+        XCTAssertEqual(TrackShareFormatter.lyricBlockLineSpacing(forLineCount: 7), 3.0, accuracy: 0.001)
+
+        // 6. Unified theme-aware sanitizedPosterFileName (default = .darkAmbient, distinct themes, special chars, empty, 40-char cap)
+        XCTAssertEqual(
+            TrackShareFormatter.sanitizedPosterFileName(for: "wy_186016"),
+            "LXPure_Share_dark_wy_186016.png"
+        )
+        XCTAssertEqual(
+            TrackShareFormatter.sanitizedPosterFileName(for: "wy_186016", theme: .ivoryPaper),
+            "LXPure_Share_ivory_wy_186016.png"
+        )
+        XCTAssertEqual(
+            TrackShareFormatter.sanitizedPosterFileName(for: "tx/0039:abc def", theme: .darkAmbient),
+            "LXPure_Share_dark_tx_0039_abc_def.png"
+        )
+        XCTAssertEqual(
+            TrackShareFormatter.sanitizedPosterFileName(for: "", theme: .ivoryPaper),
+            "LXPure_Share_ivory_track.png"
+        )
+        let longId = String(repeating: "a", count: 64)
+        XCTAssertEqual(
+            TrackShareFormatter.sanitizedPosterFileName(for: longId, theme: .darkAmbient),
+            "LXPure_Share_dark_\(String(repeating: "a", count: 40)).png"
         )
     }
 }

@@ -11,6 +11,7 @@ final class AppContainer: ObservableObject {
     let playbackSessionStore: PlaybackSessionStore
     let musicAggregator: MusicAggregator
     let appUpdateManager: AppUpdateManager
+    let appIconManager: AppIconManager
     let userApiManager: UserApiManager
     let audioCacheManager: AudioCacheManager
     let downloadManager: DownloadManager
@@ -42,6 +43,7 @@ final class AppContainer: ObservableObject {
         self.playbackSessionStore = PlaybackSessionStore()
         self.musicAggregator = MusicAggregator(session: urlSession)
         self.appUpdateManager = AppUpdateManager(session: urlSession)
+        self.appIconManager = AppIconManager()
         self.userApiManager = UserApiManager(
             libraryStore: libraryStore,
             session: urlSession,

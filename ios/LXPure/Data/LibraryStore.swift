@@ -287,6 +287,92 @@ final class LibraryStore: ObservableObject {
         return years
     }
 
+    private nonisolated static func mergeMonotonicListeningEvent(
+        existing: ListeningEvent,
+        incoming: ListeningEvent
+    ) -> ListeningEvent {
+        let isStale = incoming.listenedMs < existing.listenedMs
+
+        let incomingTitle = incoming.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let existingTitle = existing.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let existingTitleMissing = existingTitle.isEmpty || existingTitle == "未知曲目"
+        let incomingTitleValid = !incomingTitle.isEmpty && incomingTitle != "未知曲目"
+        let mergedTitle: String
+        if isStale {
+            mergedTitle = (existingTitleMissing && incomingTitleValid) ? incoming.title : existing.title
+        } else {
+            mergedTitle = (!incomingTitle.isEmpty && (incomingTitle != "未知曲目" || existingTitle.isEmpty))
+                ? incoming.title
+                : existing.title
+        }
+
+        let incomingArtist = incoming.artist.trimmingCharacters(in: .whitespacesAndNewlines)
+        let existingArtist = existing.artist.trimmingCharacters(in: .whitespacesAndNewlines)
+        let existingArtistMissing = existingArtist.isEmpty || existingArtist == "未知歌手"
+        let incomingArtistValid = !incomingArtist.isEmpty && incomingArtist != "未知歌手"
+        let mergedArtist: String
+        if isStale {
+            mergedArtist = (existingArtistMissing && incomingArtistValid) ? incoming.artist : existing.artist
+        } else {
+            mergedArtist = (!incomingArtist.isEmpty && (incomingArtist != "未知歌手" || existingArtist.isEmpty))
+                ? incoming.artist
+                : existing.artist
+        }
+
+        let incomingAlbum = incoming.album.trimmingCharacters(in: .whitespacesAndNewlines)
+        let existingAlbum = existing.album.trimmingCharacters(in: .whitespacesAndNewlines)
+        let mergedAlbum: String
+        if isStale {
+            mergedAlbum = (existingAlbum.isEmpty && !incomingAlbum.isEmpty) ? incoming.album : existing.album
+        } else {
+            mergedAlbum = incomingAlbum.isEmpty ? existing.album : incoming.album
+        }
+
+        let incomingCover = incoming.coverUrl?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let existingCover = existing.coverUrl?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let existingHasCover = (existingCover?.isEmpty == false)
+        let incomingHasCover = (incomingCover?.isEmpty == false)
+        let mergedCover: String?
+        if isStale {
+            mergedCover = existingHasCover ? existingCover : (incomingHasCover ? incomingCover : nil)
+        } else {
+            mergedCover = incomingHasCover ? incomingCover : (existingHasCover ? existingCover : nil)
+        }
+
+        let incomingSource = incoming.sourceCode.trimmingCharacters(in: .whitespacesAndNewlines)
+        let existingSource = existing.sourceCode.trimmingCharacters(in: .whitespacesAndNewlines)
+        let mergedSource: String
+        if isStale {
+            mergedSource = (existingSource.isEmpty && !incomingSource.isEmpty) ? incoming.sourceCode : existing.sourceCode
+        } else {
+            mergedSource = incomingSource.isEmpty ? existing.sourceCode : incoming.sourceCode
+        }
+
+        let mergedDurationMs: Int64
+        if isStale {
+            mergedDurationMs = existing.durationMs > 0 ? existing.durationMs : max(incoming.durationMs, 0)
+        } else {
+            mergedDurationMs = incoming.durationMs > 0 ? incoming.durationMs : existing.durationMs
+        }
+
+        return ListeningEvent(
+            id: existing.id,
+            trackId: existing.trackId,
+            title: mergedTitle,
+            artist: mergedArtist,
+            album: mergedAlbum,
+            coverUrl: mergedCover,
+            sourceCode: mergedSource,
+            durationMs: mergedDurationMs,
+            listenedMs: max(existing.listenedMs, incoming.listenedMs),
+            startedAt: existing.startedAt > 0 ? existing.startedAt : incoming.startedAt,
+            dayKey: existing.dayKey.isEmpty ? incoming.dayKey : existing.dayKey,
+            monthKey: existing.monthKey.isEmpty ? incoming.monthKey : existing.monthKey,
+            year: existing.year > 0 ? existing.year : incoming.year,
+            hourOfDay: existing.hourOfDay
+        )
+    }
+
     private static func mergeEventsDedupById(
         existing: [ListeningEvent],
         incoming: [ListeningEvent]
@@ -299,9 +385,10 @@ final class LibraryStore: ObservableObject {
         }
         for event in incoming {
             if let existingIdx = indexById[event.id] {
-                if event.listenedMs > merged[existingIdx].listenedMs {
-                    merged[existingIdx] = event
-                }
+                merged[existingIdx] = mergeMonotonicListeningEvent(
+                    existing: merged[existingIdx],
+                    incoming: event
+                )
             } else {
                 indexById[event.id] = merged.count
                 merged.append(event)
@@ -752,6 +839,412 @@ final class LibraryStore: ObservableObject {
         }
     }
 
+    // MARK: - Playlist Export & Non-Destructive Backup/Restore
+
+    func exportFavoritesPlaylistJson() -> Result<String, Error> {
+        PlaylistBackupCodec.buildFavoritesPlaylistJson(favorites: favorites)
+    }
+
+    func exportUserPlaylistJson(playlistId: Int64) async -> Result<(UserPlaylist, String), Error> {
+        guard let initialPlaylist = userPlaylists.first(where: { $0.id == playlistId }) else {
+            return .failure(PlaylistBackupError.message("未找到该歌单"))
+        }
+        let loadedTracks = await loadTracksAsync(forPlaylistId: playlistId)
+        let resolvedPlaylist = userPlaylists.first(where: { $0.id == playlistId }) ?? initialPlaylist
+        let encoded = await Task.detached(priority: .userInitiated) {
+            PlaylistBackupCodec.buildSingleUserPlaylistJson(
+                playlist: resolvedPlaylist,
+                tracks: loadedTracks
+            )
+        }.value
+        return encoded.map { (resolvedPlaylist, $0) }
+    }
+
+    func exportAllPlaylistsBackupJson() async -> Result<String, Error> {
+        let favoritesSnapshot = favorites
+        let playlistsSnapshot = userPlaylists
+        guard !favoritesSnapshot.isEmpty || !playlistsSnapshot.isEmpty else {
+            return .failure(PlaylistBackupError.message("当前没有可导出的收藏或歌单"))
+        }
+
+        var missingReads: [(Int64, URL)] = []
+        for pl in playlistsSnapshot where playlistTracksCache[pl.id] == nil {
+            missingReads.append((pl.id, fileURL("playlist_\(pl.id).json")))
+        }
+
+        let diskTracksById: [Int64: [Track]]
+        if missingReads.isEmpty {
+            diskTracksById = [:]
+        } else {
+            let pending = missingReads
+            let queue = ioQueue
+            diskTracksById = await withCheckedContinuation { (cont: CheckedContinuation<[Int64: [Track]], Never>) in
+                queue.async {
+                    var loaded: [Int64: [Track]] = [:]
+                    loaded.reserveCapacity(pending.count)
+                    let decoder = JSONDecoder()
+                    for (plId, url) in pending {
+                        let tracks: [Track] = autoreleasepool {
+                            guard let data = try? Data(contentsOf: url),
+                                  let parsed = try? decoder.decode([Track].self, from: data) else {
+                                return []
+                            }
+                            return parsed
+                        }
+                        loaded[plId] = tracks
+                    }
+                    cont.resume(returning: loaded)
+                }
+            }
+        }
+
+        var playlistPairs: [(UserPlaylist, [Track])] = []
+        playlistPairs.reserveCapacity(playlistsSnapshot.count)
+        for pl in playlistsSnapshot {
+            let resolvedTracks = playlistTracksCache[pl.id] ?? diskTracksById[pl.id] ?? []
+            var exportedPlaylist = pl
+            exportedPlaylist.trackCount = resolvedTracks.count
+            playlistPairs.append((exportedPlaylist, resolvedTracks))
+        }
+
+        let pairsSnapshot = playlistPairs
+        return await Task.detached(priority: .userInitiated) {
+            PlaylistBackupCodec.buildFullBackupJson(
+                favorites: favoritesSnapshot,
+                playlists: pairsSnapshot
+            )
+        }.value
+    }
+
+    @discardableResult
+    func importPlaylistBackup(
+        _ parsed: ParsedPlaylistBackup,
+        preloadedExistingTracks: [Int64: [Track]] = [:]
+    ) -> ImportPlaylistBackupSummary {
+        importPlaylistBackupInternal(parsed, preloadedExistingTracks: preloadedExistingTracks)
+    }
+
+    @discardableResult
+    func importPlaylistBackupAsync(_ parsed: ParsedPlaylistBackup) async -> ImportPlaylistBackupSummary {
+        guard parsed.hasAnyContent else {
+            return ImportPlaylistBackupSummary(
+                hasAnyContent: false,
+                skippedInvalidTracksCount: parsed.skippedTrackCount
+            )
+        }
+
+        var existingIdByName: [String: Int64] = [:]
+        for pl in userPlaylists {
+            let norm = Self.normalizePlaylistName(pl.name)
+            if existingIdByName[norm] == nil {
+                existingIdByName[norm] = pl.id
+            }
+        }
+
+        var pendingReads: [(Int64, URL)] = []
+        var scheduledIds = Set<Int64>()
+        for imported in parsed.playlists {
+            let norm = Self.normalizePlaylistName(imported.name)
+            if let matchedId = existingIdByName[norm],
+               playlistTracksCache[matchedId] == nil,
+               scheduledIds.insert(matchedId).inserted {
+                pendingReads.append((matchedId, fileURL("playlist_\(matchedId).json")))
+            }
+        }
+
+        let preloaded: [Int64: [Track]]
+        if pendingReads.isEmpty {
+            preloaded = [:]
+        } else {
+            let readsSnapshot = pendingReads
+            let queue = ioQueue
+            preloaded = await withCheckedContinuation { (cont: CheckedContinuation<[Int64: [Track]], Never>) in
+                queue.async {
+                    var loaded: [Int64: [Track]] = [:]
+                    loaded.reserveCapacity(readsSnapshot.count)
+                    let decoder = JSONDecoder()
+                    for (plId, url) in readsSnapshot {
+                        let decoded: [Track] = autoreleasepool {
+                            guard let data = try? Data(contentsOf: url),
+                                  let parsedTracks = try? decoder.decode([Track].self, from: data) else {
+                                return []
+                            }
+                            return parsedTracks
+                        }
+                        loaded[plId] = decoded
+                    }
+                    cont.resume(returning: loaded)
+                }
+            }
+        }
+
+        return importPlaylistBackupInternal(parsed, preloadedExistingTracks: preloaded)
+    }
+
+    private func mergeTracksForBackupImport(
+        _ tracksToAdd: [Track],
+        toPlaylistId playlistId: Int64,
+        preloadedExisting: [Track]?
+    ) -> (result: AddTracksResult, updatedTracks: [Track]?, firstAddedCover: String?, countReconciled: Bool) {
+        guard let idx = userPlaylists.firstIndex(where: { $0.id == playlistId }) else {
+            return (AddTracksResult(addedCount: 0, duplicateCount: 0, skippedLimitCount: 0), nil, nil, false)
+        }
+
+        var existing: [Track]
+        var countReconciled = false
+        if let cached = playlistTracksCache[playlistId] {
+            touchTrackCacheOrder(playlistId)
+            existing = cached
+        } else if let preloadedExisting {
+            existing = preloadedExisting
+            cacheTrackIdSet(Set(existing.map(\.id)), for: playlistId)
+            if userPlaylists[idx].trackCount != existing.count {
+                userPlaylists[idx].trackCount = existing.count
+                countReconciled = true
+            }
+        } else {
+            existing = tracks(forPlaylistId: playlistId)
+        }
+
+        let existingIds = Set(existing.map(\.id))
+        let planned = Self.planPlaylistTrackAdditions(
+            existingTrackIds: existingIds,
+            tracksToAdd: tracksToAdd
+        )
+        let addedTracks = planned.accepted
+        guard !addedTracks.isEmpty else {
+            return (
+                AddTracksResult(
+                    addedCount: 0,
+                    duplicateCount: planned.duplicateCount,
+                    skippedLimitCount: planned.skippedLimitCount
+                ),
+                nil,
+                nil,
+                countReconciled
+            )
+        }
+
+        existing.append(contentsOf: addedTracks)
+        cachePlaylistTracks(existing, for: playlistId)
+        writeJson(existing, to: "playlist_\(playlistId).json")
+        userPlaylists[idx].trackCount = existing.count
+
+        let firstAddedCover = addedTracks
+            .first(where: { !(($0.coverUrl ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) })?
+            .coverUrl?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+
+        return (
+            AddTracksResult(
+                addedCount: addedTracks.count,
+                duplicateCount: planned.duplicateCount,
+                skippedLimitCount: planned.skippedLimitCount
+            ),
+            existing,
+            firstAddedCover,
+            countReconciled
+        )
+    }
+
+    private func importPlaylistBackupInternal(
+        _ parsed: ParsedPlaylistBackup,
+        preloadedExistingTracks: [Int64: [Track]]
+    ) -> ImportPlaylistBackupSummary {
+        guard parsed.hasAnyContent else {
+            return ImportPlaylistBackupSummary(
+                hasAnyContent: false,
+                skippedInvalidTracksCount: parsed.skippedTrackCount
+            )
+        }
+
+        var seenFavIds = favoriteIds
+        var uniqueNewFavorites: [Track] = []
+        var duplicateFavoritesCount = 0
+        for track in parsed.favoritesTracks {
+            if seenFavIds.insert(track.id).inserted {
+                uniqueNewFavorites.append(track)
+            } else {
+                duplicateFavoritesCount += 1
+            }
+        }
+
+        let remainingFavCapacity = max(PlaylistBackupCodec.maxFavoritesTracks - favorites.count, 0)
+        let acceptedFavorites: [Track]
+        let skippedFavLimitCount: Int
+        if uniqueNewFavorites.count <= remainingFavCapacity {
+            acceptedFavorites = uniqueNewFavorites
+            skippedFavLimitCount = 0
+        } else {
+            acceptedFavorites = remainingFavCapacity == 0 ? [] : Array(uniqueNewFavorites.prefix(remainingFavCapacity))
+            skippedFavLimitCount = uniqueNewFavorites.count - acceptedFavorites.count
+        }
+
+        if !acceptedFavorites.isEmpty {
+            favorites.insert(contentsOf: acceptedFavorites, at: 0)
+            for track in acceptedFavorites {
+                favoriteIds.insert(track.id)
+            }
+            writeJson(favorites, to: "favorites.json")
+        }
+
+        var playlistIdByName: [String: Int64] = [:]
+        for pl in userPlaylists {
+            let norm = Self.normalizePlaylistName(pl.name)
+            if playlistIdByName[norm] == nil {
+                playlistIdByName[norm] = pl.id
+            }
+        }
+
+        var workingPreloaded = preloadedExistingTracks
+        let now = Int64(Date().timeIntervalSince1970 * 1000)
+        var nextIdSeed = max((userPlaylists.map(\.id).max() ?? 0) + 1, now)
+        var insertCursor = 0
+        var createdPlaylistIds = Set<Int64>()
+        var mergedPreExistingIds = Set<Int64>()
+        var createdPlaylistCount = 0
+        var addedPlaylistTracksCount = 0
+        var duplicatePlaylistTracksCount = 0
+        var skippedPlaylistLimitCount = 0
+        var skippedPlaylistTracksLimitCount = 0
+        var playlistsIndexDirty = false
+        var tracksChanged = false
+
+        for imported in parsed.playlists {
+            let normName = Self.normalizePlaylistName(imported.name)
+            if let existingId = playlistIdByName[normName] {
+                let wasCoverBlank: Bool
+                if let beforeIdx = userPlaylists.firstIndex(where: { $0.id == existingId }) {
+                    wasCoverBlank = (userPlaylists[beforeIdx].coverUrl ?? "")
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                        .isEmpty
+                } else {
+                    wasCoverBlank = false
+                }
+
+                let mergeOutcome = mergeTracksForBackupImport(
+                    imported.tracks,
+                    toPlaylistId: existingId,
+                    preloadedExisting: workingPreloaded[existingId]
+                )
+                let addRes = mergeOutcome.result
+                if let updatedTracks = mergeOutcome.updatedTracks {
+                    workingPreloaded[existingId] = updatedTracks
+                    playlistsIndexDirty = true
+                    tracksChanged = true
+                } else if mergeOutcome.countReconciled {
+                    playlistsIndexDirty = true
+                }
+
+                addedPlaylistTracksCount += addRes.addedCount
+                duplicatePlaylistTracksCount += addRes.duplicateCount
+                skippedPlaylistTracksLimitCount += addRes.skippedLimitCount
+
+                var metaFilled = false
+                var metadataChanged = false
+                if let idx = userPlaylists.firstIndex(where: { $0.id == existingId }) {
+                    if wasCoverBlank {
+                        let explicitCover = imported.coverUrl?.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let fallbackTrackCover = mergeOutcome.firstAddedCover
+                        let resolvedCover = (explicitCover?.isEmpty == false) ? explicitCover : fallbackTrackCover
+                        if let resolvedCover, !resolvedCover.isEmpty {
+                            if userPlaylists[idx].coverUrl != resolvedCover {
+                                userPlaylists[idx].coverUrl = resolvedCover
+                                metadataChanged = true
+                            }
+                            metaFilled = true
+                        }
+                    }
+                    if (userPlaylists[idx].sourceUrl ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                       let impSource = imported.sourceUrl?.trimmingCharacters(in: .whitespacesAndNewlines),
+                       !impSource.isEmpty {
+                        userPlaylists[idx].sourceUrl = impSource
+                        metaFilled = true
+                        metadataChanged = true
+                    }
+                    if userPlaylists[idx].description.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        let impDesc = imported.description.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !impDesc.isEmpty {
+                            userPlaylists[idx].description = impDesc
+                            metaFilled = true
+                            metadataChanged = true
+                        }
+                    }
+                }
+                if metadataChanged {
+                    playlistsIndexDirty = true
+                }
+                if !createdPlaylistIds.contains(existingId) && (addRes.addedCount > 0 || metaFilled) {
+                    mergedPreExistingIds.insert(existingId)
+                }
+            } else {
+                if userPlaylists.count >= Self.maxTotalPlaylists {
+                    skippedPlaylistLimitCount += 1
+                    continue
+                }
+                let planned = Self.planPlaylistTrackAdditions(
+                    existingTrackIds: [],
+                    tracksToAdd: imported.tracks
+                )
+                let acceptedTracks = planned.accepted
+                let newId = nextIdSeed
+                nextIdSeed += 1
+
+                let explicitCover = imported.coverUrl?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let resolvedCover = (explicitCover?.isEmpty == false)
+                    ? explicitCover
+                    : acceptedTracks.first(where: { !($0.coverUrl?.isEmpty ?? true) })?.coverUrl
+                let trimmedSource = imported.sourceUrl?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let trimmedDesc = imported.description.trimmingCharacters(in: .whitespacesAndNewlines)
+
+                let newPlaylist = UserPlaylist(
+                    id: newId,
+                    name: normName,
+                    coverUrl: resolvedCover,
+                    description: trimmedDesc,
+                    sourceUrl: (trimmedSource?.isEmpty == false) ? trimmedSource : nil,
+                    trackCount: acceptedTracks.count,
+                    createdAt: now
+                )
+                userPlaylists.insert(newPlaylist, at: insertCursor)
+                insertCursor += 1
+
+                cachePlaylistTracks(acceptedTracks, for: newId)
+                workingPreloaded[newId] = acceptedTracks
+                writeJson(acceptedTracks, to: "playlist_\(newId).json")
+
+                playlistIdByName[normName] = newId
+                createdPlaylistIds.insert(newId)
+                createdPlaylistCount += 1
+                addedPlaylistTracksCount += acceptedTracks.count
+                duplicatePlaylistTracksCount += planned.duplicateCount
+                skippedPlaylistTracksLimitCount += planned.skippedLimitCount
+                playlistsIndexDirty = true
+                tracksChanged = true
+            }
+        }
+
+        if tracksChanged {
+            playlistTracksVersion &+= 1
+        }
+        if playlistsIndexDirty {
+            writeJson(userPlaylists, to: "playlists.json")
+        }
+
+        return ImportPlaylistBackupSummary(
+            hasAnyContent: true,
+            addedFavoritesCount: acceptedFavorites.count,
+            createdPlaylistsCount: createdPlaylistCount,
+            mergedPlaylistsCount: mergedPreExistingIds.count,
+            addedPlaylistTracksCount: addedPlaylistTracksCount,
+            truncatedTracksCount: skippedFavLimitCount + skippedPlaylistTracksLimitCount,
+            skippedPlaylistLimitCount: skippedPlaylistLimitCount,
+            duplicateFavoritesCount: duplicateFavoritesCount,
+            duplicatePlaylistTracksCount: duplicatePlaylistTracksCount,
+            skippedInvalidTracksCount: parsed.skippedTrackCount
+        )
+    }
+
     private func cachePlaylistTracks(_ tracks: [Track], for playlistId: Int64) {
         playlistTracksCache[playlistId] = tracks
         touchTrackCacheOrder(playlistId)
@@ -891,9 +1384,13 @@ final class LibraryStore: ObservableObject {
 
     func recordListeningEvent(_ event: ListeningEvent, notifyVersion: Bool = true) {
         var yearEvents = ensureShardLoadedSync(year: event.year)
+        let matchedIdx: Int? = yearEvents.lastIndex(where: { $0.id == event.id })
+            ?? (event.startedAt > 0
+                ? yearEvents.lastIndex(where: { $0.trackId == event.trackId && $0.startedAt == event.startedAt })
+                : nil)
         let isInsert: Bool
-        if let idx = yearEvents.lastIndex(where: { $0.id == event.id }) {
-            yearEvents[idx] = event
+        if let idx = matchedIdx {
+            yearEvents[idx] = Self.mergeMonotonicListeningEvent(existing: yearEvents[idx], incoming: event)
             isInsert = false
         } else {
             yearEvents.append(event)
@@ -1004,6 +1501,79 @@ final class LibraryStore: ObservableObject {
         }
 
         listeningEventsVersion &+= 1
+    }
+
+    func loadListeningIconSummaryAsync() async -> ListeningIconSummary {
+        let years = knownListeningEventYears.sorted()
+        guard !years.isEmpty else {
+            return ListeningIconSummary()
+        }
+
+        var loadedByYear: [Int: [ListeningEvent]] = [:]
+        var missingYears: [Int] = []
+        for year in years {
+            if let cached = listeningEventsByYear[year] {
+                loadedByYear[year] = cached
+            } else {
+                missingYears.append(year)
+            }
+        }
+
+        if !missingYears.isEmpty {
+            let queue = ioQueue
+            let generationBeforeDecode = listeningStorageGeneration
+            let urlsByYear: [(Int, URL)] = missingYears.map { ($0, fileURL(Self.listeningEventsFilename(forYear: $0))) }
+            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                queue.async {
+                    cont.resume()
+                }
+            }
+            let decodedMap: [Int: [ListeningEvent]] = await Task.detached(priority: .utility) { () -> [Int: [ListeningEvent]] in
+                var result: [Int: [ListeningEvent]] = [:]
+                let decoder = JSONDecoder()
+                for (year, url) in urlsByYear {
+                    if let data = try? Data(contentsOf: url),
+                       let parsed = try? decoder.decode([ListeningEvent].self, from: data) {
+                        result[year] = parsed
+                    }
+                }
+                return result
+            }.value
+
+            if listeningStorageGeneration != generationBeforeDecode {
+                var freshTotal: Int64 = 0
+                var freshDays = Set<String>()
+                for year in knownListeningEventYears {
+                    for event in ensureShardLoadedSync(year: year) where event.listenedMs > 0 {
+                        freshTotal &+= event.listenedMs
+                        if !event.dayKey.isEmpty {
+                            freshDays.insert(event.dayKey)
+                        }
+                    }
+                }
+                return ListeningIconSummary(totalListenedMs: max(0, freshTotal), activeDayKeys: freshDays)
+            }
+
+            for (year, events) in decodedMap {
+                if listeningEventsByYear[year] == nil {
+                    listeningEventsByYear[year] = events
+                    unloadedShardCountUpperBound.removeValue(forKey: year)
+                }
+                loadedByYear[year] = listeningEventsByYear[year] ?? events
+            }
+        }
+
+        var totalMs: Int64 = 0
+        var dayKeys = Set<String>()
+        for events in loadedByYear.values {
+            for event in events where event.listenedMs > 0 {
+                totalMs &+= event.listenedMs
+                if !event.dayKey.isEmpty {
+                    dayKeys.insert(event.dayKey)
+                }
+            }
+        }
+        return ListeningIconSummary(totalListenedMs: max(0, totalMs), activeDayKeys: dayKeys)
     }
 
     func loadListeningReport(

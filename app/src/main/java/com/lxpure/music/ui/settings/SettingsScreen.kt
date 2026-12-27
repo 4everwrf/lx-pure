@@ -1,6 +1,9 @@
 package com.lxpure.music.ui.settings
 
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -23,6 +26,7 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -41,13 +45,20 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.lxpure.music.BuildConfig
+import com.lxpure.music.core.icon.AppIconManager
 import com.lxpure.music.core.musicsdk.FormatUtils
+import com.lxpure.music.domain.model.AppIconTier
 import com.lxpure.music.domain.model.AppSettings
 import com.lxpure.music.domain.model.AudioQuality
+import com.lxpure.music.domain.model.DynamicIconEvaluator
+import com.lxpure.music.domain.model.DynamicIconStatus
+import com.lxpure.music.domain.model.ListeningIconSummary
 import com.lxpure.music.domain.model.ThemeMode
 import com.lxpure.music.domain.model.UserApiRuntimeStatus
 import com.lxpure.music.domain.model.UserApiSource
@@ -69,10 +80,20 @@ fun SettingsScreen(
     onToggleCellularDataSaver: (Boolean) -> Unit,
     onToggleDisableAutoPlayOnLaunch: (Boolean) -> Unit,
     onSelectTheme: (ThemeMode) -> Unit,
+    dynamicIconStatus: DynamicIconStatus = DynamicIconEvaluator.evaluate(
+        summary = ListeningIconSummary(),
+        mode = settings.dynamicIconMode,
+        frostDormancyEnabled = settings.dynamicIconFrostDormancy,
+        manualTier = settings.manualIconTier
+    ),
+    onOpenAppIconPicker: () -> Unit = {},
     onToggleFluidAmbient: (Boolean) -> Unit,
     onToggleTranslation: (Boolean) -> Unit,
     onScanLocalMusic: () -> Unit,
     onClearCache: () -> Unit,
+    onExportPlaylistsBackup: () -> Unit = {},
+    onImportPlaylistsBackup: () -> Unit = {},
+    isHandlingPlaylistBackup: Boolean = false,
     onClearListeningData: () -> Unit = {},
     onCheckUpdate: () -> Unit = {}
 ) {
@@ -239,6 +260,36 @@ fun SettingsScreen(
 
                     HorizontalDivider(color = lxColors.hairline)
 
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable(onClick = onOpenAppIconPicker)
+                            .padding(horizontal = 16.dp, vertical = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Image(
+                            painter = painterResource(AppIconManager.previewDrawableRes(dynamicIconStatus.activeTier)),
+                            contentDescription = dynamicIconStatus.activeTier.title,
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier
+                                .size(38.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .border(BorderStroke(1.dp, lxColors.hairline), RoundedCornerShape(10.dp))
+                        )
+                        Spacer(Modifier.width(12.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("应用图标", style = MaterialTheme.typography.titleMedium, color = lxColors.textPrimary)
+                            Text(
+                                text = "当前：${dynamicIconStatus.activeTier.title} · ${settings.dynamicIconMode.label}",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = lxColors.textSecondary
+                            )
+                        }
+                        Icon(Icons.Rounded.ChevronRight, contentDescription = null, tint = lxColors.textTertiary)
+                    }
+
+                    HorizontalDivider(color = lxColors.hairline)
+
                     SettingsSwitchRow(
                         title = "流体光影氛围背景",
                         subtitle = "提取专辑封面色彩生成动态渐变光影",
@@ -257,7 +308,58 @@ fun SettingsScreen(
                 }
             }
 
-            // 4. Local & Storage
+            // 4. Playlist Backup & Migration
+            item {
+                SettingsGroup(title = "歌单备份与迁移") {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable(enabled = !isHandlingPlaylistBackup, onClick = onExportPlaylistsBackup)
+                            .padding(horizontal = 16.dp, vertical = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("导出歌单备份（JSON）", style = MaterialTheme.typography.titleMedium, color = lxColors.textPrimary)
+                            Text("打包导出“我喜欢的”与全部歌单，兼容原版洛雪音乐", style = MaterialTheme.typography.bodyMedium, color = lxColors.textSecondary)
+                        }
+                        if (isHandlingPlaylistBackup) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(18.dp),
+                                strokeWidth = 2.dp,
+                                color = lxColors.accent
+                            )
+                        } else {
+                            Icon(Icons.Rounded.ChevronRight, contentDescription = null, tint = lxColors.textTertiary)
+                        }
+                    }
+                    HorizontalDivider(color = lxColors.hairline)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable(enabled = !isHandlingPlaylistBackup, onClick = onImportPlaylistsBackup)
+                            .padding(horizontal = 16.dp, vertical = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("导入歌单备份（JSON / LXMC）", style = MaterialTheme.typography.titleMedium, color = lxColors.textPrimary)
+                            Text("从 .json 或原版洛雪 .lxmc 备份文件合并恢复", style = MaterialTheme.typography.bodyMedium, color = lxColors.textSecondary)
+                        }
+                        if (isHandlingPlaylistBackup) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(18.dp),
+                                strokeWidth = 2.dp,
+                                color = lxColors.accent
+                            )
+                        } else {
+                            Icon(Icons.Rounded.ChevronRight, contentDescription = null, tint = lxColors.textTertiary)
+                        }
+                    }
+                }
+            }
+
+            // 5. Local & Storage
             item {
                 SettingsGroup(title = "本地与离线存储") {
                     Row(

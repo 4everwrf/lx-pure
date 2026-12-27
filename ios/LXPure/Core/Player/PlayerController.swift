@@ -306,6 +306,18 @@ final class PlayerController: ObservableObject {
             let track = restored.queue[restored.currentIndex]
             self.pendingResumePositionMs = restored.positionMs
             self.lastRecoveryStartPositionMs = restored.positionMs
+            if restored.positionMs > 0,
+               restored.activeListeningTrackId == track.id,
+               let startedAt = restored.activeListeningStartedAt,
+               let accMs = restored.activeListeningAccumulatedMs {
+                self.listeningTracker.restorePausedSession(
+                    track: self.trackWithResolvedDuration(track, resolvedDurationMs: restored.durationMs),
+                    startedAtEpochMs: startedAt,
+                    accumulatedMs: accMs,
+                    lastPositionMs: restored.positionMs,
+                    eventId: restored.activeListeningEventId
+                )
+            }
             self.lastPersistedQueueCount = restored.queue.count
             self.lastPersistedSliceStart = 0
             self.lastPersistedSliceCount = restored.queue.count
@@ -391,6 +403,7 @@ final class PlayerController: ObservableObject {
             repeatMode: state.repeatMode,
             activeQualityBadge: state.activeQualityBadge,
             activeProviderName: state.activeProviderName,
+            activeListeningSnapshot: listeningTracker.exportActiveSessionSnapshot(),
             synchronous: synchronous
         )
     }
@@ -421,6 +434,7 @@ final class PlayerController: ObservableObject {
             repeatMode: state.repeatMode,
             activeQualityBadge: state.activeQualityBadge,
             activeProviderName: state.activeProviderName,
+            activeListeningSnapshot: listeningTracker.exportActiveSessionSnapshot(),
             synchronous: synchronous
         )
     }
@@ -471,10 +485,11 @@ final class PlayerController: ObservableObject {
 
     func discardActiveListeningSession() {
         listeningTracker.discardActiveSession()
+        persistCursor(force: true, synchronous: true)
     }
 
     private func trackWithResolvedDuration(_ track: Track, resolvedDurationMs: Int64) -> Track {
-        guard track.durationMs <= 0 && resolvedDurationMs > 0 else { return track }
+        guard resolvedDurationMs > 0 && resolvedDurationMs != track.durationMs else { return track }
         return Track(
             id: track.id,
             title: track.title,
@@ -1356,6 +1371,10 @@ final class PlayerController: ObservableObject {
                 }
 
                 let livePosMs = self.currentLivePositionMs()
+                self.listeningTracker.onPaused(
+                    nowMonotonicMs: self.monotonicNowMs(),
+                    positionMs: self.currentLedgerPositionMs()
+                )
                 self.resolveTask?.cancel()
                 self.resolveTask = nil
                 self.recoveryTask?.cancel()
@@ -1486,6 +1505,10 @@ final class PlayerController: ObservableObject {
                 try? await Task.sleep(nanoseconds: sleepNs)
             }
             guard !Task.isCancelled, let self else { return }
+            self.listeningTracker.onPaused(
+                nowMonotonicMs: self.monotonicNowMs(),
+                positionMs: self.currentLedgerPositionMs()
+            )
             self.pendingNetworkRecovery = nil
             self.cancelManualSwitch()
             self.wantsPlayback = false
@@ -1547,6 +1570,10 @@ final class PlayerController: ObservableObject {
         recoveryTask?.cancel()
         recoveryTask = nil
         clearPreloadedNext()
+        listeningTracker.onPaused(
+            nowMonotonicMs: monotonicNowMs(),
+            positionMs: currentLedgerPositionMs()
+        )
         detachCurrentPlayerItem()
 
         if resetRecoveryState {
@@ -2970,6 +2997,10 @@ final class PlayerController: ObservableObject {
                         }
                     }
                 case .waitingToPlayAtSpecifiedRate:
+                    self.listeningTracker.onPaused(
+                        nowMonotonicMs: self.monotonicNowMs(),
+                        positionMs: self.currentLedgerPositionMs()
+                    )
                     if self.player.currentItem != nil {
                         self.state.isBuffering = true
                         if self.player.rate > 0 {
@@ -3210,6 +3241,10 @@ final class PlayerController: ObservableObject {
             Task { @MainActor in
                 guard let self else { return }
                 if type == .began {
+                    self.listeningTracker.onPaused(
+                        nowMonotonicMs: self.monotonicNowMs(),
+                        positionMs: self.currentLedgerPositionMs()
+                    )
                     self.pendingNetworkRecovery = nil
                     self.cancelManualSwitch()
                     self.resumeAfterInterruption = self.wantsPlayback || self.state.isPlaying || self.state.isBuffering ||
@@ -3268,6 +3303,10 @@ final class PlayerController: ObservableObject {
                   reason == .oldDeviceUnavailable else { return }
             Task { @MainActor in
                 guard let self else { return }
+                self.listeningTracker.onPaused(
+                    nowMonotonicMs: self.monotonicNowMs(),
+                    positionMs: self.currentLedgerPositionMs()
+                )
                 self.pendingNetworkRecovery = nil
                 self.cancelManualSwitch()
                 self.wantsPlayback = false

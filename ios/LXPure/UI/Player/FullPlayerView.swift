@@ -38,6 +38,7 @@ struct FullPlayerView: View {
     @State private var showTranslation = true
     @State private var showQualitySheet = false
     @State private var showSleepSheet = false
+    @State private var showShareSheet = false
     @State private var artistPickerData: ArtistPickerData?
     @State private var pendingSelectedArtist: String?
     @State private var isDraggingSlider = false
@@ -306,20 +307,23 @@ struct FullPlayerView: View {
                         }
                         .padding(.vertical, 4)
 
-                        // Bottom Utility Bar (Lyrics / Translation / Playlist / Download)
-                        HStack(spacing: 12) {
+                        // Bottom Utility Bar (Lyrics / Translation / Playlist / Share / Download)
+                        HStack(spacing: 8) {
                             Button {
                                 showLyrics.toggle()
                             } label: {
-                                HStack(spacing: 5) {
+                                HStack(spacing: 4) {
                                     Image(systemName: "quote.bubble")
                                     Text(showLyrics ? "封面" : "歌词")
+                                        .lineLimit(1)
                                 }
                                 .font(.system(size: 12, weight: .semibold))
                                 .foregroundColor(showLyrics ? Color(hex: 0x38BDF8) : .white.opacity(0.75))
-                                .padding(.horizontal, 12)
+                                .padding(.horizontal, 11)
                                 .padding(.vertical, 6)
-                                .background(Color.white.opacity(showLyrics ? 0.16 : 0.08))
+                                .background {
+                                    Color.white.opacity(showLyrics ? 0.16 : 0.08)
+                                }
                                 .clipShape(Capsule())
                             }
 
@@ -331,7 +335,9 @@ struct FullPlayerView: View {
                                         .font(.system(size: 12, weight: .bold))
                                         .foregroundColor(showTranslation ? Color(hex: 0x38BDF8) : .white.opacity(0.65))
                                         .frame(width: 30, height: 30)
-                                        .background(Color.white.opacity(showTranslation ? 0.16 : 0.08))
+                                        .background {
+                                            Color.white.opacity(showTranslation ? 0.16 : 0.08)
+                                        }
                                         .clipShape(Circle())
                                 }
                             }
@@ -339,40 +345,67 @@ struct FullPlayerView: View {
                             Button {
                                 onAddToPlaylist(track)
                             } label: {
-                                HStack(spacing: 5) {
+                                HStack(spacing: 4) {
                                     Image(systemName: "text.badge.plus")
                                     Text("歌单")
+                                        .lineLimit(1)
                                 }
                                 .font(.system(size: 12, weight: .semibold))
                                 .foregroundColor(.white.opacity(0.82))
-                                .padding(.horizontal, 12)
+                                .padding(.horizontal, 11)
                                 .padding(.vertical, 6)
-                                .background(Color.white.opacity(0.08))
+                                .background {
+                                    Color.white.opacity(0.08)
+                                }
                                 .clipShape(Capsule())
                             }
+
+                            Button {
+                                showShareSheet = true
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Image(systemName: "square.and.arrow.up")
+                                    Text("分享")
+                                        .lineLimit(1)
+                                }
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundColor(.white.opacity(0.82))
+                                .padding(.horizontal, 11)
+                                .padding(.vertical, 6)
+                                .background {
+                                    Color.white.opacity(0.08)
+                                }
+                                .clipShape(Capsule())
+                            }
+                            .accessibilityLabel("分享这首歌")
 
                             if !track.isLocal {
                                 Button {
                                     onDownload(track)
                                 } label: {
-                                    HStack(spacing: 5) {
+                                    HStack(spacing: 4) {
                                         if downloadRecord?.status == .downloading || downloadRecord?.status == .queued {
                                             ProgressView().tint(.white).scaleEffect(0.7)
                                             Text("\(Int((downloadRecord?.progress ?? 0) * 100))%")
+                                                .lineLimit(1)
                                         } else if downloadRecord?.status == .completed {
                                             Image(systemName: "checkmark.circle.fill")
                                                 .foregroundColor(Color(hex: 0x34D399))
                                             Text("已离线")
+                                                .lineLimit(1)
                                         } else {
                                             Image(systemName: "arrow.down.circle")
                                             Text("离线")
+                                                .lineLimit(1)
                                         }
                                     }
                                     .font(.system(size: 12, weight: .semibold))
                                     .foregroundColor(.white.opacity(0.80))
-                                    .padding(.horizontal, 12)
+                                    .padding(.horizontal, 11)
                                     .padding(.vertical, 6)
-                                    .background(Color.white.opacity(0.08))
+                                    .background {
+                                        Color.white.opacity(0.08)
+                                    }
                                     .clipShape(Capsule())
                                 }
                             }
@@ -423,6 +456,28 @@ struct FullPlayerView: View {
                         onSwitchAlternateSource()
                         showQualitySheet = false
                     }
+                )
+                .environment(\.lxPalette, lx)
+                .preferredColorScheme(lx.isDark ? .dark : .light)
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+            }
+            .sheet(isPresented: $showShareSheet) {
+                let effectiveDurationMs: Int64 = progress.durationMs > 0
+                    ? progress.durationMs
+                    : (state.durationMs > 0 ? state.durationMs : max(track.durationMs, 0))
+                let effectivePositionMs: Int64 = {
+                    if isDraggingSlider { return Int64(max(dragPositionMs, 0)) }
+                    if let target = pendingSeekTargetMs { return max(target, 0) }
+                    return max(progress.positionMs, 0)
+                }()
+                TrackShareSheetView(
+                    track: track,
+                    lyrics: state.lyrics,
+                    activeLyricIndex: activeLyricIndex,
+                    ambientPalette: state.ambientPalette,
+                    positionMs: effectivePositionMs,
+                    durationMs: effectiveDurationMs
                 )
                 .environment(\.lxPalette, lx)
                 .preferredColorScheme(lx.isDark ? .dark : .light)

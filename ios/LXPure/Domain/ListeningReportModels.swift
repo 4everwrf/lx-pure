@@ -281,6 +281,14 @@ struct ListeningReport: Equatable, Sendable {
 
 // MARK: - Listening Session Tracker
 
+struct ActiveListeningSessionSnapshot: Equatable, Sendable {
+    let trackId: String
+    let startedAtEpochMs: Int64
+    let accumulatedMs: Int64
+    let lastPositionMs: Int64?
+    let eventId: String?
+}
+
 /// Pure, framework-independent tracker that converts live playing ticks into settled
 /// `ListeningEvent` ledger rows while filtering quick skips, preserving pause/resume continuity,
 /// and clamping sleep/clock jumps.
@@ -291,6 +299,8 @@ struct ListeningSessionTracker: Sendable {
     static let maxTickDeltaMs: Int64 = 2_000
     static let maxSingleSessionMs: Int64 = 14_400_000
     static let maxStoredEvents: Int = 50_000
+    private static let maxColdRestoreAgeMs: Int64 = 12 * 3_600_000
+    private static let pauseToEndedRecoveryWindowMs: Int64 = 3_000
 
     private var activeTrack: Track?
     private var activeEventId: String?
@@ -299,11 +309,64 @@ struct ListeningSessionTracker: Sendable {
     private var lastTickMonotonicMs: Int64?
     private var lastPositionMs: Int64?
     private var startedAtEpochMs: Int64 = 0
+    private var pausedFromMonotonicMs: Int64?
+    private var pausedFromPositionMs: Int64?
+    private var pausedAtMonotonicMs: Int64?
+    private var pausedCreditedMs: Int64 = 0
 
     init() {}
 
     var activeTrackId: String? { activeTrack?.id }
     var currentAccumulatedMs: Int64 { accumulatedMs }
+
+    func exportActiveSessionSnapshot() -> ActiveListeningSessionSnapshot? {
+        guard let track = activeTrack, accumulatedMs > 0, startedAtEpochMs > 0 else {
+            return nil
+        }
+        return ActiveListeningSessionSnapshot(
+            trackId: track.id,
+            startedAtEpochMs: startedAtEpochMs,
+            accumulatedMs: min(accumulatedMs, Self.maxSingleSessionMs),
+            lastPositionMs: lastPositionMs,
+            eventId: activeEventId
+        )
+    }
+
+    @discardableResult
+    mutating func restorePausedSession(
+        track: Track,
+        startedAtEpochMs: Int64,
+        accumulatedMs: Int64,
+        lastPositionMs: Int64?,
+        eventId: String? = nil,
+        nowEpochMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000),
+        timeZone: TimeZone = .current
+    ) -> Bool {
+        guard startedAtEpochMs > 0,
+              accumulatedMs >= 1,
+              accumulatedMs <= Self.maxSingleSessionMs,
+              nowEpochMs >= startedAtEpochMs,
+              (nowEpochMs - startedAtEpochMs) <= Self.maxColdRestoreAgeMs else {
+            return false
+        }
+        let startParts = ListeningCalendarHelper.dateParts(fromEpochMs: startedAtEpochMs, timeZone: timeZone)
+        let nowParts = ListeningCalendarHelper.dateParts(fromEpochMs: nowEpochMs, timeZone: timeZone)
+        guard startParts.dayKey == nowParts.dayKey else {
+            return false
+        }
+
+        let cleanEventId = eventId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        activeTrack = track
+        activeEventId = (cleanEventId?.isEmpty == false) ? cleanEventId : UUID().uuidString
+        self.accumulatedMs = accumulatedMs
+        self.startedAtEpochMs = startedAtEpochMs
+        self.lastTickMonotonicMs = nil
+        self.lastPositionMs = lastPositionMs.flatMap { $0 >= 0 ? $0 : nil }
+        let threshold = Self.effectiveThresholdMs(forTrackDurationMs: track.durationMs)
+        self.lastCheckpointedMs = accumulatedMs >= threshold ? accumulatedMs : 0
+        clearPauseRecoveryAnchor()
+        return true
+    }
 
     static func effectiveThresholdMs(forTrackDurationMs durationMs: Int64) -> Int64 {
         if durationMs >= 1 && durationMs <= shortTrackDurationLimitMs {
@@ -320,6 +383,7 @@ struct ListeningSessionTracker: Sendable {
         timeZone: TimeZone = .current,
         positionMs: Int64? = nil
     ) -> ListeningEvent? {
+        clearPauseRecoveryAnchor()
         if let existing = activeTrack {
             if existing.id != track.id {
                 let settled = flush(nowEpochMs: nowEpochMs, timeZone: timeZone)
@@ -346,13 +410,32 @@ struct ListeningSessionTracker: Sendable {
     }
 
     mutating func onPaused(nowMonotonicMs: Int64? = nil, positionMs: Int64? = nil) {
-        if let nowMono = nowMonotonicMs, lastTickMonotonicMs != nil {
+        if let nowMono = nowMonotonicMs, let prevMono = lastTickMonotonicMs {
+            let prevPos = lastPositionMs
+            let accBefore = accumulatedMs
             advanceElapsed(nowMonotonicMs: nowMono, positionMs: positionMs)
+            let credited = max(accumulatedMs - accBefore, 0)
+            if let prevPos {
+                pausedFromMonotonicMs = prevMono
+                pausedFromPositionMs = prevPos
+                pausedAtMonotonicMs = nowMono
+                pausedCreditedMs = credited
+            } else {
+                clearPauseRecoveryAnchor()
+            }
+        } else {
+            if lastTickMonotonicMs != nil {
+                clearPauseRecoveryAnchor()
+            }
+            if let pos = positionMs, pos >= 0 {
+                lastPositionMs = pos
+            }
         }
         lastTickMonotonicMs = nil
     }
 
     mutating func onSeeked(oldPositionMs: Int64?, newPositionMs: Int64, nowMonotonicMs: Int64) {
+        clearPauseRecoveryAnchor()
         if lastTickMonotonicMs != nil {
             let validOldPos = oldPositionMs.flatMap { $0 >= 0 ? $0 : nil }
             advanceElapsed(nowMonotonicMs: nowMonotonicMs, positionMs: validOldPos)
@@ -380,6 +463,19 @@ struct ListeningSessionTracker: Sendable {
         }
         if let nowMono = nowMonotonicMs, lastTickMonotonicMs != nil {
             advanceElapsed(nowMonotonicMs: nowMono, positionMs: finalPositionMs)
+        } else if let nowMono = nowMonotonicMs,
+                  let finalPos = finalPositionMs,
+                  let pausedAt = pausedAtMonotonicMs,
+                  let fromMono = pausedFromMonotonicMs,
+                  let fromPos = pausedFromPositionMs,
+                  nowMono >= pausedAt,
+                  (nowMono - pausedAt) <= Self.pauseToEndedRecoveryWindowMs,
+                  finalPos > fromPos {
+            let wallDelta = min(max(pausedAt - fromMono, 0), Self.maxSingleSessionMs)
+            let posDelta = finalPos - fromPos
+            let desired = min(posDelta, wallDelta * 2 + 1_500)
+            let extra = max(desired - pausedCreditedMs, 0)
+            accumulatedMs = min(accumulatedMs + extra, Self.maxSingleSessionMs)
         }
         let listened = min(max(accumulatedMs, 0), Self.maxSingleSessionMs)
         let startEpoch = startedAtEpochMs > 0 ? startedAtEpochMs : nowEpochMs
@@ -472,6 +568,7 @@ struct ListeningSessionTracker: Sendable {
         lastTickMonotonicMs = nowMonotonicMs
         lastPositionMs = positionMs.flatMap { $0 >= 0 ? $0 : nil }
         startedAtEpochMs = nowEpochMs
+        clearPauseRecoveryAnchor()
     }
 
     private mutating func reset() {
@@ -482,6 +579,14 @@ struct ListeningSessionTracker: Sendable {
         lastTickMonotonicMs = nil
         lastPositionMs = nil
         startedAtEpochMs = 0
+        clearPauseRecoveryAnchor()
+    }
+
+    private mutating func clearPauseRecoveryAnchor() {
+        pausedFromMonotonicMs = nil
+        pausedFromPositionMs = nil
+        pausedAtMonotonicMs = nil
+        pausedCreditedMs = 0
     }
 
     private func mergeImprovedMetadata(current: Track, latest: Track) -> Track {
@@ -1162,10 +1267,12 @@ enum ListeningReportBuilder {
             activeDays: activeDays,
             longestStreakDays: longestStreakDays,
             hourlyMinutes: hourly.hourlyMinutes,
+            hourlyMs: hourlyMs,
             peakHour: hourly.peakHour,
             peakHourLabel: hourly.peakHourLabel,
             lateNightTrack: lateNightTrack,
             monthlyMinutes: monthly.monthlyMinutes,
+            monthlyMs: monthlyMs,
             peakMonth: monthly.peakMonth,
             platformCounts: platformCounts,
             favoritesCount: favoritesCount,
@@ -1315,10 +1422,12 @@ enum ListeningReportBuilder {
             activeDays: activeDays,
             longestStreakDays: longestStreakDays,
             hourlyMinutes: hourly.hourlyMinutes,
+            hourlyMs: hourlyMs,
             peakHour: hourly.peakHour,
             peakHourLabel: hourly.peakHourLabel,
             lateNightTrack: lateNightTrack,
             monthlyMinutes: monthly.monthlyMinutes,
+            monthlyMs: monthlyMs,
             peakMonth: monthly.peakMonth,
             platformCounts: platformCounts,
             favoritesCount: favoritesCount,
@@ -1368,10 +1477,12 @@ enum ListeningReportBuilder {
             activeDays: 1,
             longestStreakDays: 1,
             hourlyMinutes: [Int](repeating: 0, count: 24),
+            hourlyMs: [Int64](repeating: 0, count: 24),
             peakHour: nil,
             peakHourLabel: nil,
             lateNightTrack: nil,
             monthlyMinutes: [Int](repeating: 0, count: 12),
+            monthlyMs: [Int64](repeating: 0, count: 12),
             peakMonth: nil,
             platformCounts: platformCounts,
             favoritesCount: favorites.count,
@@ -1396,10 +1507,12 @@ enum ListeningReportBuilder {
         activeDays: Int,
         longestStreakDays: Int,
         hourlyMinutes: [Int],
+        hourlyMs: [Int64],
         peakHour: Int?,
         peakHourLabel: String?,
         lateNightTrack: RankedTrackStat?,
         monthlyMinutes: [Int],
+        monthlyMs: [Int64],
         peakMonth: Int?,
         platformCounts: [MusicSource: Int],
         favoritesCount: Int,
@@ -1419,7 +1532,7 @@ enum ListeningReportBuilder {
             .first(where: { $0.playCount >= 2 })?
             .toRankedTrackStat()
 
-        let quarterlyMinutes = buildQuarterlyMinutes(from: monthlyMinutes)
+        let quarterlyMinutes = buildQuarterlyMinutes(fromMonthlyMs: monthlyMs)
 
         let (topArtists, uniqueArtistCount) = buildArtistStats(trackAccums: trackAccums)
 
@@ -1462,7 +1575,8 @@ enum ListeningReportBuilder {
             deepSessionCount: exactTelemetry.sessions.deepSessionCount,
             longestSessionMs: exactTelemetry.sessions.longestSessionMs,
             lateNightTrack: lateNightTrack,
-            totalListenedMs: totalListenedMs
+            totalListenedMs: totalListenedMs,
+            hourlyMs: hourlyMs
         )
 
         let closingQuote = resolveClosingQuote(
@@ -1711,23 +1825,30 @@ enum ListeningReportBuilder {
         deepSessionCount: Int = 0,
         longestSessionMs: Int64 = 0,
         lateNightTrack: RankedTrackStat? = nil,
-        totalListenedMs: Int64 = 0
+        totalListenedMs: Int64 = 0,
+        hourlyMs: [Int64]? = nil
     ) -> MusicPersona {
+        let exactTotalHourlyMs: Int64 = (hourlyMs?.count == 24)
+            ? (hourlyMs?.reduce(Int64(0)) { $0 + max($1, 0) } ?? 0)
+            : 0
+        let useExactHourlyMs = hasPreciseHourlyData && exactTotalHourlyMs > 0 && hourlyMs?.count == 24
         let totalHourly = hourlyMinutes.reduce(0, +)
-        let hasValidHourly = hasPreciseHourlyData && totalHourly > 0 && hourlyMinutes.count == 24
+        let hasValidHourly = useExactHourlyMs || (hasPreciseHourlyData && totalHourly > 0 && hourlyMinutes.count == 24)
 
-        let lateNightRatio: Double = hasValidHourly
-            ? Double([22, 23, 0, 1, 2, 3, 4].reduce(0) { $0 + hourlyMinutes[$1] }) / Double(totalHourly)
-            : 0.0
-        let morningRatio: Double = hasValidHourly
-            ? Double((5...9).reduce(0) { $0 + hourlyMinutes[$1] }) / Double(totalHourly)
-            : 0.0
-        let afternoonRatio: Double = hasValidHourly
-            ? Double((12...17).reduce(0) { $0 + hourlyMinutes[$1] }) / Double(totalHourly)
-            : 0.0
-        let eveningRatio: Double = hasValidHourly
-            ? Double((18...21).reduce(0) { $0 + hourlyMinutes[$1] }) / Double(totalHourly)
-            : 0.0
+        func ratioForHours(_ hours: [Int]) -> Double {
+            guard hasValidHourly else { return 0.0 }
+            if useExactHourlyMs, let exact = hourlyMs {
+                let sumMs = hours.reduce(Int64(0)) { $0 + max(exact[$1], 0) }
+                return Double(sumMs) / Double(exactTotalHourlyMs)
+            }
+            let sumMin = hours.reduce(0) { $0 + hourlyMinutes[$1] }
+            return Double(sumMin) / Double(totalHourly)
+        }
+
+        let lateNightRatio = ratioForHours([22, 23, 0, 1, 2, 3, 4])
+        let morningRatio = ratioForHours(Array(5...9))
+        let afternoonRatio = ratioForHours(Array(12...17))
+        let eveningRatio = ratioForHours(Array(18...21))
 
         let topTrackPlays = topTracks.first?.playCount ?? 0
         let repeatLoyalty = Double(topTrackPlays) / Double(max(totalPlayCount, 1))
@@ -2299,19 +2420,19 @@ enum ListeningReportBuilder {
         var sessionDurations: [Int64] = []
         sessionDurations.reserveCapacity(sortedByStart.count)
         var currentSessionMs = max(sortedByStart[0].listenedMs, 0)
+        var prevEnd = sortedByStart[0].startedAt + currentSessionMs
 
         for idx in 1..<sortedByStart.count {
-            let prev = sortedByStart[idx - 1]
             let next = sortedByStart[idx]
-            let prevEnd = prev.startedAt + max(prev.listenedMs, 0)
-            let gapMs = next.startedAt - prevEnd
             let nextMs = max(next.listenedMs, 0)
+            let gapMs = next.startedAt - prevEnd
             if gapMs <= sessionGapLimitMs {
                 currentSessionMs += nextMs
             } else {
                 sessionDurations.append(currentSessionMs)
                 currentSessionMs = nextMs
             }
+            prevEnd = max(prevEnd, next.startedAt + nextMs)
         }
         sessionDurations.append(currentSessionMs)
 
@@ -2347,12 +2468,12 @@ enum ListeningReportBuilder {
         )
     }
 
-    private static func buildQuarterlyMinutes(from monthlyMinutes: [Int]) -> [Int] {
-        var q = [0, 0, 0, 0]
-        for idx in 0..<min(monthlyMinutes.count, 12) {
-            q[idx / 3] += max(monthlyMinutes[idx], 0)
+    private static func buildQuarterlyMinutes(fromMonthlyMs monthlyMs: [Int64]) -> [Int] {
+        var qMs: [Int64] = [0, 0, 0, 0]
+        for idx in 0..<min(monthlyMs.count, 12) {
+            qMs[idx / 3] += max(monthlyMs[idx], 0)
         }
-        return q
+        return qMs.map { msToDisplayMinutes($0) }
     }
 
     private static func sortTrackAccums(_ list: [TrackAccum]) -> [TrackAccum] {

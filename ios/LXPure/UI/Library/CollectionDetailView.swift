@@ -65,6 +65,35 @@ enum PlaylistTrackSearchHelper {
     }
 }
 
+struct PlaylistPlaybackActionButton: View {
+    let title: String
+    let systemImage: String
+    var isDisabled: Bool = false
+    let action: () -> Void
+
+    @Environment(\.lxPalette) private var lx
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 6) {
+                Image(systemName: systemImage)
+                Text(title)
+                    .lineLimit(1)
+            }
+            .font(.system(size: 14, weight: .semibold))
+            .lineLimit(1)
+            .foregroundColor(lx.accent)
+            .frame(maxWidth: .infinity, minHeight: 42)
+            .padding(.horizontal, 12)
+            .background(lx.accentSoft)
+            .clipShape(Capsule())
+            .opacity(isDisabled ? 0.45 : 1)
+        }
+        .buttonStyle(.plain)
+        .disabled(isDisabled)
+    }
+}
+
 struct CollectionDetailView: View {
     let title: String
     let subtitle: String
@@ -81,6 +110,8 @@ struct CollectionDetailView: View {
     var enableExportAction: Bool = false
     var shareableSourceUrl: String? = nil
     let onPlayTracks: ([Track], Int) -> Void
+    var onPlayAllTracks: (([Track]) -> Void)? = nil
+    var onShufflePlayTracks: (([Track]) -> Void)? = nil
     let onTrackMore: (Track) -> Void
     var onScanLocal: (() -> Void)? = nil
     var onImportLocalFiles: (([URL]) -> Void)? = nil
@@ -345,76 +376,139 @@ struct CollectionDetailView: View {
 
     @ViewBuilder
     private func actionHeaderBar(displayedCount: Int) -> some View {
+        if isLocalCollection {
+            localActionHeaderBar(displayedCount: displayedCount)
+        } else {
+            standardActionHeaderBar(displayedCount: displayedCount)
+        }
+    }
+
+    private func standardActionHeaderBar(displayedCount: Int) -> some View {
         HStack(spacing: 10) {
             if !tracks.isEmpty {
                 if isFilteringActive {
                     if displayedCount > 0 {
-                        Text("找到 \(displayedCount) 首匹配歌曲 · 点击播放将保留完整歌单队列")
-                            .font(.system(size: 12, weight: .medium))
-                            .foregroundColor(lx.textSecondary)
+                        filteringHintText(displayedCount: displayedCount)
                     }
+                    Spacer(minLength: 0)
                 } else {
-                    Button {
-                        onPlayTracks(tracks, 0)
-                    } label: {
-                        HStack(spacing: 6) {
-                            Image(systemName: "play.fill")
-                            Text("播放全部 (\(tracks.count))")
-                        }
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundColor(lx.onAccent)
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 9)
-                        .background(lx.accent)
-                        .clipShape(Capsule())
+                    playAllButton
+                    if onShufflePlayTracks != nil {
+                        shufflePlayButton
                     }
                 }
+            } else {
+                Spacer(minLength: 0)
             }
-
-            if isLocalCollection {
-                Button {
-                    showAudioFileImporter = true
-                } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: "plus")
-                        Text("导入音频")
-                    }
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundColor(lx.accent)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 9)
-                    .background(lx.accentSoft)
-                    .clipShape(Capsule())
-                }
-
-                Button {
-                    onScanLocal?()
-                } label: {
-                    if isScanningLocal {
-                        ProgressView().tint(lx.accent).frame(width: 32, height: 32)
-                    } else {
-                        Image(systemName: "arrow.clockwise")
-                            .font(.system(size: 14, weight: .semibold))
-                            .foregroundColor(lx.textPrimary)
-                            .frame(width: 34, height: 34)
-                            .background(lx.surfaceElevated)
-                            .clipShape(Circle())
-                    }
-                }
-            }
-
-            Spacer()
 
             if canClearHistory && !tracks.isEmpty {
-                Button("清空", role: .destructive) {
-                    onClearHistory?()
-                }
-                .font(.system(size: 13, weight: .medium))
-                .foregroundColor(lx.danger)
+                clearHistoryButton
             }
         }
         .padding(.horizontal, 18)
         .padding(.vertical, 12)
+    }
+
+    @ViewBuilder
+    private func localActionHeaderBar(displayedCount: Int) -> some View {
+        if tracks.isEmpty {
+            HStack(spacing: 10) {
+                localImportAndScanControls
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 18)
+            .padding(.vertical, 12)
+        } else {
+            VStack(alignment: .leading, spacing: 10) {
+                if isFilteringActive {
+                    if displayedCount > 0 {
+                        filteringHintText(displayedCount: displayedCount)
+                    }
+                } else {
+                    HStack(spacing: 10) {
+                        playAllButton
+                        if onShufflePlayTracks != nil {
+                            shufflePlayButton
+                        }
+                    }
+                }
+
+                HStack(spacing: 10) {
+                    localImportAndScanControls
+                    Spacer(minLength: 0)
+                }
+            }
+            .padding(.horizontal, 18)
+            .padding(.vertical, 12)
+        }
+    }
+
+    private func filteringHintText(displayedCount: Int) -> some View {
+        Text("找到 \(displayedCount) 首匹配歌曲 · 点击播放将保留完整歌单队列")
+            .font(.system(size: 12, weight: .medium))
+            .foregroundColor(lx.textSecondary)
+    }
+
+    private var playAllButton: some View {
+        PlaylistPlaybackActionButton(title: "播放全部", systemImage: "play.fill") {
+            if let onPlayAllTracks {
+                onPlayAllTracks(tracks)
+            } else {
+                onPlayTracks(tracks, 0)
+            }
+        }
+    }
+
+    private var shufflePlayButton: some View {
+        PlaylistPlaybackActionButton(title: "随机播放", systemImage: "shuffle") {
+            onShufflePlayTracks?(tracks)
+        }
+    }
+
+    @ViewBuilder
+    private var localImportAndScanControls: some View {
+        Button {
+            showAudioFileImporter = true
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: "plus")
+                Text("导入音频")
+                    .lineLimit(1)
+            }
+            .font(.system(size: 13, weight: .semibold))
+            .lineLimit(1)
+            .foregroundColor(lx.textPrimary)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
+            .background(lx.surfaceElevated)
+            .clipShape(Capsule())
+            .overlay(Capsule().stroke(lx.hairline, lineWidth: 0.8))
+        }
+
+        Button {
+            onScanLocal?()
+        } label: {
+            if isScanningLocal {
+                ProgressView().tint(lx.accent).frame(width: 32, height: 32)
+            } else {
+                Image(systemName: "arrow.clockwise")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundColor(lx.textPrimary)
+                    .frame(width: 34, height: 34)
+                    .background(lx.surfaceElevated)
+                    .clipShape(Circle())
+            }
+        }
+    }
+
+    private var clearHistoryButton: some View {
+        Button("清空", role: .destructive) {
+            onClearHistory?()
+        }
+        .font(.system(size: 13, weight: .medium))
+        .lineLimit(1)
+        .foregroundColor(lx.danger)
+        .fixedSize(horizontal: true, vertical: false)
     }
 
     private var emptyCollectionCard: some View {

@@ -611,6 +611,28 @@ final class PlayerController: ObservableObject {
         center.nextTrackCommand.isEnabled = next
     }
 
+    nonisolated static func pickShuffleStartIndex(
+        tracks: [Track],
+        currentTrackId: String?,
+        using rng: inout some RandomNumberGenerator
+    ) -> Int? {
+        guard !tracks.isEmpty else { return nil }
+        if tracks.count == 1 { return 0 }
+        let candidates = tracks.indices.filter { tracks[$0].id != currentTrackId }
+        if !candidates.isEmpty {
+            return candidates[Int.random(in: 0..<candidates.count, using: &rng)]
+        }
+        return Int.random(in: 0..<tracks.count, using: &rng)
+    }
+
+    nonisolated static func pickShuffleStartIndex(
+        tracks: [Track],
+        currentTrackId: String?
+    ) -> Int? {
+        var rng = SystemRandomNumberGenerator()
+        return pickShuffleStartIndex(tracks: tracks, currentTrackId: currentTrackId, using: &rng)
+    }
+
     func playTrack(_ track: Track, inQueue queue: [Track]? = nil, queueSource: PlaybackQueueSource? = nil) {
         if let queue, !queue.isEmpty {
             let idx = queue.firstIndex(where: { $0.id == track.id }) ?? 0
@@ -621,25 +643,84 @@ final class PlayerController: ObservableObject {
     }
 
     func playTracks(_ tracks: [Track], startIndex: Int = 0, queueSource: PlaybackQueueSource? = nil) {
+        playTracksInternal(
+            tracks,
+            startIndex: startIndex,
+            queueSource: queueSource,
+            repeatModeOverride: nil
+        )
+    }
+
+    func playAllTracks(_ tracks: [Track], queueSource: PlaybackQueueSource? = nil) {
+        guard !tracks.isEmpty else { return }
+        let targetRepeatMode: RepeatMode
+        switch state.repeatMode {
+        case .shuffle, .singleLoop:
+            targetRepeatMode = .listLoop
+        case .listLoop, .sequential:
+            targetRepeatMode = state.repeatMode
+        }
+        playTracksInternal(
+            tracks,
+            startIndex: 0,
+            queueSource: queueSource,
+            repeatModeOverride: targetRepeatMode
+        )
+    }
+
+    func shufflePlayTracks(_ tracks: [Track], queueSource: PlaybackQueueSource? = nil) {
+        var rng = SystemRandomNumberGenerator()
+        shufflePlayTracks(tracks, queueSource: queueSource, using: &rng)
+    }
+
+    func shufflePlayTracks<G: RandomNumberGenerator>(
+        _ tracks: [Track],
+        queueSource: PlaybackQueueSource? = nil,
+        using rng: inout G
+    ) {
+        guard !tracks.isEmpty else { return }
+        let startIndex = Self.pickShuffleStartIndex(
+            tracks: tracks,
+            currentTrackId: state.currentTrack?.id,
+            using: &rng
+        ) ?? 0
+        playTracksInternal(
+            tracks,
+            startIndex: startIndex,
+            queueSource: queueSource,
+            repeatModeOverride: .shuffle
+        )
+    }
+
+    private func playTracksInternal(
+        _ tracks: [Track],
+        startIndex: Int = 0,
+        queueSource: PlaybackQueueSource? = nil,
+        repeatModeOverride: RepeatMode? = nil
+    ) {
         guard !tracks.isEmpty else { return }
         pendingNetworkRecovery = nil
         hasUserInitiatedPlayback = true
         hasHandledLaunchAutoPlay = true
         let safeIndex = min(max(startIndex, 0), tracks.count - 1)
+        let effectiveRepeatMode = repeatModeOverride ?? state.repeatMode
         if resolveTask != nil &&
             state.currentTrack?.id == tracks[safeIndex].id &&
             state.queue.count == tracks.count &&
-            state.currentIndex == safeIndex {
+            state.currentIndex == safeIndex &&
+            state.repeatMode == effectiveRepeatMode {
             // Avoid cancelling and restarting an identical in-flight stream resolution on rapid double-taps
             return
         }
+        cancelPendingAutoSkipCountdown()
         flushListeningSession()
         cancelManualSwitch()
         resetTrackSourceLock()
         autoSkippedTrackIndices.removeAll()
         pendingQualityOverride = nil
         clearPreloadedNext()
-        queueNavigator.onQueueReplaced(queueSize: tracks.count, startIndex: safeIndex, mode: state.repeatMode)
+        queueNavigator.onQueueReplaced(queueSize: tracks.count, startIndex: safeIndex, mode: effectiveRepeatMode)
+        state.repeatMode = effectiveRepeatMode
         state.queue = tracks
         state.currentIndex = safeIndex
         state.queueSource = queueSource

@@ -1470,7 +1470,9 @@ class ListeningReportAndTrackerTest {
 
         assertTrue("TODAY long poster should exceed 2200px, got $todayH", todayH in 2200..ListeningReportPosterRenderer.MAX_POSTER_HEIGHT)
         assertTrue("MONTH long poster should render all 6 full bands (>= 3300px), got $monthH", monthH in 3300..ListeningReportPosterRenderer.MAX_POSTER_HEIGHT)
-        assertTrue("YEAR long poster should render full art book (>= 3400px), got $yearH", yearH in 3400..ListeningReportPosterRenderer.MAX_POSTER_HEIGHT)
+        assertTrue("YEAR long poster should render full 8-band art book (>= 3400px) within the annual cap, got $yearH", yearH in 3400..ListeningReportPosterRenderer.MAX_ANNUAL_POSTER_HEIGHT)
+        // Today / monthly keep the original 4600 cap; the annual-only cap must not leak into them
+        assertEquals(4600, ListeningReportPosterRenderer.MAX_POSTER_HEIGHT)
     }
 
     @Test

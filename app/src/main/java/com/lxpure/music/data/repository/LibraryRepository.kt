@@ -22,6 +22,8 @@ import com.lxpure.music.domain.model.ListeningReport
 import com.lxpure.music.domain.model.ListeningReportBuilder
 import com.lxpure.music.domain.model.ListeningReportPeriod
 import com.lxpure.music.domain.model.MAX_STORED_EVENTS
+import com.lxpure.music.domain.model.PlaybackQueueSource
+import com.lxpure.music.domain.model.QueueSourceType
 import com.lxpure.music.domain.model.Track
 import com.lxpure.music.domain.model.UserPlaylist
 import kotlinx.coroutines.Dispatchers
@@ -47,6 +49,13 @@ sealed class CreatePlaylistResult {
         val truncatedTrackCount: Int = 0
     ) : CreatePlaylistResult()
     data class LimitReached(val maxAllowed: Int) : CreatePlaylistResult()
+}
+
+sealed class RenamePlaylistResult {
+    data class Renamed(val newName: String) : RenamePlaylistResult()
+    data object Unchanged : RenamePlaylistResult()
+    data object InvalidName : RenamePlaylistResult()
+    data object NotFound : RenamePlaylistResult()
 }
 
 data class AddTracksResult(
@@ -119,6 +128,32 @@ class LibraryRepository(private val db: AppDatabase) {
 
         fun normalizePlaylistName(rawName: String): String =
             rawName.trim().take(MAX_PLAYLIST_NAME_LENGTH).trim().ifBlank { "未命名歌单" }
+
+        fun normalizeRenamePlaylistName(rawName: String): String? {
+            val truncated = rawName.trim().take(MAX_PLAYLIST_NAME_LENGTH)
+            val safe = if (truncated.isNotEmpty() && truncated.last().isHighSurrogate()) {
+                truncated.dropLast(1)
+            } else {
+                truncated
+            }
+            return safe.trim().ifEmpty { null }
+        }
+
+        fun resolveLiveQueueSource(
+            queueSource: PlaybackQueueSource?,
+            playlists: List<UserPlaylist>
+        ): PlaybackQueueSource? {
+            if (queueSource == null || queueSource.type != QueueSourceType.USER_PLAYLIST) {
+                return queueSource
+            }
+            val playlistId = queueSource.userPlaylistId ?: return queueSource
+            val live = playlists.firstOrNull { it.id == playlistId } ?: return queueSource
+            return if (live.name != queueSource.title) {
+                queueSource.copy(title = live.name)
+            } else {
+                queueSource
+            }
+        }
 
         /**
          * Computes the starting `position` value for inserting [insertCount] tracks.
@@ -402,6 +437,33 @@ class LibraryRepository(private val db: AppDatabase) {
     suspend fun removeTrackFromPlaylist(playlistId: Long, trackId: String) {
         db.playlistDao().removeTrack(playlistId, trackId)
     }
+
+    internal suspend fun renamePlaylistInternal(
+        playlistId: Long,
+        rawName: String,
+        runInTransaction: suspend (suspend () -> RenamePlaylistResult) -> RenamePlaylistResult = { block ->
+            db.withTransaction { block() }
+        }
+    ): RenamePlaylistResult = withContext(Dispatchers.IO) {
+        val normalized = normalizeRenamePlaylistName(rawName)
+            ?: return@withContext RenamePlaylistResult.InvalidName
+        runInTransaction {
+            val existing = db.playlistDao().getById(playlistId)
+                ?: return@runInTransaction RenamePlaylistResult.NotFound
+            if (existing.name == normalized) {
+                return@runInTransaction RenamePlaylistResult.Unchanged
+            }
+            val updatedRows = db.playlistDao().updateName(playlistId, normalized)
+            if (updatedRows <= 0) {
+                RenamePlaylistResult.NotFound
+            } else {
+                RenamePlaylistResult.Renamed(normalized)
+            }
+        }
+    }
+
+    suspend fun renamePlaylist(playlistId: Long, rawName: String): RenamePlaylistResult =
+        renamePlaylistInternal(playlistId, rawName)
 
     suspend fun deletePlaylist(playlistId: Long) = withContext(Dispatchers.IO) {
         db.withTransaction {

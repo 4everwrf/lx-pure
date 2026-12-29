@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -36,11 +37,13 @@ import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Shuffle
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -103,6 +106,7 @@ fun CollectionDetailScreen(
     onPlayAll: () -> Unit,
     onPlayTrackAt: (Int) -> Unit,
     onTrackMore: (Track) -> Unit,
+    onShufflePlay: (() -> Unit)? = null,
     onScanLocal: (() -> Unit)? = null,
     onClearAction: (() -> Unit)? = null,
     onDeletePlaylist: (() -> Unit)? = null,
@@ -438,20 +442,22 @@ fun CollectionDetailScreen(
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .padding(horizontal = 18.dp, vertical = 10.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    Button(
+                                    PlaylistPlaybackActionButton(
+                                        text = "播放全部",
+                                        icon = Icons.Rounded.PlayArrow,
                                         onClick = onPlayAll,
-                                        shape = RoundedCornerShape(50),
-                                        colors = ButtonDefaults.buttonColors(
-                                            containerColor = lxColors.accent,
-                                            contentColor = MaterialTheme.colorScheme.onPrimary
-                                        ),
-                                        contentPadding = PaddingValues(horizontal = 20.dp, vertical = 10.dp)
-                                    ) {
-                                        Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(20.dp))
-                                        Spacer(Modifier.width(6.dp))
-                                        Text("播放全部 (${tracks.size})")
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    if (onShufflePlay != null) {
+                                        PlaylistPlaybackActionButton(
+                                            text = "随机播放",
+                                            icon = Icons.Rounded.Shuffle,
+                                            onClick = onShufflePlay,
+                                            modifier = Modifier.weight(1f)
+                                        )
                                     }
                                 }
                             } else {
@@ -582,6 +588,40 @@ fun CollectionDetailScreen(
 }
 
 @Composable
+internal fun PlaylistPlaybackActionButton(
+    text: String,
+    icon: ImageVector,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true
+) {
+    val lxColors = LocalLxColors.current
+    FilledTonalButton(
+        onClick = onClick,
+        enabled = enabled,
+        modifier = modifier.heightIn(min = 42.dp),
+        shape = RoundedCornerShape(50),
+        colors = ButtonDefaults.filledTonalButtonColors(
+            containerColor = lxColors.accentSoft,
+            contentColor = lxColors.accent,
+            disabledContainerColor = lxColors.accentSoft.copy(alpha = 0.45f),
+            disabledContentColor = lxColors.accent.copy(alpha = 0.45f)
+        ),
+        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp)
+    ) {
+        Icon(icon, contentDescription = null, modifier = Modifier.size(18.dp))
+        Spacer(Modifier.width(6.dp))
+        Text(
+            text = text,
+            style = MaterialTheme.typography.labelLarge,
+            maxLines = 1,
+            softWrap = false,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
+}
+
+@Composable
 private fun ExportActionSheetRow(
     icon: ImageVector,
     title: String,
@@ -632,6 +672,7 @@ fun DownloadsDetailScreen(
     onBack: () -> Unit,
     onPlayTrack: (Track) -> Unit,
     onPlayAllCompleted: ((List<Track>) -> Unit)? = null,
+    onShufflePlayCompleted: ((List<Track>) -> Unit)? = null,
     onRetryDownload: ((Track) -> Unit)? = null,
     onDeleteDownload: (String) -> Unit
 ) {
@@ -666,26 +707,30 @@ fun DownloadsDetailScreen(
             }
         } else {
             LazyColumn(contentPadding = PaddingValues(bottom = bottomPadding)) {
-                if (completedTracks.isNotEmpty() && onPlayAllCompleted != null) {
+                if (completedTracks.isNotEmpty() && (onPlayAllCompleted != null || onShufflePlayCompleted != null)) {
                     item {
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .padding(horizontal = 18.dp, vertical = 10.dp),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Button(
-                                onClick = { onPlayAllCompleted(completedTracks) },
-                                shape = RoundedCornerShape(50),
-                                colors = ButtonDefaults.buttonColors(
-                                    containerColor = lxColors.accent,
-                                    contentColor = MaterialTheme.colorScheme.onPrimary
-                                ),
-                                contentPadding = PaddingValues(horizontal = 20.dp, vertical = 10.dp)
-                            ) {
-                                Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(20.dp))
-                                Spacer(Modifier.width(6.dp))
-                                Text("播放全部 (${completedTracks.size})")
+                            if (onPlayAllCompleted != null) {
+                                PlaylistPlaybackActionButton(
+                                    text = "播放全部",
+                                    icon = Icons.Rounded.PlayArrow,
+                                    onClick = { onPlayAllCompleted(completedTracks) },
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+                            if (onShufflePlayCompleted != null) {
+                                PlaylistPlaybackActionButton(
+                                    text = "随机播放",
+                                    icon = Icons.Rounded.Shuffle,
+                                    onClick = { onShufflePlayCompleted(completedTracks) },
+                                    modifier = Modifier.weight(1f)
+                                )
                             }
                         }
                     }

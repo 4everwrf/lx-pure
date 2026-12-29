@@ -295,14 +295,36 @@ internal struct ReportPosterDownloadColophon: View {
     let dividerHeight: CGFloat
     let titleFont: Font
     let titleColor: Color
-    let taglineColor: Color
     let urlColor: Color
-    let stampText: String
-    let stampColor: Color
     let qrBorderColor: Color
     let qrBorderWidth: CGFloat
     let qrCornerRadius: CGFloat
     let captionColor: Color
+
+    init(
+        dividerColor: Color,
+        dividerHeight: CGFloat,
+        titleFont: Font,
+        titleColor: Color,
+        taglineColor: Color = .clear,
+        urlColor: Color,
+        stampText: String = "",
+        stampColor: Color = .clear,
+        qrBorderColor: Color,
+        qrBorderWidth: CGFloat,
+        qrCornerRadius: CGFloat,
+        captionColor: Color
+    ) {
+        self.dividerColor = dividerColor
+        self.dividerHeight = dividerHeight
+        self.titleFont = titleFont
+        self.titleColor = titleColor
+        self.urlColor = urlColor
+        self.qrBorderColor = qrBorderColor
+        self.qrBorderWidth = qrBorderWidth
+        self.qrCornerRadius = qrCornerRadius
+        self.captionColor = captionColor
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 9) {
@@ -311,30 +333,17 @@ internal struct ReportPosterDownloadColophon: View {
                 .frame(height: dividerHeight)
 
             HStack(alignment: .center, spacing: 12) {
-                VStack(alignment: .leading, spacing: 3) {
+                VStack(alignment: .leading, spacing: 4.5) {
                     Text(ReportPosterQRCode.projectBrandTitle)
                         .font(titleFont)
                         .foregroundColor(titleColor)
                         .lineLimit(1)
 
-                    Text(ReportPosterQRCode.projectTagline)
-                        .font(.system(size: 7.5, weight: .medium))
-                        .foregroundColor(taglineColor)
-                        .lineLimit(2)
-                        .fixedSize(horizontal: false, vertical: true)
-
                     Text(ReportPosterQRCode.downloadDisplayUrl)
-                        .font(.system(size: 7.5, weight: .semibold, design: .monospaced))
+                        .font(.system(size: 8.5, weight: .bold, design: .monospaced))
                         .foregroundColor(urlColor)
                         .lineLimit(1)
-                        .minimumScaleFactor(0.82)
-                        .padding(.top, 1)
-
-                    Text(stampText)
-                        .font(.system(size: 6.8, weight: .medium, design: .monospaced))
-                        .foregroundColor(stampColor)
-                        .lineLimit(1)
-                        .padding(.top, 1)
+                        .minimumScaleFactor(0.78)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
 
@@ -400,7 +409,11 @@ private struct ReportMastheadPalette {
     let ripple: Color
     let isLight: Bool
 
-    static func palette(for period: ListeningReportPeriod, todaySpec: JournalThemeSpec) -> ReportMastheadPalette {
+    static func palette(
+        for period: ListeningReportPeriod,
+        todaySpec: JournalThemeSpec,
+        annualStyle: AnnualReportStyle = .pop
+    ) -> ReportMastheadPalette {
         switch period {
         case .today:
             return ReportMastheadPalette(
@@ -433,19 +446,21 @@ private struct ReportMastheadPalette {
                 isLight: true
             )
         case .year:
+            let skin = AnnualReportSkin(style: annualStyle)
+            let pass = skin.palette(.pass)
             return ReportMastheadPalette(
-                bg: Color(hex: 0x07090F),
-                ink: Color(hex: 0xF6F2E9),
-                inkSub: Color(hex: 0xC4CEE0),
-                inkMuted: Color(hex: 0x7C8BA3),
-                accent: Color(hex: 0xE8CA94),
-                buttonBg: Color(hex: 0x111623, alpha: 0.88),
-                buttonStroke: Color(hex: 0xE8CA94, alpha: 0.34),
-                divider: Color(hex: 0xF6F2E9, alpha: 0.14),
-                ctaBg: Color(hex: 0xEFE1C4),
-                ctaInk: Color(hex: 0x07090F),
-                ripple: Color(hex: 0xE8CA94, alpha: 0.32),
-                isLight: false
+                bg: pass.bg,
+                ink: pass.ink,
+                inkSub: pass.sub,
+                inkMuted: pass.muted,
+                accent: pass.ink,
+                buttonBg: pass.ink.opacity(0.08),
+                buttonStroke: pass.ink.opacity(0.32),
+                divider: pass.ink.opacity(0.22),
+                ctaBg: skin.ctaBg,
+                ctaInk: skin.ctaInk,
+                ripple: pass.accent.opacity(0.32),
+                isLight: AnnualReportLogic.resolveAnnualChrome(annualStyle).isLight
             )
         }
     }
@@ -466,6 +481,7 @@ struct ListeningReportView: View {
 
     @State private var selectedPeriod: ListeningReportPeriod = .today
     @State private var selectedPosterTheme: ReportPosterTheme = .glacier
+    private let annualStyle: AnnualReportStyle = .pop
     @State private var didInitTheme = false
     @State private var loadedReports: [ListeningReportPeriod: ListeningReport] = [:]
     @State private var posterCoverImages: [String: UIImage] = [:]
@@ -490,7 +506,11 @@ struct ListeningReportView: View {
     var body: some View {
         let activeReport = loadedReports[selectedPeriod]
         let todaySpec = JournalThemeSpec.spec(for: selectedPosterTheme)
-        let masthead = ReportMastheadPalette.palette(for: selectedPeriod, todaySpec: todaySpec)
+        let masthead = ReportMastheadPalette.palette(
+            for: selectedPeriod,
+            todaySpec: todaySpec,
+            annualStyle: annualStyle
+        )
         let dateStamp = JournalCopyHelper.dateRangeStamp(for: selectedPeriod)
 
         ZStack {
@@ -590,7 +610,11 @@ struct ListeningReportView: View {
         for period: ListeningReportPeriod,
         todaySpec: JournalThemeSpec
     ) -> some View {
-        let pageMasthead = ReportMastheadPalette.palette(for: period, todaySpec: todaySpec)
+        let pageMasthead = ReportMastheadPalette.palette(
+            for: period,
+            todaySpec: todaySpec,
+            annualStyle: annualStyle
+        )
         let pageDateStamp = JournalCopyHelper.dateRangeStamp(for: period)
 
         Group {
@@ -631,6 +655,7 @@ struct ListeningReportView: View {
                         AnnualReplayScrollBody(
                             report: report,
                             dateStamp: pageDateStamp,
+                            style: annualStyle,
                             currentPlayingTrackId: currentPlayingTrackId,
                             isPlaying: isPlaying,
                             isExportingPoster: isExportingPoster,
@@ -701,8 +726,18 @@ struct ListeningReportView: View {
         for artist in report.topArtists.prefix(5) {
             add(artist.coverUrl)
         }
+        for artist in report.festivalLineupArtists.prefix(3) {
+            add(artist.coverUrl)
+        }
         add(report.lateNightTrack?.track.coverUrl)
         add(report.mostRepeatedTrack?.track.coverUrl)
+        add(report.firstTrackOfYear?.track.coverUrl)
+        add(report.busiestDay?.track.coverUrl)
+        add(report.latestNightMoment?.track.coverUrl)
+        add(report.singleDayObsession?.track.coverUrl)
+        for season in report.seasonalTracks {
+            add(season.track.coverUrl)
+        }
         return urls
     }
 
@@ -725,6 +760,7 @@ struct ListeningReportView: View {
     private func renderPosterImage(
         for activeReport: ListeningReport,
         theme: ReportPosterTheme,
+        annualStyle: AnnualReportStyle,
         dateStamp: String,
         coverImages: [String: UIImage]
     ) -> UIImage? {
@@ -754,7 +790,8 @@ struct ListeningReportView: View {
             let posterView = AnnualReplayPosterView(
                 report: activeReport,
                 dateStamp: dateStamp,
-                posterCoverImages: coverImages
+                posterCoverImages: coverImages,
+                style: annualStyle
             )
             let renderer = ImageRenderer(content: posterView)
             renderer.scale = 3.0
@@ -769,6 +806,7 @@ struct ListeningReportView: View {
         isExportingPoster = true
 
         let themeSnapshot = selectedPosterTheme
+        let annualStyleSnapshot = annualStyle
         let dateStampSnapshot = JournalCopyHelper.dateRangeStamp(for: activeReport.period)
 
         Task { @MainActor in
@@ -780,6 +818,7 @@ struct ListeningReportView: View {
             guard let renderedImage = renderPosterImage(
                 for: activeReport,
                 theme: themeSnapshot,
+                annualStyle: annualStyleSnapshot,
                 dateStamp: dateStampSnapshot,
                 coverImages: coverSnapshot
             ) else {
@@ -793,7 +832,7 @@ struct ListeningReportView: View {
             switch activeReport.period {
             case .today: editionTag = themeSnapshot.rawValue
             case .month: editionTag = "vinyl"
-            case .year: editionTag = "replay"
+            case .year: editionTag = annualStyleSnapshot.editionTag
             }
             let safeFileName = "LXPure_Report_\(activeReport.period.asciiKey)_\(editionTag)_\(activeReport.year).png"
             let savedURL: URL? = await Task.detached(priority: .userInitiated) {
@@ -2863,12 +2902,9 @@ private struct PosterClosingFooter: View {
             ReportPosterDownloadColophon(
                 dividerColor: spec.blueprintStroke.opacity(0.45),
                 dividerHeight: 0.75,
-                titleFont: .system(size: 10, weight: .bold, design: .serif),
+                titleFont: .system(size: 11, weight: .bold, design: .serif),
                 titleColor: spec.ink,
-                taglineColor: spec.inkSub,
                 urlColor: spec.accent,
-                stampText: "LX PURE · \(dateStamp)",
-                stampColor: spec.inkMuted,
                 qrBorderColor: spec.blueprintStroke.opacity(0.65),
                 qrBorderWidth: 0.8,
                 qrCornerRadius: 4,

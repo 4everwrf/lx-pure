@@ -66,6 +66,9 @@ interface PlaylistDao {
     @Query("UPDATE playlists SET name = :name, coverUrl = :coverUrl WHERE id = :id")
     suspend fun updateMeta(id: Long, name: String, coverUrl: String?)
 
+    @Query("UPDATE playlists SET name = :name WHERE id = :id")
+    suspend fun updateName(id: Long, name: String): Int
+
     @Query("UPDATE playlists SET coverUrl = :coverUrl, description = :description, sourceUrl = :sourceUrl WHERE id = :id")
     suspend fun updateImportMetadata(id: Long, coverUrl: String?, description: String, sourceUrl: String?)
 

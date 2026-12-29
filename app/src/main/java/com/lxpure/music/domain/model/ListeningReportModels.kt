@@ -96,6 +96,24 @@ data class MusicPersona(
     val accentHex: Long
 )
 
+data class AnnualMomentItem(
+    val track: Track,
+    val epochMs: Long,
+    val dayKey: String,
+    val hourOfDay: Int,
+    val minuteOfHour: Int,
+    val metricValue: Long,
+    val secondaryCount: Int = 0
+)
+
+data class SeasonalTrackStat(
+    val quarterIndex: Int,
+    val track: Track,
+    val playCount: Int,
+    val listenedMs: Long,
+    val seasonTotalMinutes: Int
+)
+
 data class ListeningReport(
     val period: ListeningReportPeriod,
     val periodLabel: String,
@@ -135,7 +153,13 @@ data class ListeningReport(
     val mediumSessionCount: Int = 0,
     val deepSessionCount: Int = 0,
     val quarterlyMinutes: List<Int> = listOf(0, 0, 0, 0),
-    val closingQuote: String = ""
+    val closingQuote: String = "",
+    val firstTrackOfYear: AnnualMomentItem? = null,
+    val busiestDay: AnnualMomentItem? = null,
+    val latestNightMoment: AnnualMomentItem? = null,
+    val singleDayObsession: AnnualMomentItem? = null,
+    val seasonalTracks: List<SeasonalTrackStat> = emptyList(),
+    val festivalLineupArtists: List<RankedArtistStat> = emptyList()
 )
 
 data class ActiveListeningSessionSnapshot(
@@ -505,6 +529,22 @@ object ListeningReportBuilder {
         val preLedgerPlays: Int
     )
 
+    private data class ArtistStatsResult(
+        val topArtists: List<RankedArtistStat>,
+        val festivalLineupArtists: List<RankedArtistStat>,
+        val uniqueArtistCount: Int
+    )
+
+    private data class AnnualExtras(
+        val firstTrackOfYear: AnnualMomentItem? = null,
+        val busiestDay: AnnualMomentItem? = null,
+        val latestNightMoment: AnnualMomentItem? = null,
+        val singleDayObsession: AnnualMomentItem? = null,
+        val seasonalTracks: List<SeasonalTrackStat> = emptyList()
+    )
+
+    private val strictIsoDayKeyRegex = Regex("^\\d{4}-\\d{2}-\\d{2}$")
+
     fun build(
         period: ListeningReportPeriod,
         events: List<ListeningEvent>,
@@ -724,6 +764,19 @@ object ListeningReportBuilder {
         val activeDayKeys = computeSortedExactDayKeys(filteredEvents)
         val weekdayListenRatio = computeWeekdayListenRatio(filteredEvents, zoneId)
         val sessionMetrics = computeSessionMetrics(filteredEvents)
+        val annualExtras = if (period == ListeningReportPeriod.YEAR) {
+            computeAnnualExtras(
+                currentYear = currentYear,
+                filteredEvents = filteredEvents,
+                preLedgerContributions = emptyList(),
+                trackMap = trackMap,
+                knownTracksById = knownTracksById,
+                monthlyMs = monthlyMs,
+                zoneId = zoneId
+            )
+        } else {
+            AnnualExtras()
+        }
 
         return assembleReport(
             period = period,
@@ -751,7 +804,8 @@ object ListeningReportBuilder {
             favoritesCount = favoritesCount,
             playlistsCount = playlistsCount,
             totalPlaylistTracksCount = totalPlaylistTracksCount,
-            downloadsCount = downloadsCount
+            downloadsCount = downloadsCount,
+            annualExtras = annualExtras
         )
     }
 
@@ -860,6 +914,19 @@ object ListeningReportBuilder {
         val activeDayKeys = computeSortedExactDayKeys(filteredEvents)
         val weekdayListenRatio = computeWeekdayListenRatio(filteredEvents, zoneId)
         val sessionMetrics = computeSessionMetrics(filteredEvents)
+        val annualExtras = if (period == ListeningReportPeriod.YEAR) {
+            computeAnnualExtras(
+                currentYear = currentYear,
+                filteredEvents = filteredEvents,
+                preLedgerContributions = preLedgerContributions,
+                trackMap = trackMap,
+                knownTracksById = knownTracksById,
+                monthlyMs = monthlyMs,
+                zoneId = zoneId
+            )
+        } else {
+            AnnualExtras()
+        }
 
         return assembleReport(
             period = period,
@@ -887,7 +954,8 @@ object ListeningReportBuilder {
             favoritesCount = favoritesCount,
             playlistsCount = playlistsCount,
             totalPlaylistTracksCount = totalPlaylistTracksCount,
-            downloadsCount = downloadsCount
+            downloadsCount = downloadsCount,
+            annualExtras = annualExtras
         )
     }
 
@@ -917,7 +985,8 @@ object ListeningReportBuilder {
         favoritesCount: Int,
         playlistsCount: Int,
         totalPlaylistTracksCount: Int,
-        downloadsCount: Int
+        downloadsCount: Int,
+        annualExtras: AnnualExtras = AnnualExtras()
     ): ListeningReport {
         val sortedTrackAccums = trackAccums.sortedWith(trackStatComparator())
         val topTracks = sortedTrackAccums
@@ -936,7 +1005,9 @@ object ListeningReportBuilder {
             msToDisplayMinutes((9..11).sumOf { monthlyMs.getOrElse(it) { 0L } })
         )
 
-        val (topArtists, uniqueArtistCount) = buildArtistStats(trackAccums)
+        val artistStats = buildArtistStats(trackAccums, includeFestivalLineup = period == ListeningReportPeriod.YEAR)
+        val topArtists = artistStats.topArtists
+        val uniqueArtistCount = artistStats.uniqueArtistCount
 
         val platformTotal = platformCounts.values.sum().coerceAtLeast(1)
         val platformShares = platformCounts.entries
@@ -1026,7 +1097,13 @@ object ListeningReportBuilder {
             mediumSessionCount = sessionMetrics.mediumSessionCount,
             deepSessionCount = sessionMetrics.deepSessionCount,
             quarterlyMinutes = quarterlyMinutes,
-            closingQuote = closingQuote
+            closingQuote = closingQuote,
+            firstTrackOfYear = annualExtras.firstTrackOfYear,
+            busiestDay = annualExtras.busiestDay,
+            latestNightMoment = annualExtras.latestNightMoment,
+            singleDayObsession = annualExtras.singleDayObsession,
+            seasonalTracks = annualExtras.seasonalTracks,
+            festivalLineupArtists = artistStats.festivalLineupArtists
         )
     }
 
@@ -1104,7 +1181,10 @@ object ListeningReportBuilder {
         )
     }
 
-    private fun buildArtistStats(trackAccums: List<TrackAccum>): Pair<List<RankedArtistStat>, Int> {
+    private fun buildArtistStats(
+        trackAccums: List<TrackAccum>,
+        includeFestivalLineup: Boolean = false
+    ): ArtistStatsResult {
         val artistMap = LinkedHashMap<String, ArtistAccum>()
         for (acc in trackAccums) {
             val artists = resolveTrackArtists(acc.track)
@@ -1130,13 +1210,13 @@ object ListeningReportBuilder {
             artistMap.values.toList()
         }
 
-        val ranked = filteredArtists
+        val top10 = filteredArtists
             .sortedWith(
                 compareByDescending<ArtistAccum> { it.listenedMs }
                     .thenByDescending { it.playCount }
                     .thenBy { it.displayName }
             )
-            .take(5)
+            .take(10)
             .map { artist ->
                 val topTrack = artist.trackStats.values.sortedWith(trackStatComparator()).firstOrNull()
                 RankedArtistStat(
@@ -1149,7 +1229,253 @@ object ListeningReportBuilder {
                 )
             }
 
-        return ranked to filteredArtists.size
+        return ArtistStatsResult(
+            topArtists = top10.take(5),
+            festivalLineupArtists = if (includeFestivalLineup) top10 else emptyList(),
+            uniqueArtistCount = filteredArtists.size
+        )
+    }
+
+    private fun computeAnnualExtras(
+        currentYear: Int,
+        filteredEvents: List<ListeningEvent>,
+        preLedgerContributions: List<PreLedgerContribution>,
+        trackMap: Map<String, TrackAccum>,
+        knownTracksById: Map<String, Track>,
+        monthlyMs: LongArray,
+        zoneId: ZoneId
+    ): AnnualExtras {
+        fun resolveEnrichedTrack(event: ListeningEvent): Track {
+            val fromEvent = resolveTrackFromEvent(event, knownTracksById)
+            val accumulated = trackMap[event.trackId]?.track
+            return if (accumulated != null) mergeTrackCoverAndDuration(accumulated, fromEvent) else fromEvent
+        }
+
+        fun parseValidYearDay(dayKey: String): LocalDate? {
+            if (!strictIsoDayKeyRegex.matches(dayKey)) return null
+            return runCatching { LocalDate.parse(dayKey) }.getOrNull()?.takeIf { it.year == currentYear }
+        }
+
+        // 1. firstTrackOfYear: earliest startedAt > 0 in currentYear (tie-break: trackId ascending)
+        var firstBestEvent: ListeningEvent? = null
+        var firstBestZoned: java.time.ZonedDateTime? = null
+
+        // 2. latestNightMoment: lateScore max across 00:00..04:59 ((24+h)*60+m) and 22:00..23:59 (h*60+m)
+        var latestBestEvent: ListeningEvent? = null
+        var latestBestZoned: java.time.ZonedDateTime? = null
+        var latestBestScore = -1
+        var latestBestMs = -1L
+
+        // 3. busiestDay: grouped by valid dayKey in currentYear
+        class DayBucket(val dayKey: String) {
+            var totalMs: Long = 0L
+            var eventCount: Int = 0
+            var earliestStartedAt: Long = Long.MAX_VALUE
+            val trackAccums: MutableMap<String, TrackAccum> = LinkedHashMap()
+        }
+        val dayBuckets = LinkedHashMap<String, DayBucket>()
+
+        // 4. singleDayObsession: grouped by (dayKey, trackId) in currentYear
+        class DayTrackBucket(val dayKey: String, val trackId: String, var track: Track) {
+            var playCount: Int = 0
+            var listenedMs: Long = 0L
+            var earliestStartedAt: Long = Long.MAX_VALUE
+        }
+        val dayTrackBuckets = LinkedHashMap<Pair<String, String>, DayTrackBucket>()
+
+        // 5. seasonalTracks: Q0..Q3 from exact events + preLedgerContributions
+        val quarterTrackMaps = Array(4) { LinkedHashMap<String, TrackAccum>() }
+
+        for (item in preLedgerContributions) {
+            val record = item.record
+            if (record.playedAt <= 0L) continue
+            val zoned = Instant.ofEpochMilli(record.playedAt).atZone(zoneId)
+            if (zoned.year != currentYear) continue
+            val q = ((zoned.monthValue - 1).coerceIn(0, 11)) / 3
+            val count = item.preLedgerPlays
+            val estMs = estimateDurationMs(record.track) * count
+            val enriched = trackMap[record.track.id]?.track?.let { mergeTrackCoverAndDuration(it, record.track) }
+                ?: record.track
+            val qAcc = quarterTrackMaps[q].getOrPut(record.track.id) { TrackAccum(track = enriched) }
+            qAcc.track = mergeTrackCoverAndDuration(qAcc.track, enriched)
+            qAcc.playCount += count
+            qAcc.listenedMs += estMs
+        }
+
+        for (event in filteredEvents) {
+            val safeMs = event.listenedMs.coerceAtLeast(0L)
+            val resolvedTrack = resolveEnrichedTrack(event)
+
+            if (event.startedAt > 0L) {
+                val zoned = Instant.ofEpochMilli(event.startedAt).atZone(zoneId)
+                if (zoned.year == currentYear) {
+                    val curFirst = firstBestEvent
+                    if (curFirst == null ||
+                        event.startedAt < curFirst.startedAt ||
+                        (event.startedAt == curFirst.startedAt && event.trackId < curFirst.trackId)
+                    ) {
+                        firstBestEvent = event
+                        firstBestZoned = zoned
+                    }
+
+                    val hour = zoned.hour
+                    val minute = zoned.minute
+                    val lateScore = when (hour) {
+                        in 0..4 -> (24 + hour) * 60 + minute
+                        in 22..23 -> hour * 60 + minute
+                        else -> -1
+                    }
+                    if (lateScore >= 0) {
+                        val curLatest = latestBestEvent
+                        val isBetter = curLatest == null ||
+                            lateScore > latestBestScore ||
+                            (lateScore == latestBestScore && safeMs > latestBestMs) ||
+                            (lateScore == latestBestScore && safeMs == latestBestMs && event.startedAt > curLatest.startedAt) ||
+                            (lateScore == latestBestScore && safeMs == latestBestMs && event.startedAt == curLatest.startedAt && event.trackId < curLatest.trackId)
+                        if (isBetter) {
+                            latestBestEvent = event
+                            latestBestZoned = zoned
+                            latestBestScore = lateScore
+                            latestBestMs = safeMs
+                        }
+                    }
+                }
+            }
+
+            if (parseValidYearDay(event.dayKey) != null) {
+                val dayBucket = dayBuckets.getOrPut(event.dayKey) { DayBucket(event.dayKey) }
+                dayBucket.totalMs += safeMs
+                dayBucket.eventCount += 1
+                if (event.startedAt > 0L && event.startedAt < dayBucket.earliestStartedAt) {
+                    dayBucket.earliestStartedAt = event.startedAt
+                }
+                val dtAcc = dayBucket.trackAccums.getOrPut(event.trackId) { TrackAccum(track = resolvedTrack) }
+                dtAcc.track = mergeTrackCoverAndDuration(dtAcc.track, resolvedTrack)
+                dtAcc.playCount += 1
+                dtAcc.listenedMs += safeMs
+
+                val obsKey = event.dayKey to event.trackId
+                val obsBucket = dayTrackBuckets.getOrPut(obsKey) {
+                    DayTrackBucket(event.dayKey, event.trackId, resolvedTrack)
+                }
+                obsBucket.track = mergeTrackCoverAndDuration(obsBucket.track, resolvedTrack)
+                obsBucket.playCount += 1
+                obsBucket.listenedMs += safeMs
+                if (event.startedAt > 0L && event.startedAt < obsBucket.earliestStartedAt) {
+                    obsBucket.earliestStartedAt = event.startedAt
+                }
+            }
+
+            val monthIdx = resolveMonthIndex(event, currentYear, zoneId)
+            if (monthIdx in 0..11) {
+                val q = monthIdx / 3
+                val qAcc = quarterTrackMaps[q].getOrPut(event.trackId) { TrackAccum(track = resolvedTrack) }
+                qAcc.track = mergeTrackCoverAndDuration(qAcc.track, resolvedTrack)
+                qAcc.playCount += 1
+                qAcc.listenedMs += safeMs
+            }
+        }
+
+        val firstTrackOfYear = firstBestEvent?.let { ev ->
+            val z = firstBestZoned!!
+            AnnualMomentItem(
+                track = resolveEnrichedTrack(ev),
+                epochMs = ev.startedAt,
+                dayKey = z.toLocalDate().format(DateTimeFormatter.ISO_LOCAL_DATE),
+                hourOfDay = z.hour,
+                minuteOfHour = z.minute,
+                metricValue = ev.listenedMs.coerceAtLeast(0L),
+                secondaryCount = 0
+            )
+        }
+
+        val latestNightMoment = latestBestEvent?.let { ev ->
+            val z = latestBestZoned!!
+            AnnualMomentItem(
+                track = resolveEnrichedTrack(ev),
+                epochMs = ev.startedAt,
+                dayKey = z.toLocalDate().format(DateTimeFormatter.ISO_LOCAL_DATE),
+                hourOfDay = z.hour,
+                minuteOfHour = z.minute,
+                metricValue = ev.listenedMs.coerceAtLeast(0L),
+                secondaryCount = 0
+            )
+        }
+
+        val busiestDay = dayBuckets.values
+            .filter { it.totalMs > 0L && it.trackAccums.isNotEmpty() }
+            .sortedWith(
+                compareByDescending<DayBucket> { it.totalMs }
+                    .thenByDescending { it.eventCount }
+                    .thenBy { it.dayKey }
+            )
+            .firstOrNull()
+            ?.let { bucket ->
+                val topTrack = bucket.trackAccums.values.sortedWith(trackStatComparator()).first().track
+                val epoch = if (bucket.earliestStartedAt != Long.MAX_VALUE) bucket.earliestStartedAt else 0L
+                val z = if (epoch > 0L) Instant.ofEpochMilli(epoch).atZone(zoneId) else null
+                AnnualMomentItem(
+                    track = topTrack,
+                    epochMs = epoch,
+                    dayKey = bucket.dayKey,
+                    hourOfDay = z?.hour ?: 0,
+                    minuteOfHour = z?.minute ?: 0,
+                    metricValue = bucket.totalMs,
+                    secondaryCount = bucket.trackAccums.size
+                )
+            }
+
+        val singleDayObsession = dayTrackBuckets.values
+            .filter { it.playCount >= 3 }
+            .sortedWith(
+                compareByDescending<DayTrackBucket> { it.playCount }
+                    .thenByDescending { it.listenedMs }
+                    .thenBy { it.dayKey }
+                    .thenBy { it.trackId }
+            )
+            .firstOrNull()
+            ?.let { bucket ->
+                val epoch = if (bucket.earliestStartedAt != Long.MAX_VALUE) bucket.earliestStartedAt else 0L
+                val z = if (epoch > 0L) Instant.ofEpochMilli(epoch).atZone(zoneId) else null
+                AnnualMomentItem(
+                    track = bucket.track,
+                    epochMs = epoch,
+                    dayKey = bucket.dayKey,
+                    hourOfDay = z?.hour ?: 0,
+                    minuteOfHour = z?.minute ?: 0,
+                    metricValue = bucket.playCount.toLong(),
+                    secondaryCount = (bucket.listenedMs / 60_000L).toInt()
+                )
+            }
+
+        val quarterlyMinutes = listOf(
+            msToDisplayMinutes((0..2).sumOf { monthlyMs.getOrElse(it) { 0L } }),
+            msToDisplayMinutes((3..5).sumOf { monthlyMs.getOrElse(it) { 0L } }),
+            msToDisplayMinutes((6..8).sumOf { monthlyMs.getOrElse(it) { 0L } }),
+            msToDisplayMinutes((9..11).sumOf { monthlyMs.getOrElse(it) { 0L } })
+        )
+        val seasonalTracks = (0..3).mapNotNull { q ->
+            val top = quarterTrackMaps[q].values
+                .filter { it.playCount > 0 }
+                .sortedWith(trackStatComparator())
+                .firstOrNull()
+                ?: return@mapNotNull null
+            SeasonalTrackStat(
+                quarterIndex = q,
+                track = top.track,
+                playCount = top.playCount,
+                listenedMs = top.listenedMs,
+                seasonTotalMinutes = quarterlyMinutes[q]
+            )
+        }
+
+        return AnnualExtras(
+            firstTrackOfYear = firstTrackOfYear,
+            busiestDay = busiestDay,
+            latestNightMoment = latestNightMoment,
+            singleDayObsession = singleDayObsession,
+            seasonalTracks = seasonalTracks
+        )
     }
 
     internal fun resolveTrackArtists(track: Track): List<String> {

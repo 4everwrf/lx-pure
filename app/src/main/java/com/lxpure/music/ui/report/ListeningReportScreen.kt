@@ -482,20 +482,25 @@ private fun resolveEditionChrome(
         isLightNavBars = true
     )
 
-    ListeningReportPeriod.YEAR -> ReportEditionChrome(
-        bg = AnnualObsidian,
-        ink = AnnualIvory,
-        inkSub = AnnualSubInk,
-        inkMuted = AnnualMutedInk,
-        accent = AnnualChampagne,
-        iconButtonBg = AnnualGlassFill,
-        iconButtonBorder = AnnualChampagne.copy(alpha = 0.38f),
-        dividerColor = AnnualChampagne.copy(alpha = 0.16f),
-        ctaBg = AnnualChampagne,
-        ctaText = AnnualObsidian,
-        isLightStatusBars = false,
-        isLightNavBars = false
-    )
+    ListeningReportPeriod.YEAR -> {
+        val skin = AnnualPopSkin
+        val hero = skin.hero
+        val heroInk = Color(hero.ink)
+        ReportEditionChrome(
+            bg = Color(hero.bg),
+            ink = heroInk,
+            inkSub = Color(hero.sub),
+            inkMuted = Color(hero.muted),
+            accent = heroInk,
+            iconButtonBg = heroInk.copy(alpha = 0.08f),
+            iconButtonBorder = heroInk.copy(alpha = 0.55f),
+            dividerColor = heroInk.copy(alpha = 0.22f),
+            ctaBg = Color(skin.ctaBg),
+            ctaText = Color(skin.ctaText),
+            isLightStatusBars = true,
+            isLightNavBars = true
+        )
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

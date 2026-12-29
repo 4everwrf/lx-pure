@@ -42,6 +42,13 @@ enum CreatePlaylistResult: Equatable, Sendable {
     case limitReached(Int)
 }
 
+enum RenamePlaylistResult: Equatable, Sendable {
+    case renamed(String)
+    case unchanged
+    case invalidName
+    case notFound
+}
+
 struct AddTracksResult: Equatable, Sendable {
     let addedCount: Int
     let duplicateCount: Int
@@ -72,6 +79,28 @@ final class LibraryStore: ObservableObject {
         let trimmed = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
         let capped = String(trimmed.prefix(maxPlaylistNameLength)).trimmingCharacters(in: .whitespacesAndNewlines)
         return capped.isEmpty ? "未命名歌单" : capped
+    }
+
+    nonisolated static func normalizeRenamePlaylistName(_ rawName: String) -> String? {
+        let trimmed = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let capped = String(trimmed.prefix(maxPlaylistNameLength)).trimmingCharacters(in: .whitespacesAndNewlines)
+        return capped.isEmpty ? nil : capped
+    }
+
+    nonisolated static func resolveLiveQueueSource(
+        _ queueSource: PlaybackQueueSource?,
+        playlists: [UserPlaylist]
+    ) -> PlaybackQueueSource? {
+        guard let source = queueSource,
+              source.type == .userPlaylist,
+              let playlistId = source.userPlaylistId,
+              let live = playlists.first(where: { $0.id == playlistId }),
+              live.name != source.title else {
+            return queueSource
+        }
+        var updated = source
+        updated.title = live.name
+        return updated
     }
 
     nonisolated static func planPlaylistTrackAdditions(
@@ -823,6 +852,22 @@ final class LibraryStore: ObservableObject {
 
         userPlaylists[idx].trackCount = existing.count
         writeJson(userPlaylists, to: "playlists.json")
+    }
+
+    @discardableResult
+    func renamePlaylist(id playlistId: Int64, newName rawName: String) -> RenamePlaylistResult {
+        guard let normalized = Self.normalizeRenamePlaylistName(rawName) else {
+            return .invalidName
+        }
+        guard let idx = userPlaylists.firstIndex(where: { $0.id == playlistId }) else {
+            return .notFound
+        }
+        if userPlaylists[idx].name == normalized {
+            return .unchanged
+        }
+        userPlaylists[idx].name = normalized
+        writeJson(userPlaylists, to: "playlists.json")
+        return .renamed(normalized)
     }
 
     func deletePlaylist(id playlistId: Int64) {

@@ -1,8 +1,10 @@
 package com.lxpure.music.ui.library
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -32,24 +34,30 @@ import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.DownloadDone
+import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -61,12 +69,15 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.lxpure.music.data.repository.LibraryRepository
 import com.lxpure.music.domain.model.Track
 import com.lxpure.music.domain.model.UserPlaylist
 import com.lxpure.music.ui.components.AlbumArtwork
@@ -87,7 +98,7 @@ private enum class PlaylistImportMode(val label: String, val icon: ImageVector) 
     BACKUP_FILE("备份文件", Icons.Rounded.FolderOpen)
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
 fun LibraryScreen(
     hasReadySource: Boolean,
@@ -106,11 +117,30 @@ fun LibraryScreen(
     onCreatePlaylist: (String) -> Unit,
     onImportExternalPlaylist: (String) -> Unit,
     onImportBackupFile: () -> Unit = {},
-    onOpenListeningReport: () -> Unit = {}
+    onOpenListeningReport: () -> Unit = {},
+    onRenamePlaylist: (UserPlaylist, String) -> Unit = { _, _ -> },
+    onDeletePlaylist: (UserPlaylist) -> Unit = {}
 ) {
     val lxColors = LocalLxColors.current
+    val haptics = LocalHapticFeedback.current
     var showCreateDialog by remember { mutableStateOf(false) }
     var showImportDialog by remember { mutableStateOf(false) }
+    var actionMenuPlaylist by remember { mutableStateOf<UserPlaylist?>(null) }
+    var renamingPlaylist by remember { mutableStateOf<UserPlaylist?>(null) }
+    var deletingPlaylist by remember { mutableStateOf<UserPlaylist?>(null) }
+
+    LaunchedEffect(playlists) {
+        val liveIds = playlists.mapTo(HashSet(playlists.size)) { it.id }
+        actionMenuPlaylist?.let { target ->
+            if (target.id !in liveIds) actionMenuPlaylist = null
+        }
+        renamingPlaylist?.let { target ->
+            if (target.id !in liveIds) renamingPlaylist = null
+        }
+        deletingPlaylist?.let { target ->
+            if (target.id !in liveIds) deletingPlaylist = null
+        }
+    }
 
     LazyColumn(
         modifier = Modifier
@@ -383,7 +413,14 @@ fun LibraryScreen(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clickable { onOpenPlaylist(playlist) }
+                        .combinedClickable(
+                            onClick = { onOpenPlaylist(playlist) },
+                            onLongClickLabel = "歌单操作菜单",
+                            onLongClick = {
+                                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                actionMenuPlaylist = playlist
+                            }
+                        )
                         .padding(horizontal = 20.dp, vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
@@ -442,6 +479,153 @@ fun LibraryScreen(
             onImportBackupFile = {
                 showImportDialog = false
                 onImportBackupFile()
+            }
+        )
+    }
+
+    actionMenuPlaylist?.let { target ->
+        val liveTarget = playlists.firstOrNull { it.id == target.id } ?: target
+        ModalBottomSheet(
+            onDismissRequest = { actionMenuPlaylist = null },
+            containerColor = lxColors.surfaceElevated,
+            contentColor = lxColors.textPrimary
+        ) {
+            SyncDialogSystemBars(useLightSystemBars = !lxColors.isDark)
+            Column(modifier = Modifier.padding(bottom = 28.dp)) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 20.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    AlbumArtwork(
+                        url = liveTarget.coverUrl,
+                        contentDescription = null,
+                        size = 48.dp,
+                        cornerRadius = 11.dp
+                    )
+                    Spacer(Modifier.width(12.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = liveTarget.name,
+                            style = MaterialTheme.typography.titleMedium,
+                            color = lxColors.textPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Spacer(Modifier.height(2.dp))
+                        Text(
+                            text = "${liveTarget.trackCount} 首歌曲" + if (!liveTarget.sourceUrl.isNullOrBlank()) " · 外部导入" else "",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = lxColors.textSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+                HorizontalDivider(
+                    modifier = Modifier.padding(vertical = 8.dp),
+                    color = lxColors.hairline
+                )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable {
+                            actionMenuPlaylist = null
+                            deletingPlaylist = null
+                            renamingPlaylist = liveTarget
+                        }
+                        .padding(horizontal = 22.dp, vertical = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Edit,
+                        contentDescription = null,
+                        tint = lxColors.accent,
+                        modifier = Modifier.size(22.dp)
+                    )
+                    Spacer(Modifier.width(16.dp))
+                    Text(
+                        text = "重命名歌单",
+                        style = MaterialTheme.typography.bodyLarge,
+                        color = lxColors.textPrimary
+                    )
+                }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable {
+                            actionMenuPlaylist = null
+                            renamingPlaylist = null
+                            deletingPlaylist = liveTarget
+                        }
+                        .padding(horizontal = 22.dp, vertical = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.DeleteOutline,
+                        contentDescription = null,
+                        tint = lxColors.danger,
+                        modifier = Modifier.size(22.dp)
+                    )
+                    Spacer(Modifier.width(16.dp))
+                    Text(
+                        text = "删除歌单",
+                        style = MaterialTheme.typography.bodyLarge,
+                        color = lxColors.danger
+                    )
+                }
+            }
+        }
+    }
+
+    renamingPlaylist?.let { target ->
+        SimpleTextInputDialog(
+            title = "重命名歌单",
+            placeholder = "输入新的歌单名称",
+            confirmLabel = "保存",
+            initialValue = target.name,
+            maxLength = LibraryRepository.MAX_PLAYLIST_NAME_LENGTH,
+            onDismiss = { renamingPlaylist = null },
+            onConfirm = { newName ->
+                renamingPlaylist = null
+                onRenamePlaylist(target, newName)
+            }
+        )
+    }
+
+    deletingPlaylist?.let { target ->
+        var isDeleting by remember(target.id) { mutableStateOf(false) }
+        AlertDialog(
+            onDismissRequest = { if (!isDeleting) deletingPlaylist = null },
+            title = { Text("删除歌单", style = MaterialTheme.typography.titleLarge) },
+            text = {
+                Text(
+                    text = "确定要删除歌单「${target.name}」吗？此操作不可撤销。",
+                    style = MaterialTheme.typography.bodyMedium
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = !isDeleting,
+                    onClick = {
+                        if (!isDeleting) {
+                            isDeleting = true
+                            deletingPlaylist = null
+                            onDeletePlaylist(target)
+                        }
+                    }
+                ) {
+                    Text("删除", color = lxColors.danger)
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    enabled = !isDeleting,
+                    onClick = { deletingPlaylist = null }
+                ) {
+                    Text("取消")
+                }
             }
         )
     }

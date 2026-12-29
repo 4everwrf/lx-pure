@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -28,6 +29,7 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.BookmarkAdd
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Shuffle
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -68,6 +70,7 @@ import com.lxpure.music.ui.components.AlbumArtwork
 import kotlinx.coroutines.CancellationException
 import com.lxpure.music.ui.components.TrackListFastScroller
 import com.lxpure.music.ui.components.TrackListItem
+import com.lxpure.music.ui.library.PlaylistPlaybackActionButton
 import com.lxpure.music.ui.theme.LocalLxColors
 
 val DISCOVER_SUPPORTED_SOURCES: List<MusicSource> = listOf(
@@ -405,7 +408,9 @@ fun OnlinePlaylistDetailScreen(
     onBack: () -> Unit,
     onPlayTracks: (List<Track>, Int) -> Unit,
     onSaveToLibrary: (PlaylistDetailResult) -> Unit,
-    onTrackMore: (Track) -> Unit
+    onTrackMore: (Track) -> Unit,
+    onPlayAllTracks: ((List<Track>) -> Unit)? = null,
+    onShufflePlayTracks: ((List<Track>) -> Unit)? = null
 ) {
     val lxColors = LocalLxColors.current
     val onPrimaryColor = MaterialTheme.colorScheme.onPrimary
@@ -548,68 +553,94 @@ fun OnlinePlaylistDetailScreen(
                         contentPadding = PaddingValues(bottom = bottomPadding + extraDockClearance)
                     ) {
                         item {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 20.dp, vertical = 12.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                AlbumArtwork(
-                                    url = res.playlist.coverUrl.ifBlank { coverUrl },
-                                    contentDescription = res.playlist.name,
-                                    size = 98.dp,
-                                    cornerRadius = 18.dp
-                                )
-                                Spacer(Modifier.width(16.dp))
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        text = res.playlist.name,
-                                        style = MaterialTheme.typography.titleLarge,
-                                        color = lxColors.textPrimary,
-                                        maxLines = 2,
-                                        overflow = TextOverflow.Ellipsis
+                            Column(modifier = Modifier.fillMaxWidth()) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(start = 20.dp, end = 20.dp, top = 12.dp, bottom = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    AlbumArtwork(
+                                        url = res.playlist.coverUrl.ifBlank { coverUrl },
+                                        contentDescription = res.playlist.name,
+                                        size = 98.dp,
+                                        cornerRadius = 18.dp
                                     )
-                                    Spacer(Modifier.height(4.dp))
-                                    Text(
-                                        text = buildString {
-                                            if (res.playlist.author.isNotBlank()) append(res.playlist.author)
-                                            append(" · ${res.tracks.size} 首")
-                                        },
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        color = lxColors.textSecondary
-                                    )
-                                    Spacer(Modifier.height(10.dp))
-                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                        Button(
-                                            onClick = { if (res.tracks.isNotEmpty()) onPlayTracks(res.tracks, 0) },
-                                            shape = RoundedCornerShape(50),
-                                            colors = ButtonDefaults.buttonColors(
-                                                containerColor = lxColors.accent,
-                                                contentColor = onPrimaryColor
-                                            ),
-                                            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp)
-                                        ) {
-                                            Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
-                                            Spacer(Modifier.width(4.dp))
-                                            Text("播放全部", style = MaterialTheme.typography.labelMedium)
-                                        }
-                                        OutlinedButton(
-                                            onClick = {
-                                                if (!isSaved) {
-                                                    isSaved = true
-                                                    onSaveToLibrary(res)
-                                                }
+                                    Spacer(Modifier.width(16.dp))
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = res.playlist.name,
+                                            style = MaterialTheme.typography.titleLarge,
+                                            color = lxColors.textPrimary,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Spacer(Modifier.height(6.dp))
+                                        Text(
+                                            text = buildString {
+                                                if (res.playlist.author.isNotBlank()) append(res.playlist.author)
+                                                append(" · ${res.tracks.size} 首")
                                             },
-                                            enabled = !isSaved,
-                                            shape = RoundedCornerShape(50),
-                                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp)
-                                        ) {
-                                            Icon(Icons.Rounded.BookmarkAdd, contentDescription = null, modifier = Modifier.size(16.dp))
-                                            Spacer(Modifier.width(4.dp))
-                                            Text(if (isSaved) "已收藏" else "收藏", style = MaterialTheme.typography.labelMedium)
-                                        }
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            color = lxColors.textSecondary
+                                        )
                                     }
                                 }
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 18.dp, vertical = 6.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    PlaylistPlaybackActionButton(
+                                        text = "播放全部",
+                                        icon = Icons.Rounded.PlayArrow,
+                                        enabled = res.tracks.isNotEmpty(),
+                                        onClick = {
+                                            if (res.tracks.isNotEmpty()) {
+                                                if (onPlayAllTracks != null) {
+                                                    onPlayAllTracks(res.tracks)
+                                                } else {
+                                                    onPlayTracks(res.tracks, 0)
+                                                }
+                                            }
+                                        },
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    if (onShufflePlayTracks != null) {
+                                        PlaylistPlaybackActionButton(
+                                            text = "随机播放",
+                                            icon = Icons.Rounded.Shuffle,
+                                            enabled = res.tracks.isNotEmpty(),
+                                            onClick = { if (res.tracks.isNotEmpty()) onShufflePlayTracks(res.tracks) },
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                    }
+                                    OutlinedButton(
+                                        onClick = {
+                                            if (!isSaved && res.tracks.isNotEmpty()) {
+                                                isSaved = true
+                                                onSaveToLibrary(res)
+                                            }
+                                        },
+                                        enabled = !isSaved && res.tracks.isNotEmpty(),
+                                        modifier = Modifier.heightIn(min = 42.dp),
+                                        shape = RoundedCornerShape(50),
+                                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp)
+                                    ) {
+                                        Icon(Icons.Rounded.BookmarkAdd, contentDescription = null, modifier = Modifier.size(16.dp))
+                                        Spacer(Modifier.width(4.dp))
+                                        Text(
+                                            text = if (isSaved) "已收藏" else "收藏",
+                                            style = MaterialTheme.typography.labelLarge,
+                                            maxLines = 1,
+                                            softWrap = false,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
+                                Spacer(Modifier.height(4.dp))
                             }
                         }
 

@@ -90,6 +90,7 @@ import com.lxpure.music.core.update.AppUpdateState
 import com.lxpure.music.data.backup.PlaylistBackupCodec
 import com.lxpure.music.data.repository.CreatePlaylistResult
 import com.lxpure.music.data.repository.LibraryRepository
+import com.lxpure.music.data.repository.RenamePlaylistResult
 import com.lxpure.music.domain.model.AppIconTier
 import com.lxpure.music.domain.model.AppSettings
 import com.lxpure.music.domain.model.ArtistParser
@@ -985,7 +986,27 @@ private fun LxPureRoot(container: AppContainer, foregroundTick: Int = 0) {
                                 }
                             }
                         },
-                        onImportBackupFile = { launchBackupFileImport() }
+                        onImportBackupFile = { launchBackupFileImport() },
+                        onRenamePlaylist = { playlist, newName ->
+                            scope.launch {
+                                when (val result = container.libraryRepository.renamePlaylist(playlist.id, newName)) {
+                                    is RenamePlaylistResult.Renamed ->
+                                        showToast("已重命名为《${result.newName}》")
+                                    RenamePlaylistResult.Unchanged -> Unit
+                                    RenamePlaylistResult.InvalidName ->
+                                        showToast("歌单名称不能为空")
+                                    RenamePlaylistResult.NotFound ->
+                                        showToast("未找到该歌单")
+                                }
+                            }
+                        },
+                        onDeletePlaylist = { playlist ->
+                            scope.launch {
+                                container.libraryRepository.deletePlaylist(playlist.id)
+                                backStack.removeAll { it is SubRoute.UserPlaylistDetail && it.playlistId == playlist.id }
+                                showToast("已删除歌单《${playlist.name}》")
+                            }
+                        }
                     )
 
                     BottomTab.DISCOVER -> DiscoverScreen(
@@ -1050,9 +1071,14 @@ private fun LxPureRoot(container: AppContainer, foregroundTick: Int = 0) {
                             emptyHint = "还没有喜欢的歌曲，听到心动的旋律点亮红心吧",
                             onBack = { popBackStack() },
                             onPlayAll = {
-                                container.playerController.playTracks(
+                                container.playerController.playAllTracks(
                                     favorites,
-                                    0,
+                                    PlaybackQueueSource(QueueSourceType.FAVORITES, "我喜欢的")
+                                )
+                            },
+                            onShufflePlay = {
+                                container.playerController.shufflePlayTracks(
+                                    favorites,
                                     PlaybackQueueSource(QueueSourceType.FAVORITES, "我喜欢的")
                                 )
                             },
@@ -1081,9 +1107,14 @@ private fun LxPureRoot(container: AppContainer, foregroundTick: Int = 0) {
                             emptyHint = "点击下方按钮扫描手机中的无损或 MP3 音频",
                             onBack = { popBackStack() },
                             onPlayAll = {
-                                container.playerController.playTracks(
+                                container.playerController.playAllTracks(
                                     localTracks,
-                                    0,
+                                    PlaybackQueueSource(QueueSourceType.LOCAL, "本地音乐")
+                                )
+                            },
+                            onShufflePlay = {
+                                container.playerController.shufflePlayTracks(
+                                    localTracks,
                                     PlaybackQueueSource(QueueSourceType.LOCAL, "本地音乐")
                                 )
                             },
@@ -1123,9 +1154,14 @@ private fun LxPureRoot(container: AppContainer, foregroundTick: Int = 0) {
                                 }
                             },
                             onPlayAllCompleted = { completedList ->
-                                container.playerController.playTracks(
+                                container.playerController.playAllTracks(
                                     completedList,
-                                    0,
+                                    PlaybackQueueSource(QueueSourceType.DOWNLOADS, "离线下载")
+                                )
+                            },
+                            onShufflePlayCompleted = { completedList ->
+                                container.playerController.shufflePlayTracks(
+                                    completedList,
                                     PlaybackQueueSource(QueueSourceType.DOWNLOADS, "离线下载")
                                 )
                             },
@@ -1149,9 +1185,14 @@ private fun LxPureRoot(container: AppContainer, foregroundTick: Int = 0) {
                             emptyHint = "还没有播放记录",
                             onBack = { popBackStack() },
                             onPlayAll = {
-                                container.playerController.playTracks(
+                                container.playerController.playAllTracks(
                                     recentHistory,
-                                    0,
+                                    PlaybackQueueSource(QueueSourceType.HISTORY, "最近播放")
+                                )
+                            },
+                            onShufflePlay = {
+                                container.playerController.shufflePlayTracks(
+                                    recentHistory,
                                     PlaybackQueueSource(QueueSourceType.HISTORY, "最近播放")
                                 )
                             },
@@ -1205,7 +1246,8 @@ private fun LxPureRoot(container: AppContainer, foregroundTick: Int = 0) {
                             allowBackToExitSearch = !isPlayerExpanded && !showQueueSheet && actionSheetTrack == null && addToPlaylistTrack == null,
                             emptyHint = "歌单里还没有歌曲，可在播放页或歌曲菜单中添加",
                             onBack = { popBackStack() },
-                            onPlayAll = { container.playerController.playTracks(plTracks, 0, plSource) },
+                            onPlayAll = { container.playerController.playAllTracks(plTracks, plSource) },
+                            onShufflePlay = { container.playerController.shufflePlayTracks(plTracks, plSource) },
                             onPlayTrackAt = { idx -> container.playerController.playTracks(plTracks, idx, plSource) },
                             onTrackMore = { actionSheetTrack = it },
                             onDeletePlaylist = {
@@ -1242,6 +1284,26 @@ private fun LxPureRoot(container: AppContainer, foregroundTick: Int = 0) {
                             container.playerController.playTracks(
                                 list,
                                 idx,
+                                PlaybackQueueSource(
+                                    type = QueueSourceType.ONLINE_PLAYLIST,
+                                    title = topRoute.playlist.name,
+                                    onlinePlaylist = topRoute.playlist
+                                )
+                            )
+                        },
+                        onPlayAllTracks = { list ->
+                            container.playerController.playAllTracks(
+                                list,
+                                PlaybackQueueSource(
+                                    type = QueueSourceType.ONLINE_PLAYLIST,
+                                    title = topRoute.playlist.name,
+                                    onlinePlaylist = topRoute.playlist
+                                )
+                            )
+                        },
+                        onShufflePlayTracks = { list ->
+                            container.playerController.shufflePlayTracks(
+                                list,
                                 PlaybackQueueSource(
                                     type = QueueSourceType.ONLINE_PLAYLIST,
                                     title = topRoute.playlist.name,
@@ -1295,6 +1357,26 @@ private fun LxPureRoot(container: AppContainer, foregroundTick: Int = 0) {
                             container.playerController.playTracks(
                                 list,
                                 idx,
+                                PlaybackQueueSource(
+                                    type = QueueSourceType.LEADERBOARD,
+                                    title = topRoute.board.name,
+                                    leaderboard = topRoute.board
+                                )
+                            )
+                        },
+                        onPlayAllTracks = { list ->
+                            container.playerController.playAllTracks(
+                                list,
+                                PlaybackQueueSource(
+                                    type = QueueSourceType.LEADERBOARD,
+                                    title = topRoute.board.name,
+                                    leaderboard = topRoute.board
+                                )
+                            )
+                        },
+                        onShufflePlayTracks = { list ->
+                            container.playerController.shufflePlayTracks(
+                                list,
                                 PlaybackQueueSource(
                                     type = QueueSourceType.LEADERBOARD,
                                     title = topRoute.board.name,
@@ -1653,8 +1735,18 @@ private fun LxPureRoot(container: AppContainer, foregroundTick: Int = 0) {
         }
 
         if (showQueueSheet) {
+            val resolvedQueueSource = remember(playerState.queueSource, playlists) {
+                LibraryRepository.resolveLiveQueueSource(playerState.queueSource, playlists)
+            }
+            val resolvedQueueSheetState = remember(playerState, resolvedQueueSource) {
+                if (resolvedQueueSource == playerState.queueSource) {
+                    playerState
+                } else {
+                    playerState.copy(queueSource = resolvedQueueSource)
+                }
+            }
             QueueBottomSheet(
-                state = playerState,
+                state = resolvedQueueSheetState,
                 forceDarkStatusBar = isPlayerExpanded,
                 onDismiss = { showQueueSheet = false },
                 onSelectIndex = { idx ->

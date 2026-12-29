@@ -86,6 +86,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.util.concurrent.atomic.AtomicLong
+import kotlin.random.Random
 
 data class AmbientPalette(
     val primary: Color = Color(0xFF1E3A5F),
@@ -237,6 +238,21 @@ class PlayerController private constructor(
             val sourcePart = sourceId?.takeIf { it.isNotBlank() } ?: "default"
             val revPart = sourceRevision?.takeIf { it.isNotBlank() }?.let { "_$it" }.orEmpty()
             return "${trackId}_${resolvedPart}_${sourcePart}${revPart}_${quality.lxType}"
+        }
+
+        internal fun pickShuffleStartIndex(
+            tracks: List<Track>,
+            currentTrackId: String?,
+            random: Random = Random.Default
+        ): Int {
+            if (tracks.isEmpty()) return -1
+            if (tracks.size == 1) return 0
+            val candidates = tracks.indices.filter { tracks[it].id != currentTrackId }
+            return if (candidates.isNotEmpty()) {
+                candidates[random.nextInt(candidates.size)]
+            } else {
+                random.nextInt(tracks.size)
+            }
         }
 
         internal fun createForTesting(
@@ -2599,6 +2615,58 @@ class PlayerController private constructor(
         startIndex: Int = 0,
         queueSource: PlaybackQueueSource? = null
     ) {
+        playTracksInternal(
+            tracks = tracks,
+            startIndex = startIndex,
+            queueSource = queueSource,
+            repeatModeOverride = null
+        )
+    }
+
+    fun playAllTracks(
+        tracks: List<Track>,
+        queueSource: PlaybackQueueSource? = null
+    ) {
+        if (tracks.isEmpty()) return
+        val currentMode = _state.value.repeatMode
+        val targetRepeatMode = when (currentMode) {
+            RepeatMode.SHUFFLE, RepeatMode.SINGLE_LOOP -> RepeatMode.LIST_LOOP
+            RepeatMode.LIST_LOOP, RepeatMode.SEQUENTIAL -> currentMode
+        }
+        playTracksInternal(
+            tracks = tracks,
+            startIndex = 0,
+            queueSource = queueSource,
+            repeatModeOverride = targetRepeatMode
+        )
+    }
+
+    fun shufflePlayTracks(
+        tracks: List<Track>,
+        queueSource: PlaybackQueueSource? = null,
+        random: Random = Random.Default
+    ) {
+        if (tracks.isEmpty()) return
+        val startIndex = pickShuffleStartIndex(
+            tracks = tracks,
+            currentTrackId = _state.value.currentTrack?.id,
+            random = random
+        )
+        if (startIndex < 0) return
+        playTracksInternal(
+            tracks = tracks,
+            startIndex = startIndex,
+            queueSource = queueSource,
+            repeatModeOverride = RepeatMode.SHUFFLE
+        )
+    }
+
+    private fun playTracksInternal(
+        tracks: List<Track>,
+        startIndex: Int = 0,
+        queueSource: PlaybackQueueSource? = null,
+        repeatModeOverride: RepeatMode? = null
+    ) {
         if (tracks.isEmpty()) return
         hasUserInitiatedPlayback = true
         hasHandledLaunchAutoPlay = true
@@ -2607,10 +2675,12 @@ class PlayerController private constructor(
         val clamped = startIndex.coerceIn(0, tracks.lastIndex)
         val targetTrack = tracks[clamped]
         val currentSnapshot = _state.value
+        val effectiveRepeatMode = repeatModeOverride ?: currentSnapshot.repeatMode
         if (isAwaitingMediaLoad &&
             currentSnapshot.currentTrack?.id == targetTrack.id &&
             currentSnapshot.queue.size == tracks.size &&
-            currentSnapshot.currentIndex == clamped
+            currentSnapshot.currentIndex == clamped &&
+            currentSnapshot.repeatMode == effectiveRepeatMode
         ) {
             // Avoid cancelling and restarting an identical in-flight stream resolution on rapid double-taps
             return
@@ -2619,7 +2689,7 @@ class PlayerController private constructor(
         pendingQualityOverride = null
         cancelManualSwitch(clearLock = true)
         clearPreloadedNext(removeFromPlayer = true)
-        queueNavigator.onQueueReplaced(tracks.size, clamped, _state.value.repeatMode)
+        queueNavigator.onQueueReplaced(tracks.size, clamped, effectiveRepeatMode)
         val targetDur = tracks[clamped].durationMs
         _progress.update { it.copy(positionMs = 0L, durationMs = targetDur) }
         _state.update {
@@ -2627,9 +2697,21 @@ class PlayerController private constructor(
                 queue = tracks,
                 currentIndex = clamped,
                 queueSource = queueSource,
+                repeatMode = effectiveRepeatMode,
                 positionMs = 0L,
                 durationMs = targetDur
             ).withNavCapabilities()
+        }
+        if (effectiveRepeatMode != currentSnapshot.repeatMode) {
+            mediaController?.let { ctrl ->
+                if (ctrl.isConnected) {
+                    ctrl.repeatMode = if (effectiveRepeatMode == RepeatMode.SINGLE_LOOP) {
+                        Player.REPEAT_MODE_ONE
+                    } else {
+                        Player.REPEAT_MODE_OFF
+                    }
+                }
+            }
         }
         persistQueueAndCursorAsync()
         loadAndPlayIndex(clamped)
@@ -4598,6 +4680,12 @@ class PlayerController private constructor(
     internal suspend fun awaitLaunchAutoPlayForTesting() {
         launchAutoPlayJob?.join()
         resolveJob?.join()
+    }
+
+    internal suspend fun awaitSessionPersistenceForTesting() {
+        resolveJob?.join()
+        queuePersistJob?.join()
+        cursorPersistJob?.join()
     }
 
     internal fun hasHandledLaunchAutoPlayForTesting(): Boolean = hasHandledLaunchAutoPlay

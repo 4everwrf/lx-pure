@@ -610,6 +610,18 @@ struct RootView: View {
                     onImportBackupFile: {
                         requestPlaylistBackupImport()
                     },
+                    onRenamePlaylist: { pl, newName in
+                        switch libraryStore.renamePlaylist(id: pl.id, newName: newName) {
+                        case .renamed(let finalName):
+                            showToast("已重命名为《\(finalName)》")
+                        case .unchanged:
+                            break
+                        case .invalidName:
+                            showToast("歌单名称不能为空")
+                        case .notFound:
+                            showToast("未找到该歌单")
+                        }
+                    },
                     onDeletePlaylist: { pl in
                         libraryStore.deletePlaylist(id: pl.id)
                         path.removeAll { $0 == .userPlaylist(pl.id) }
@@ -702,6 +714,18 @@ struct RootView: View {
                             queueSource: PlaybackQueueSource(type: .favorites, title: "我喜欢的")
                         )
                     },
+                    onPlayAllTracks: { tracks in
+                        playerController.playAllTracks(
+                            tracks,
+                            queueSource: PlaybackQueueSource(type: .favorites, title: "我喜欢的")
+                        )
+                    },
+                    onShufflePlayTracks: { tracks in
+                        playerController.shufflePlayTracks(
+                            tracks,
+                            queueSource: PlaybackQueueSource(type: .favorites, title: "我喜欢的")
+                        )
+                    },
                     onTrackMore: { actionSheetTrack = $0 },
                     onRemoveTrack: { track in
                         libraryStore.toggleFavorite(track)
@@ -743,6 +767,18 @@ struct RootView: View {
                             queueSource: PlaybackQueueSource(type: .local, title: "本地音乐")
                         )
                     },
+                    onPlayAllTracks: { tracks in
+                        playerController.playAllTracks(
+                            tracks,
+                            queueSource: PlaybackQueueSource(type: .local, title: "本地音乐")
+                        )
+                    },
+                    onShufflePlayTracks: { tracks in
+                        playerController.shufflePlayTracks(
+                            tracks,
+                            queueSource: PlaybackQueueSource(type: .local, title: "本地音乐")
+                        )
+                    },
                     onTrackMore: { actionSheetTrack = $0 },
                     onScanLocal: {
                         Task {
@@ -777,6 +813,18 @@ struct RootView: View {
                             queueSource: PlaybackQueueSource(type: .downloads, title: "离线下载")
                         )
                     },
+                    onPlayAllTracks: { tracks in
+                        playerController.playAllTracks(
+                            tracks,
+                            queueSource: PlaybackQueueSource(type: .downloads, title: "离线下载")
+                        )
+                    },
+                    onShufflePlayTracks: { tracks in
+                        playerController.shufflePlayTracks(
+                            tracks,
+                            queueSource: PlaybackQueueSource(type: .downloads, title: "离线下载")
+                        )
+                    },
                     onDeleteDownload: { record in
                         Task {
                             await container.downloadManager.deleteDownload(trackId: record.trackId)
@@ -806,6 +854,18 @@ struct RootView: View {
                             queueSource: PlaybackQueueSource(type: .history, title: "最近播放")
                         )
                     },
+                    onPlayAllTracks: { tracks in
+                        playerController.playAllTracks(
+                            tracks,
+                            queueSource: PlaybackQueueSource(type: .history, title: "最近播放")
+                        )
+                    },
+                    onShufflePlayTracks: { tracks in
+                        playerController.shufflePlayTracks(
+                            tracks,
+                            queueSource: PlaybackQueueSource(type: .history, title: "最近播放")
+                        )
+                    },
                     onTrackMore: { actionSheetTrack = $0 },
                     onClearHistory: {
                         libraryStore.clearHistory()
@@ -825,6 +885,26 @@ struct RootView: View {
                     playerController.playTracks(
                         tracks,
                         startIndex: idx,
+                        queueSource: PlaybackQueueSource(
+                            type: .userPlaylist,
+                            title: playlistName,
+                            userPlaylistId: playlistId
+                        )
+                    )
+                },
+                onPlayAllTracks: { tracks, playlistName in
+                    playerController.playAllTracks(
+                        tracks,
+                        queueSource: PlaybackQueueSource(
+                            type: .userPlaylist,
+                            title: playlistName,
+                            userPlaylistId: playlistId
+                        )
+                    )
+                },
+                onShufflePlayTracks: { tracks, playlistName in
+                    playerController.shufflePlayTracks(
+                        tracks,
                         queueSource: PlaybackQueueSource(
                             type: .userPlaylist,
                             title: playlistName,
@@ -867,6 +947,26 @@ struct RootView: View {
                         )
                     )
                 },
+                onPlayAllTracks: { tracks in
+                    playerController.playAllTracks(
+                        tracks,
+                        queueSource: PlaybackQueueSource(
+                            type: .onlinePlaylist,
+                            title: playlist.name,
+                            onlinePlaylist: playlist
+                        )
+                    )
+                },
+                onShufflePlayTracks: { tracks in
+                    playerController.shufflePlayTracks(
+                        tracks,
+                        queueSource: PlaybackQueueSource(
+                            type: .onlinePlaylist,
+                            title: playlist.name,
+                            onlinePlaylist: playlist
+                        )
+                    )
+                },
                 onSaveToLibrary: { saveOnlinePlaylistToLibrary($0) },
                 onTrackMore: { actionSheetTrack = $0 }
             )
@@ -886,6 +986,26 @@ struct RootView: View {
                     playerController.playTracks(
                         $0,
                         startIndex: $1,
+                        queueSource: PlaybackQueueSource(
+                            type: .leaderboard,
+                            title: board.name,
+                            leaderboard: board
+                        )
+                    )
+                },
+                onPlayAllTracks: { tracks in
+                    playerController.playAllTracks(
+                        tracks,
+                        queueSource: PlaybackQueueSource(
+                            type: .leaderboard,
+                            title: board.name,
+                            leaderboard: board
+                        )
+                    )
+                },
+                onShufflePlayTracks: { tracks in
+                    playerController.shufflePlayTracks(
+                        tracks,
                         queueSource: PlaybackQueueSource(
                             type: .leaderboard,
                             title: board.name,
@@ -1004,7 +1124,10 @@ struct RootView: View {
             currentIndex: playerController.state.currentIndex,
             isPlaying: playerController.state.isPlaying,
             repeatMode: playerController.state.repeatMode,
-            queueSource: playerController.state.queueSource,
+            queueSource: LibraryStore.resolveLiveQueueSource(
+                playerController.state.queueSource,
+                playlists: libraryStore.userPlaylists
+            ),
             onSelectIndex: { idx in
                 playerController.selectQueueIndex(idx)
             },
@@ -1464,6 +1587,8 @@ private struct UserPlaylistDetailHost: View {
     let isPlaying: Bool
     let bottomInset: CGFloat
     let onPlayTracks: ([Track], Int, String) -> Void
+    let onPlayAllTracks: ([Track], String) -> Void
+    let onShufflePlayTracks: ([Track], String) -> Void
     let onTrackMore: (Track) -> Void
     let onRemoveTrack: (Track) -> Void
     let onDeletePlaylist: (String) -> Void
@@ -1494,6 +1619,12 @@ private struct UserPlaylistDetailHost: View {
             shareableSourceUrl: shareableUrl,
             onPlayTracks: { tracks, idx in
                 onPlayTracks(tracks, idx, playlistName)
+            },
+            onPlayAllTracks: { tracks in
+                onPlayAllTracks(tracks, playlistName)
+            },
+            onShufflePlayTracks: { tracks in
+                onShufflePlayTracks(tracks, playlistName)
             },
             onTrackMore: onTrackMore,
             onRemoveTrack: onRemoveTrack,

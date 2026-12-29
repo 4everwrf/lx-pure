@@ -57,6 +57,7 @@ struct LibraryView: View {
     let onCreatePlaylist: (String) -> Void
     let onImportExternalPlaylist: (String) -> Void
     var onImportBackupFile: () -> Void = {}
+    var onRenamePlaylist: (UserPlaylist, String) -> Void = { _, _ in }
     let onDeletePlaylist: (UserPlaylist) -> Void
 
     @Environment(\.lxPalette) private var lx
@@ -66,6 +67,8 @@ struct LibraryView: View {
     @State private var importMode: PlaylistImportMode = .link
     @State private var pendingImportBackupAfterDismiss = false
     @State private var importInput = ""
+    @State private var pendingRenamePlaylist: UserPlaylist?
+    @State private var renamePlaylistInput = ""
     @State private var pendingDeletePlaylist: UserPlaylist?
 
     var body: some View {
@@ -300,7 +303,15 @@ struct LibraryView: View {
                         }
                         .buttonStyle(.plain)
                         .contextMenu {
+                            Button {
+                                pendingDeletePlaylist = nil
+                                renamePlaylistInput = pl.name
+                                pendingRenamePlaylist = pl
+                            } label: {
+                                Label("重命名歌单", systemImage: "pencil")
+                            }
                             Button(role: .destructive) {
+                                pendingRenamePlaylist = nil
                                 pendingDeletePlaylist = pl
                             } label: {
                                 Label("删除歌单", systemImage: "trash")
@@ -313,30 +324,8 @@ struct LibraryView: View {
             }
             .padding(.bottom, playlists.isEmpty ? bottomInset : max(bottomInset - 10, 0))
         }
-        .alert("新建歌单", isPresented: $showCreateAlert) {
-            TextField("歌单名称", text: $newPlaylistName)
-            Button("取消", role: .cancel) {}
-            Button("创建") {
-                let name = newPlaylistName.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !name.isEmpty { onCreatePlaylist(name) }
-            }
-        }
-        .alert(
-            "删除歌单",
-            isPresented: Binding(
-                get: { pendingDeletePlaylist != nil },
-                set: { if !$0 { pendingDeletePlaylist = nil } }
-            )
-        ) {
-            Button("取消", role: .cancel) { pendingDeletePlaylist = nil }
-            Button("删除", role: .destructive) {
-                if let target = pendingDeletePlaylist {
-                    pendingDeletePlaylist = nil
-                    onDeletePlaylist(target)
-                }
-            }
-        } message: {
-            Text("确定要删除歌单「\(pendingDeletePlaylist?.name ?? "")」吗？此操作不可撤销。")
+        .background {
+            playlistAlertHosts
         }
         .sheet(
             isPresented: $showImportSheet,
@@ -350,6 +339,63 @@ struct LibraryView: View {
         ) {
             importPlaylistSheetContent
         }
+    }
+
+    private var playlistAlertHosts: some View {
+        ZStack {
+            Color.clear
+                .alert("新建歌单", isPresented: $showCreateAlert) {
+                    TextField("歌单名称", text: $newPlaylistName)
+                    Button("取消", role: .cancel) {}
+                    Button("创建") {
+                        let name = newPlaylistName.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !name.isEmpty { onCreatePlaylist(name) }
+                    }
+                }
+
+            Color.clear
+                .alert(
+                    "重命名歌单",
+                    isPresented: Binding(
+                        get: { pendingRenamePlaylist != nil },
+                        set: { if !$0 { pendingRenamePlaylist = nil } }
+                    ),
+                    presenting: pendingRenamePlaylist
+                ) { target in
+                    TextField("输入新的歌单名称", text: $renamePlaylistInput)
+                    Button("取消", role: .cancel) {
+                        pendingRenamePlaylist = nil
+                        renamePlaylistInput = ""
+                    }
+                    Button("保存") {
+                        let input = renamePlaylistInput
+                        pendingRenamePlaylist = nil
+                        renamePlaylistInput = ""
+                        onRenamePlaylist(target, input)
+                    }
+                }
+
+            Color.clear
+                .alert(
+                    "删除歌单",
+                    isPresented: Binding(
+                        get: { pendingDeletePlaylist != nil },
+                        set: { if !$0 { pendingDeletePlaylist = nil } }
+                    ),
+                    presenting: pendingDeletePlaylist
+                ) { target in
+                    Button("取消", role: .cancel) {
+                        pendingDeletePlaylist = nil
+                    }
+                    Button("删除", role: .destructive) {
+                        pendingDeletePlaylist = nil
+                        onDeletePlaylist(target)
+                    }
+                } message: { target in
+                    Text("确定要删除歌单「\(target.name)」吗？此操作不可撤销。")
+                }
+        }
+        .allowsHitTesting(false)
     }
 
     private var importPlaylistSheetContent: some View {

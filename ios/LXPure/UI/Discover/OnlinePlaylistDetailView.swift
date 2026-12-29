@@ -9,6 +9,8 @@ struct OnlinePlaylistDetailView: View {
     let isPlaying: Bool
     let bottomInset: CGFloat
     let onPlayTracks: ([Track], Int) -> Void
+    var onPlayAllTracks: (([Track]) -> Void)? = nil
+    var onShufflePlayTracks: (([Track]) -> Void)? = nil
     let onSaveToLibrary: (PlaylistDetailResult) -> Void
     let onTrackMore: (Track) -> Void
 
@@ -114,44 +116,7 @@ struct OnlinePlaylistDetailView: View {
                                         .padding(.top, 8)
                                 }
 
-                                HStack(spacing: 12) {
-                                    Button {
-                                        onPlayTracks(detail.tracks, 0)
-                                    } label: {
-                                        HStack(spacing: 6) {
-                                            Image(systemName: "play.fill")
-                                            Text("播放全部")
-                                        }
-                                        .font(.system(size: 14, weight: .semibold))
-                                        .foregroundColor(lx.onAccent)
-                                        .frame(maxWidth: .infinity)
-                                        .padding(.vertical, 11)
-                                        .background(lx.accent)
-                                        .clipShape(Capsule())
-                                    }
-                                    .disabled(detail.tracks.isEmpty)
-
-                                    Button {
-                                        guard !isSaved else { return }
-                                        isSaved = true
-                                        onSaveToLibrary(detail)
-                                    } label: {
-                                        HStack(spacing: 6) {
-                                            Image(systemName: isSaved ? "checkmark.circle.fill" : "bookmark.fill")
-                                            Text(isSaved ? "已收藏" : "收藏歌单")
-                                        }
-                                        .font(.system(size: 14, weight: .semibold))
-                                        .foregroundColor(isSaved ? lx.accent : lx.textPrimary)
-                                        .frame(maxWidth: .infinity)
-                                        .padding(.vertical, 11)
-                                        .background(isSaved ? lx.accentSoft : lx.surfaceElevated)
-                                        .clipShape(Capsule())
-                                        .overlay(Capsule().stroke(isSaved ? lx.accent.opacity(0.35) : lx.hairline, lineWidth: 0.8))
-                                    }
-                                    .disabled(detail.tracks.isEmpty || isSaved)
-                                }
-                                .padding(.horizontal, 18)
-                                .padding(.vertical, 14)
+                                actionButtonsRow(detail: detail)
 
                                 ForEach(Array(detail.tracks.enumerated()), id: \.offset) { idx, track in
                                     TrackListRow(
@@ -212,5 +177,57 @@ struct OnlinePlaylistDetailView: View {
             }
             isLoading = false
         }
+    }
+
+    private func actionButtonsRow(detail: PlaylistDetailResult) -> some View {
+        HStack(spacing: 10) {
+            PlaylistPlaybackActionButton(
+                title: "播放全部",
+                systemImage: "play.fill",
+                isDisabled: detail.tracks.isEmpty
+            ) {
+                if let onPlayAllTracks {
+                    onPlayAllTracks(detail.tracks)
+                } else {
+                    onPlayTracks(detail.tracks, 0)
+                }
+            }
+
+            if let onShufflePlayTracks {
+                PlaylistPlaybackActionButton(
+                    title: "随机播放",
+                    systemImage: "shuffle",
+                    isDisabled: detail.tracks.isEmpty
+                ) {
+                    onShufflePlayTracks(detail.tracks)
+                }
+            }
+
+            Button {
+                guard !isSaved else { return }
+                isSaved = true
+                onSaveToLibrary(detail)
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: isSaved ? "checkmark.circle.fill" : "bookmark.fill")
+                    Text(isSaved ? "已收藏" : "收藏")
+                        .lineLimit(1)
+                }
+                .font(.system(size: 14, weight: .semibold))
+                .lineLimit(1)
+                .foregroundColor(isSaved ? lx.accent : lx.textPrimary)
+                .frame(minHeight: 42)
+                .padding(.horizontal, 14)
+                .background(isSaved ? lx.accentSoft : lx.surfaceElevated)
+                .clipShape(Capsule())
+                .overlay(Capsule().stroke(isSaved ? lx.accent.opacity(0.35) : lx.hairline, lineWidth: 0.8))
+                .fixedSize(horizontal: true, vertical: false)
+                .opacity(detail.tracks.isEmpty ? 0.45 : 1)
+            }
+            .buttonStyle(.plain)
+            .disabled(detail.tracks.isEmpty || isSaved)
+        }
+        .padding(.horizontal, 18)
+        .padding(.vertical, 14)
     }
 }

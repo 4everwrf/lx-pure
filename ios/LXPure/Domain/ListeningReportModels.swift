@@ -155,6 +155,44 @@ struct MusicPersona: Equatable, Sendable {
     let accentHex: UInt32
 }
 
+struct AnnualMomentItem: Equatable, Sendable {
+    let track: Track
+    let epochMs: Int64
+    let dayKey: String
+    let hourOfDay: Int
+    let minuteOfHour: Int
+    let metricValue: Int64
+    let secondaryCount: Int
+
+    init(
+        track: Track,
+        epochMs: Int64,
+        dayKey: String,
+        hourOfDay: Int,
+        minuteOfHour: Int,
+        metricValue: Int64,
+        secondaryCount: Int = 0
+    ) {
+        self.track = track
+        self.epochMs = epochMs
+        self.dayKey = dayKey
+        self.hourOfDay = hourOfDay
+        self.minuteOfHour = minuteOfHour
+        self.metricValue = metricValue
+        self.secondaryCount = secondaryCount
+    }
+}
+
+struct SeasonalTrackStat: Identifiable, Equatable, Sendable {
+    let quarterIndex: Int
+    let track: Track
+    let playCount: Int
+    let listenedMs: Int64
+    let seasonTotalMinutes: Int
+
+    var id: Int { quarterIndex }
+}
+
 struct ListeningReport: Equatable, Sendable {
     let period: ListeningReportPeriod
     let periodLabel: String
@@ -195,6 +233,12 @@ struct ListeningReport: Equatable, Sendable {
     let mediumSessionCount: Int
     let deepSessionCount: Int
     let quarterlyMinutes: [Int]
+    let firstTrackOfYear: AnnualMomentItem?
+    let busiestDay: AnnualMomentItem?
+    let latestNightMoment: AnnualMomentItem?
+    let singleDayObsession: AnnualMomentItem?
+    let seasonalTracks: [SeasonalTrackStat]
+    let festivalLineupArtists: [RankedArtistStat]
 
     init(
         period: ListeningReportPeriod,
@@ -235,7 +279,13 @@ struct ListeningReport: Equatable, Sendable {
         shortSessionCount: Int = 0,
         mediumSessionCount: Int = 0,
         deepSessionCount: Int = 0,
-        quarterlyMinutes: [Int] = [0, 0, 0, 0]
+        quarterlyMinutes: [Int] = [0, 0, 0, 0],
+        firstTrackOfYear: AnnualMomentItem? = nil,
+        busiestDay: AnnualMomentItem? = nil,
+        latestNightMoment: AnnualMomentItem? = nil,
+        singleDayObsession: AnnualMomentItem? = nil,
+        seasonalTracks: [SeasonalTrackStat] = [],
+        festivalLineupArtists: [RankedArtistStat] = []
     ) {
         self.period = period
         self.periodLabel = periodLabel
@@ -276,6 +326,12 @@ struct ListeningReport: Equatable, Sendable {
         self.mediumSessionCount = mediumSessionCount
         self.deepSessionCount = deepSessionCount
         self.quarterlyMinutes = quarterlyMinutes
+        self.firstTrackOfYear = firstTrackOfYear
+        self.busiestDay = busiestDay
+        self.latestNightMoment = latestNightMoment
+        self.singleDayObsession = singleDayObsession
+        self.seasonalTracks = seasonalTracks
+        self.festivalLineupArtists = festivalLineupArtists
     }
 }
 
@@ -666,8 +722,27 @@ enum ListeningCalendarHelper {
         let month: Int
         let day: Int
         let hour: Int
+        let minute: Int
         let dayKey: String
         let monthKey: String
+
+        init(
+            year: Int,
+            month: Int,
+            day: Int,
+            hour: Int,
+            minute: Int = 0,
+            dayKey: String,
+            monthKey: String
+        ) {
+            self.year = year
+            self.month = month
+            self.day = day
+            self.hour = hour
+            self.minute = minute
+            self.dayKey = dayKey
+            self.monthKey = monthKey
+        }
     }
 
     static func gregorianCalendar(timeZone: TimeZone) -> Calendar {
@@ -679,14 +754,15 @@ enum ListeningCalendarHelper {
     static func dateParts(fromEpochMs epochMs: Int64, timeZone: TimeZone) -> DateParts {
         let cal = gregorianCalendar(timeZone: timeZone)
         let date = Date(timeIntervalSince1970: Double(epochMs) / 1000.0)
-        let comps = cal.dateComponents([.year, .month, .day, .hour], from: date)
+        let comps = cal.dateComponents([.year, .month, .day, .hour, .minute], from: date)
         let y = comps.year ?? 1970
         let m = comps.month ?? 1
         let d = comps.day ?? 1
         let h = min(max(comps.hour ?? 0, 0), 23)
+        let minVal = min(max(comps.minute ?? 0, 0), 59)
         let dayKey = String(format: "%04d-%02d-%02d", y, m, d)
         let monthKey = String(format: "%04d-%02d", y, m)
-        return DateParts(year: y, month: m, day: d, hour: h, dayKey: dayKey, monthKey: monthKey)
+        return DateParts(year: y, month: m, day: d, hour: h, minute: minVal, dayKey: dayKey, monthKey: monthKey)
     }
 
     static func computeDayMetrics(dayKeys: Set<String>) -> (activeDays: Int, longestStreakDays: Int) {
@@ -1006,6 +1082,42 @@ enum ListeningReportBuilder {
         let preLedgerPlays: Int
     }
 
+    private struct AnnualMomentsResult {
+        let firstTrackOfYear: AnnualMomentItem?
+        let busiestDay: AnnualMomentItem?
+        let latestNightMoment: AnnualMomentItem?
+        let singleDayObsession: AnnualMomentItem?
+
+        static let empty = AnnualMomentsResult(
+            firstTrackOfYear: nil,
+            busiestDay: nil,
+            latestNightMoment: nil,
+            singleDayObsession: nil
+        )
+    }
+
+    private struct DayGroupAccum {
+        let dayKey: String
+        var totalMs: Int64
+        var eventCount: Int
+        var earliestEpochMs: Int64
+        var tracks: [String: TrackAccum]
+    }
+
+    private struct DayTrackGroupKey: Hashable {
+        let dayKey: String
+        let trackId: String
+    }
+
+    private struct DayTrackGroupAccum {
+        let dayKey: String
+        let trackId: String
+        var track: Track
+        var playCount: Int
+        var listenedMs: Int64
+        var earliestEpochMs: Int64
+    }
+
     static func build(
         period: ListeningReportPeriod,
         events: [ListeningEvent],
@@ -1183,6 +1295,7 @@ enum ListeningReportBuilder {
         var dayKeys = Set<String>()
         var hourlyMs = [Int64](repeating: 0, count: 24)
         var monthlyMs = [Int64](repeating: 0, count: 12)
+        var quarterTrackMaps: [[String: TrackAccum]] = Array(repeating: [:], count: 4)
         var lateNightTracks: [String: TrackAccum] = [:]
         var platformCounts: [MusicSource: Int] = [:]
 
@@ -1241,6 +1354,15 @@ enum ListeningReportBuilder {
             let monthIdx = resolveMonthIndex(event: event, currentYear: currentYear, timeZone: timeZone)
             if (0..<12).contains(monthIdx) {
                 monthlyMs[monthIdx] += safeMs
+                if period == .year {
+                    accumulateQuarterTrack(
+                        &quarterTrackMaps[monthIdx / 3],
+                        trackId: event.trackId,
+                        track: resolvedTrack,
+                        playCount: 1,
+                        listenedMs: safeMs
+                    )
+                }
             }
 
             let src = MusicSource.fromCode(event.sourceCode)
@@ -1254,6 +1376,14 @@ enum ListeningReportBuilder {
             .first?
             .toRankedTrackStat()
         let exactTelemetry = computeExactTelemetry(filteredEvents: filteredEvents, timeZone: timeZone)
+        let annualMoments: AnnualMomentsResult = period == .year
+            ? computeAnnualMoments(
+                filteredEvents: filteredEvents,
+                currentYear: currentYear,
+                knownTracksById: knownTracksById,
+                timeZone: timeZone
+            )
+            : .empty
 
         return assembleReport(
             period: period,
@@ -1279,7 +1409,9 @@ enum ListeningReportBuilder {
             playlistsCount: playlistsCount,
             totalPlaylistTracksCount: totalPlaylistTracksCount,
             downloadsCount: downloadsCount,
-            exactTelemetry: exactTelemetry
+            exactTelemetry: exactTelemetry,
+            annualMoments: annualMoments,
+            quarterTrackMaps: quarterTrackMaps
         )
     }
 
@@ -1302,6 +1434,7 @@ enum ListeningReportBuilder {
         var dayKeys = Set<String>()
         var hourlyMs = [Int64](repeating: 0, count: 24)
         var monthlyMs = [Int64](repeating: 0, count: 12)
+        var quarterTrackMaps: [[String: TrackAccum]] = Array(repeating: [:], count: 4)
         var lateNightTracks: [String: TrackAccum] = [:]
 
         // 1. Seed strictly pre-ledger plays
@@ -1333,6 +1466,15 @@ enum ListeningReportBuilder {
                 if parts.year == currentYear {
                     let mIdx = min(max(parts.month - 1, 0), 11)
                     monthlyMs[mIdx] += estTotalMs
+                    if period == .year {
+                        accumulateQuarterTrack(
+                            &quarterTrackMaps[mIdx / 3],
+                            trackId: enrichedTrack.id,
+                            track: enrichedTrack,
+                            playCount: count,
+                            listenedMs: estTotalMs
+                        )
+                    }
                 }
             }
         }
@@ -1385,6 +1527,15 @@ enum ListeningReportBuilder {
             let monthIdx = resolveMonthIndex(event: event, currentYear: currentYear, timeZone: timeZone)
             if (0..<12).contains(monthIdx) {
                 monthlyMs[monthIdx] += safeMs
+                if period == .year {
+                    accumulateQuarterTrack(
+                        &quarterTrackMaps[monthIdx / 3],
+                        trackId: event.trackId,
+                        track: resolvedTrack,
+                        playCount: 1,
+                        listenedMs: safeMs
+                    )
+                }
             }
         }
 
@@ -1409,6 +1560,14 @@ enum ListeningReportBuilder {
                 .toRankedTrackStat()
             : nil
         let exactTelemetry = computeExactTelemetry(filteredEvents: filteredEvents, timeZone: timeZone)
+        let annualMoments: AnnualMomentsResult = period == .year
+            ? computeAnnualMoments(
+                filteredEvents: filteredEvents,
+                currentYear: currentYear,
+                knownTracksById: knownTracksById,
+                timeZone: timeZone
+            )
+            : .empty
 
         return assembleReport(
             period: period,
@@ -1434,7 +1593,9 @@ enum ListeningReportBuilder {
             playlistsCount: playlistsCount,
             totalPlaylistTracksCount: totalPlaylistTracksCount,
             downloadsCount: downloadsCount,
-            exactTelemetry: exactTelemetry
+            exactTelemetry: exactTelemetry,
+            annualMoments: annualMoments,
+            quarterTrackMaps: quarterTrackMaps
         )
     }
 
@@ -1519,7 +1680,9 @@ enum ListeningReportBuilder {
         playlistsCount: Int,
         totalPlaylistTracksCount: Int,
         downloadsCount: Int,
-        exactTelemetry: ExactTelemetry
+        exactTelemetry: ExactTelemetry,
+        annualMoments: AnnualMomentsResult = .empty,
+        quarterTrackMaps: [[String: TrackAccum]] = []
     ) -> ListeningReport {
         let sortedAccums = sortTrackAccums(trackAccums)
         let topTracks = sortedAccums
@@ -1533,8 +1696,14 @@ enum ListeningReportBuilder {
             .toRankedTrackStat()
 
         let quarterlyMinutes = buildQuarterlyMinutes(fromMonthlyMs: monthlyMs)
+        let seasonalTracks: [SeasonalTrackStat] = period == .year
+            ? buildSeasonalTracks(quarterTrackMaps: quarterTrackMaps, quarterlyMinutes: quarterlyMinutes)
+            : []
 
-        let (topArtists, uniqueArtistCount) = buildArtistStats(trackAccums: trackAccums)
+        let artistStats = buildArtistStats(trackAccums: trackAccums)
+        let topArtists = artistStats.topArtists
+        let uniqueArtistCount = artistStats.uniqueCount
+        let festivalLineupArtists = period == .year ? artistStats.festivalLineupArtists : []
 
         let sourceOrder = Dictionary(uniqueKeysWithValues: MusicSource.allCases.enumerated().map { ($1, $0) })
         let platformTotal = max(platformCounts.values.reduce(0, +), 1)
@@ -1630,7 +1799,13 @@ enum ListeningReportBuilder {
             shortSessionCount: exactTelemetry.sessions.shortSessionCount,
             mediumSessionCount: exactTelemetry.sessions.mediumSessionCount,
             deepSessionCount: exactTelemetry.sessions.deepSessionCount,
-            quarterlyMinutes: quarterlyMinutes
+            quarterlyMinutes: quarterlyMinutes,
+            firstTrackOfYear: period == .year ? annualMoments.firstTrackOfYear : nil,
+            busiestDay: period == .year ? annualMoments.busiestDay : nil,
+            latestNightMoment: period == .year ? annualMoments.latestNightMoment : nil,
+            singleDayObsession: period == .year ? annualMoments.singleDayObsession : nil,
+            seasonalTracks: seasonalTracks,
+            festivalLineupArtists: festivalLineupArtists
         )
     }
 
@@ -1698,7 +1873,9 @@ enum ListeningReportBuilder {
         )
     }
 
-    private static func buildArtistStats(trackAccums: [TrackAccum]) -> (topArtists: [RankedArtistStat], uniqueCount: Int) {
+    private static func buildArtistStats(
+        trackAccums: [TrackAccum]
+    ) -> (topArtists: [RankedArtistStat], festivalLineupArtists: [RankedArtistStat], uniqueCount: Int) {
         var artistMap: [String: ArtistAccum] = [:]
         for acc in trackAccums {
             let artists = resolveTrackArtists(acc.track)
@@ -1743,13 +1920,13 @@ enum ListeningReportBuilder {
             ? allArtists.filter { !ArtistParser.isUnknownPlaceholder($0.displayName) }
             : allArtists
 
-        let ranked = filteredArtists
+        let rankedTop10: [RankedArtistStat] = filteredArtists
             .sorted { lhs, rhs in
                 if lhs.listenedMs != rhs.listenedMs { return lhs.listenedMs > rhs.listenedMs }
                 if lhs.playCount != rhs.playCount { return lhs.playCount > rhs.playCount }
                 return lhs.displayName < rhs.displayName
             }
-            .prefix(5)
+            .prefix(10)
             .map { artist -> RankedArtistStat in
                 let topTrack = sortTrackAccums(Array(artist.trackStats.values)).first
                 let topTrackCover = topTrack?.track.coverUrl?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1764,7 +1941,7 @@ enum ListeningReportBuilder {
                 )
             }
 
-        return (Array(ranked), filteredArtists.count)
+        return (Array(rankedTop10.prefix(5)), rankedTop10, filteredArtists.count)
     }
 
     static func resolveTrackArtists(_ track: Track) -> [String] {
@@ -2474,6 +2651,291 @@ enum ListeningReportBuilder {
             qMs[idx / 3] += max(monthlyMs[idx], 0)
         }
         return qMs.map { msToDisplayMinutes($0) }
+    }
+
+    private static func accumulateQuarterTrack(
+        _ bucket: inout [String: TrackAccum],
+        trackId: String,
+        track: Track,
+        playCount: Int,
+        listenedMs: Int64
+    ) {
+        guard playCount > 0 else { return }
+        if var existing = bucket[trackId] {
+            existing.track = mergeTrackCoverAndDuration(primary: existing.track, secondary: track)
+            existing.playCount += playCount
+            existing.listenedMs += listenedMs
+            bucket[trackId] = existing
+        } else {
+            bucket[trackId] = TrackAccum(
+                track: track,
+                playCount: playCount,
+                listenedMs: listenedMs
+            )
+        }
+    }
+
+    private static func buildSeasonalTracks(
+        quarterTrackMaps: [[String: TrackAccum]],
+        quarterlyMinutes: [Int]
+    ) -> [SeasonalTrackStat] {
+        guard quarterTrackMaps.count == 4 else { return [] }
+        var result: [SeasonalTrackStat] = []
+        result.reserveCapacity(4)
+        for q in 0..<4 {
+            let candidates = Array(quarterTrackMaps[q].values).filter { $0.playCount > 0 }
+            guard let top = sortTrackAccums(candidates).first else { continue }
+            let seasonMinutes = q < quarterlyMinutes.count ? quarterlyMinutes[q] : 0
+            result.append(
+                SeasonalTrackStat(
+                    quarterIndex: q,
+                    track: top.track,
+                    playCount: top.playCount,
+                    listenedMs: top.listenedMs,
+                    seasonTotalMinutes: seasonMinutes
+                )
+            )
+        }
+        return result
+    }
+
+    private static func resolveValidYearDayKey(
+        event: ListeningEvent,
+        currentYear: Int,
+        timeZone: TimeZone
+    ) -> String? {
+        let yearPrefix = String(format: "%04d-", currentYear)
+        if let valid = ListeningCalendarHelper.normalizedValidDayKey(event.dayKey),
+           valid.hasPrefix(yearPrefix) {
+            return valid
+        }
+        if event.startedAt > 0 {
+            let parts = ListeningCalendarHelper.dateParts(fromEpochMs: event.startedAt, timeZone: timeZone)
+            if parts.year == currentYear {
+                return parts.dayKey
+            }
+        }
+        return nil
+    }
+
+    private static func computeAnnualMoments(
+        filteredEvents: [ListeningEvent],
+        currentYear: Int,
+        knownTracksById: [String: Track],
+        timeZone: TimeZone
+    ) -> AnnualMomentsResult {
+        guard !filteredEvents.isEmpty else { return .empty }
+
+        var firstBestEvent: ListeningEvent? = nil
+        var firstBestParts: ListeningCalendarHelper.DateParts? = nil
+
+        var latestBestEvent: ListeningEvent? = nil
+        var latestBestParts: ListeningCalendarHelper.DateParts? = nil
+        var latestBestScore = -1
+
+        var dayGroups: [String: DayGroupAccum] = [:]
+        var dayTrackGroups: [DayTrackGroupKey: DayTrackGroupAccum] = [:]
+
+        for event in filteredEvents {
+            let safeMs = max(event.listenedMs, 0)
+
+            if event.startedAt > 0 {
+                let parts = ListeningCalendarHelper.dateParts(fromEpochMs: event.startedAt, timeZone: timeZone)
+                if parts.year == currentYear {
+                    // 1. firstTrackOfYear: smallest startedAt, tie-break by trackId ascending
+                    if let current = firstBestEvent {
+                        if event.startedAt < current.startedAt ||
+                            (event.startedAt == current.startedAt && event.trackId < current.trackId) {
+                            firstBestEvent = event
+                            firstBestParts = parts
+                        }
+                    } else {
+                        firstBestEvent = event
+                        firstBestParts = parts
+                    }
+
+                    // 3. latestNightMoment: 00:00..04:59 beats 22:00..23:59; 05:00..21:59 ignored
+                    let lateScore: Int?
+                    if (0...4).contains(parts.hour) {
+                        lateScore = (24 + parts.hour) * 60 + parts.minute
+                    } else if (22...23).contains(parts.hour) {
+                        lateScore = parts.hour * 60 + parts.minute
+                    } else {
+                        lateScore = nil
+                    }
+                    if let score = lateScore {
+                        if let current = latestBestEvent {
+                            let currentSafeMs = max(current.listenedMs, 0)
+                            let isBetter: Bool
+                            if score != latestBestScore {
+                                isBetter = score > latestBestScore
+                            } else if safeMs != currentSafeMs {
+                                isBetter = safeMs > currentSafeMs
+                            } else if event.startedAt != current.startedAt {
+                                isBetter = event.startedAt > current.startedAt
+                            } else {
+                                isBetter = event.trackId < current.trackId
+                            }
+                            if isBetter {
+                                latestBestEvent = event
+                                latestBestParts = parts
+                                latestBestScore = score
+                            }
+                        } else {
+                            latestBestEvent = event
+                            latestBestParts = parts
+                            latestBestScore = score
+                        }
+                    }
+                }
+            }
+
+            if let validDayKey = resolveValidYearDayKey(event: event, currentYear: currentYear, timeZone: timeZone) {
+                let resolvedTrack = resolveTrackFromEvent(event, knownTracksById: knownTracksById)
+
+                // 2. busiestDay aggregation
+                var dayAcc = dayGroups[validDayKey] ?? DayGroupAccum(
+                    dayKey: validDayKey,
+                    totalMs: 0,
+                    eventCount: 0,
+                    earliestEpochMs: 0,
+                    tracks: [:]
+                )
+                dayAcc.totalMs += safeMs
+                dayAcc.eventCount += 1
+                if event.startedAt > 0 {
+                    if dayAcc.earliestEpochMs == 0 || event.startedAt < dayAcc.earliestEpochMs {
+                        dayAcc.earliestEpochMs = event.startedAt
+                    }
+                }
+                if var tAcc = dayAcc.tracks[event.trackId] {
+                    tAcc.track = mergeTrackCoverAndDuration(primary: tAcc.track, secondary: resolvedTrack)
+                    tAcc.playCount += 1
+                    tAcc.listenedMs += safeMs
+                    dayAcc.tracks[event.trackId] = tAcc
+                } else {
+                    dayAcc.tracks[event.trackId] = TrackAccum(
+                        track: resolvedTrack,
+                        playCount: 1,
+                        listenedMs: safeMs
+                    )
+                }
+                dayGroups[validDayKey] = dayAcc
+
+                // 4. singleDayObsession aggregation
+                let dtKey = DayTrackGroupKey(dayKey: validDayKey, trackId: event.trackId)
+                if var dtAcc = dayTrackGroups[dtKey] {
+                    dtAcc.track = mergeTrackCoverAndDuration(primary: dtAcc.track, secondary: resolvedTrack)
+                    dtAcc.playCount += 1
+                    dtAcc.listenedMs += safeMs
+                    if event.startedAt > 0 {
+                        if dtAcc.earliestEpochMs == 0 || event.startedAt < dtAcc.earliestEpochMs {
+                            dtAcc.earliestEpochMs = event.startedAt
+                        }
+                    }
+                    dayTrackGroups[dtKey] = dtAcc
+                } else {
+                    dayTrackGroups[dtKey] = DayTrackGroupAccum(
+                        dayKey: validDayKey,
+                        trackId: event.trackId,
+                        track: resolvedTrack,
+                        playCount: 1,
+                        listenedMs: safeMs,
+                        earliestEpochMs: event.startedAt > 0 ? event.startedAt : 0
+                    )
+                }
+            }
+        }
+
+        let firstTrackOfYear: AnnualMomentItem?
+        if let e = firstBestEvent, let p = firstBestParts {
+            firstTrackOfYear = AnnualMomentItem(
+                track: resolveTrackFromEvent(e, knownTracksById: knownTracksById),
+                epochMs: e.startedAt,
+                dayKey: p.dayKey,
+                hourOfDay: p.hour,
+                minuteOfHour: p.minute,
+                metricValue: max(e.listenedMs, 0),
+                secondaryCount: 0
+            )
+        } else {
+            firstTrackOfYear = nil
+        }
+
+        let busiestDay: AnnualMomentItem?
+        let bestDay = dayGroups.values
+            .filter { $0.totalMs > 0 && !$0.tracks.isEmpty }
+            .sorted { lhs, rhs in
+                if lhs.totalMs != rhs.totalMs { return lhs.totalMs > rhs.totalMs }
+                if lhs.eventCount != rhs.eventCount { return lhs.eventCount > rhs.eventCount }
+                return lhs.dayKey < rhs.dayKey
+            }
+            .first
+        if let day = bestDay, let topTrack = sortTrackAccums(Array(day.tracks.values)).first?.track {
+            let parts = day.earliestEpochMs > 0
+                ? ListeningCalendarHelper.dateParts(fromEpochMs: day.earliestEpochMs, timeZone: timeZone)
+                : nil
+            busiestDay = AnnualMomentItem(
+                track: topTrack,
+                epochMs: day.earliestEpochMs,
+                dayKey: day.dayKey,
+                hourOfDay: parts?.hour ?? 0,
+                minuteOfHour: parts?.minute ?? 0,
+                metricValue: day.totalMs,
+                secondaryCount: day.tracks.count
+            )
+        } else {
+            busiestDay = nil
+        }
+
+        let latestNightMoment: AnnualMomentItem?
+        if let e = latestBestEvent, let p = latestBestParts {
+            latestNightMoment = AnnualMomentItem(
+                track: resolveTrackFromEvent(e, knownTracksById: knownTracksById),
+                epochMs: e.startedAt,
+                dayKey: p.dayKey,
+                hourOfDay: p.hour,
+                minuteOfHour: p.minute,
+                metricValue: max(e.listenedMs, 0),
+                secondaryCount: 0
+            )
+        } else {
+            latestNightMoment = nil
+        }
+
+        let singleDayObsession: AnnualMomentItem?
+        let bestObsession = dayTrackGroups.values
+            .filter { $0.playCount >= 3 }
+            .sorted { lhs, rhs in
+                if lhs.playCount != rhs.playCount { return lhs.playCount > rhs.playCount }
+                if lhs.listenedMs != rhs.listenedMs { return lhs.listenedMs > rhs.listenedMs }
+                if lhs.dayKey != rhs.dayKey { return lhs.dayKey < rhs.dayKey }
+                return lhs.trackId < rhs.trackId
+            }
+            .first
+        if let obs = bestObsession {
+            let parts = obs.earliestEpochMs > 0
+                ? ListeningCalendarHelper.dateParts(fromEpochMs: obs.earliestEpochMs, timeZone: timeZone)
+                : nil
+            singleDayObsession = AnnualMomentItem(
+                track: obs.track,
+                epochMs: obs.earliestEpochMs,
+                dayKey: obs.dayKey,
+                hourOfDay: parts?.hour ?? 0,
+                minuteOfHour: parts?.minute ?? 0,
+                metricValue: Int64(obs.playCount),
+                secondaryCount: Int(obs.listenedMs / 60_000)
+            )
+        } else {
+            singleDayObsession = nil
+        }
+
+        return AnnualMomentsResult(
+            firstTrackOfYear: firstTrackOfYear,
+            busiestDay: busiestDay,
+            latestNightMoment: latestNightMoment,
+            singleDayObsession: singleDayObsession
+        )
     }
 
     private static func sortTrackAccums(_ list: [TrackAccum]) -> [TrackAccum] {

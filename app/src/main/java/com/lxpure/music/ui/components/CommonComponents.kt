@@ -94,7 +94,9 @@ import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
@@ -989,11 +991,20 @@ fun SimpleTextInputDialog(
     confirmLabel: String = "确定",
     supportingText: String? = null,
     singleLine: Boolean = true,
+    initialValue: String = "",
+    maxLength: Int? = null,
     onDismiss: () -> Unit,
     onConfirm: (String) -> Unit
 ) {
-    var value by remember { mutableStateOf("") }
-    var submitted by remember { mutableStateOf(false) }
+    var fieldValue by remember(initialValue) {
+        mutableStateOf(
+            TextFieldValue(
+                text = initialValue,
+                selection = TextRange(initialValue.length)
+            )
+        )
+    }
+    var submitted by remember(initialValue) { mutableStateOf(false) }
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(title, style = MaterialTheme.typography.titleLarge) },
@@ -1003,8 +1014,26 @@ fun SimpleTextInputDialog(
                     Text(supportingText, style = MaterialTheme.typography.bodyMedium, color = LocalLxColors.current.textSecondary)
                 }
                 OutlinedTextField(
-                    value = value,
-                    onValueChange = { value = it },
+                    value = fieldValue,
+                    onValueChange = { newVal ->
+                        fieldValue = if (maxLength != null && maxLength >= 0 && newVal.composition == null && newVal.text.length > maxLength) {
+                            val rawTruncated = newVal.text.take(maxLength)
+                            val truncated = if (rawTruncated.isNotEmpty() && rawTruncated.last().isHighSurrogate()) {
+                                rawTruncated.dropLast(1)
+                            } else {
+                                rawTruncated
+                            }
+                            newVal.copy(
+                                text = truncated,
+                                selection = TextRange(
+                                    start = newVal.selection.start.coerceIn(0, truncated.length),
+                                    end = newVal.selection.end.coerceIn(0, truncated.length)
+                                )
+                            )
+                        } else {
+                            newVal
+                        }
+                    },
                     placeholder = { Text(placeholder) },
                     singleLine = singleLine,
                     maxLines = if (singleLine) 1 else 6,
@@ -1015,13 +1044,13 @@ fun SimpleTextInputDialog(
         confirmButton = {
             TextButton(
                 onClick = {
-                    val trimmed = value.trim()
+                    val trimmed = fieldValue.text.trim()
                     if (!submitted && trimmed.isNotEmpty()) {
                         submitted = true
                         onConfirm(trimmed)
                     }
                 },
-                enabled = !submitted && value.isNotBlank()
+                enabled = !submitted && fieldValue.text.isNotBlank()
             ) {
                 Text(confirmLabel)
             }

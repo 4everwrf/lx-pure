@@ -362,45 +362,13 @@ internal fun computeMonthlyPosterHeight(report: ListeningReport): Int {
     )
 }
 
-internal fun computeAnnualPosterHeight(report: ListeningReport): Int {
-    var h = 0f
-    // Chapter 0: Frameless Opening Stage (36 + 146 + 296 + 36 + 164 + 104 = 782) + 56 gap = 838
-    h += 782f + 56f
-    // Chapter 01: Frameless Annual Archetype + 4–6 slash tags
-    val tagRowsH = if (report.persona.tags.size > 3) 114f else 60f
-    h += (46f + 72f + 72f + tagRowsH) + 58f
-    // Chapter 02: Frameless 12-Month Panoramic Skyline + 4-Season ledger + platform ribbon
-    val hasPlatformOrMeta = report.platformShares.isNotEmpty() || report.peakHourLabel != null || report.longestStreakDays > 0
-    h += (46f + 58f + 42f + 264f + 98f + if (hasPlatformOrMeta) 84f else 0f) + 58f
-    // Chapter 03: Song of the Year #01 Spread + Frameless #02–#05
-    val tracksCount = report.topTracks.take(5).size
-    if (tracksCount > 0) {
-        val runners = (tracksCount - 1).coerceAtLeast(0)
-        h += (104f + 220f + runners * 108f) + 58f
-    }
-    // Chapter 04: Artist of the Year Portrait + Frameless #02–#05
-    val artistsCount = report.topArtists.take(5).size
-    if (artistsCount > 0) {
-        val runners = (artistsCount - 1).coerceAtLeast(0)
-        h += (104f + 174f + runners * 86f) + 58f
-    }
-    // Chapter 05: Midnight Soul Song + Frameless 4-col Archive Ledger
-    val midnightH = if (report.lateNightTrack != null) 208f else 0f
-    h += (midnightH + 148f) + 58f
-    // Chapter 06: Dedicated Annual Poetic Epilogue (up to 3 lines) + QR Showcase Footer
-    h += 466f
-
-    return h.toInt().coerceIn(
-        ListeningReportPosterRenderer.MIN_POSTER_HEIGHT,
-        ListeningReportPosterRenderer.MAX_POSTER_HEIGHT
-    )
-}
-
 object ListeningReportPosterRenderer {
 
     internal const val POSTER_WIDTH = 1080
     internal const val MIN_POSTER_HEIGHT = 1920
     internal const val MAX_POSTER_HEIGHT = 4600
+    /** Annual-only cap: the 8-band Viral V2 annual yearbook is longer than today / monthly. */
+    internal const val MAX_ANNUAL_POSTER_HEIGHT = 8200
     private const val MAX_CACHED_POSTERS = 5
 
     internal const val PROJECT_BRAND_TITLE = "轻雪音乐 · LX Pure"
@@ -408,7 +376,7 @@ object ListeningReportPosterRenderer {
     internal const val PROJECT_DOWNLOAD_DISPLAY_URL = "github.com/4everwrf/lx-pure/releases"
     internal const val PROJECT_DOWNLOAD_QR_URL = "https://github.com/4everwrf/lx-pure/releases"
     internal const val PROJECT_QR_CAPTION = "扫码获取下载"
-    private const val QR_FOOTER_TOTAL_HEIGHT = 244f
+    internal const val QR_FOOTER_TOTAL_HEIGHT = 244f
 
     private val cachedDownloadQrMatrix: QrCodeMatrix by lazy {
         QrCodeMatrix.encode(PROJECT_DOWNLOAD_QR_URL)
@@ -428,7 +396,7 @@ object ListeningReportPosterRenderer {
     ): Result<SaveResult> = withContext(Dispatchers.IO) {
         try {
             val pngBytes = renderPosterPngBytes(context, imageLoader, report, theme)
-            val fileName = "LXPure_Journal_${report.period.name.lowercase(Locale.US)}_${theme.id}_${System.currentTimeMillis()}.png"
+            val fileName = "LXPure_Journal_${posterEditionTag(report, theme)}_${System.currentTimeMillis()}.png"
 
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 val resolver = context.contentResolver
@@ -484,7 +452,7 @@ object ListeningReportPosterRenderer {
     ): Result<Intent> = withContext(Dispatchers.IO) {
         try {
             val pngBytes = renderPosterPngBytes(context, imageLoader, report, theme)
-            val fileName = "LXPure_Share_${report.period.name.lowercase(Locale.US)}_${theme.id}_${System.currentTimeMillis()}.png"
+            val fileName = "LXPure_Share_${posterEditionTag(report, theme)}_${System.currentTimeMillis()}.png"
             val file = writePosterToCache(context, fileName, pngBytes)
             Result.success(buildShareIntentForFile(context, file, report))
         } catch (ce: CancellationException) {
@@ -492,6 +460,15 @@ object ListeningReportPosterRenderer {
         } catch (t: Throwable) {
             Result.failure(t)
         }
+    }
+
+    /** File-name edition tag: `annual_pop` for the annual edition, `<period>_<theme.id>` otherwise. */
+    internal fun posterEditionTag(
+        report: ListeningReport,
+        theme: ReportPosterTheme = ReportPosterTheme.GLACIER
+    ): String = when (report.period) {
+        ListeningReportPeriod.YEAR -> "annual_pop"
+        else -> "${report.period.name.lowercase(Locale.US)}_${theme.id}"
     }
 
     fun buildShareIntentForFile(
@@ -543,7 +520,7 @@ object ListeningReportPosterRenderer {
         report: ListeningReport,
         theme: ReportPosterTheme
     ): ByteArray {
-        // Preload ALL covers needed across full-length posters (top 5 tracks + top 5 artists + lateNight + mostRepeated)
+        // Preload ALL covers needed across full-length posters (top 5 tracks + artists + moments + seasonal tracks)
         val candidateUrls = LinkedHashSet<String>()
         report.topTracks.take(5).forEach { stat ->
             stat.track.coverUrl?.takeIf { it.isNotBlank() }?.let { candidateUrls.add(it) }
@@ -551,12 +528,22 @@ object ListeningReportPosterRenderer {
         report.topArtists.take(5).forEach { artist ->
             artist.coverUrl?.takeIf { it.isNotBlank() }?.let { candidateUrls.add(it) }
         }
+        report.festivalLineupArtists.take(5).forEach { artist ->
+            artist.coverUrl?.takeIf { it.isNotBlank() }?.let { candidateUrls.add(it) }
+        }
         report.lateNightTrack?.track?.coverUrl?.takeIf { it.isNotBlank() }?.let { candidateUrls.add(it) }
         report.mostRepeatedTrack?.track?.coverUrl?.takeIf { it.isNotBlank() }?.let { candidateUrls.add(it) }
+        report.firstTrackOfYear?.track?.coverUrl?.takeIf { it.isNotBlank() }?.let { candidateUrls.add(it) }
+        report.busiestDay?.track?.coverUrl?.takeIf { it.isNotBlank() }?.let { candidateUrls.add(it) }
+        report.latestNightMoment?.track?.coverUrl?.takeIf { it.isNotBlank() }?.let { candidateUrls.add(it) }
+        report.singleDayObsession?.track?.coverUrl?.takeIf { it.isNotBlank() }?.let { candidateUrls.add(it) }
+        report.seasonalTracks.forEach { seasonal ->
+            seasonal.track.coverUrl?.takeIf { it.isNotBlank() }?.let { candidateUrls.add(it) }
+        }
 
         val coverBitmaps = HashMap<String, Bitmap>(candidateUrls.size)
         coroutineScope {
-            candidateUrls.take(12).map { url ->
+            candidateUrls.take(20).map { url ->
                 async {
                     url to loadCoverBitmapSafely(context, imageLoader, url)
                 }
@@ -573,17 +560,27 @@ object ListeningReportPosterRenderer {
             val bitmap = Bitmap.createBitmap(POSTER_WIDTH, targetHeight, Bitmap.Config.ARGB_8888)
             try {
                 val canvas = Canvas(bitmap)
-                when (report.period) {
-                    ListeningReportPeriod.TODAY -> drawLiteraryJournalPoster(canvas, targetHeight, report, theme, coverBitmaps)
-                    ListeningReportPeriod.MONTH -> drawMonthlyVinylPressPoster(canvas, targetHeight, report, coverBitmaps)
-                    ListeningReportPeriod.YEAR -> drawAnnualReplayCollectorPoster(canvas, targetHeight, report, coverBitmaps)
-                }
+                drawPosterCanvas(canvas, targetHeight, report, theme, coverBitmaps)
                 val out = ByteArrayOutputStream(384 * 1024)
                 bitmap.compress(Bitmap.CompressFormat.PNG, 95, out)
                 out.toByteArray()
             } finally {
                 bitmap.recycle()
             }
+        }
+    }
+
+    internal fun drawPosterCanvas(
+        canvas: Canvas,
+        canvasHeight: Int,
+        report: ListeningReport,
+        theme: ReportPosterTheme = ReportPosterTheme.GLACIER,
+        coverBitmaps: Map<String, Bitmap> = emptyMap()
+    ) {
+        when (report.period) {
+            ListeningReportPeriod.TODAY -> drawLiteraryJournalPoster(canvas, canvasHeight, report, theme, coverBitmaps)
+            ListeningReportPeriod.MONTH -> drawMonthlyVinylPressPoster(canvas, canvasHeight, report, coverBitmaps)
+            ListeningReportPeriod.YEAR -> AnnualPosterPainter.draw(canvas, canvasHeight, report, coverBitmaps)
         }
     }
 
@@ -2591,844 +2588,11 @@ object ListeningReportPosterRenderer {
         canvas.drawText(ellipsize(caption, cPaint, rect.width() - 36f), rect.left + 18f, rect.top + 100f, cPaint)
     }
 
-    // ─────────────────────────────────────────────────────────────────────────
-    // EDITION 3 LONG POSTER — YEAR: FRAMELESS VELVET OBSIDIAN EDITORIAL ART BOOK
-    // (ZERO PILL CAPSULES, ZERO BOXED GLASS CARDS, ZERO COLLISIONS, ZERO CUT-OFF)
-    // ─────────────────────────────────────────────────────────────────────────
-
-    private fun drawAnnualReplayCollectorPoster(
-        canvas: Canvas,
-        canvasHeight: Int,
-        report: ListeningReport,
-        coverBitmaps: Map<String, Bitmap>
-    ) {
-        val w = POSTER_WIDTH.toFloat()
-        val h = canvasHeight.toFloat()
-        val obsidian = 0xFF07090F.toInt()
-        val obsidianDeep = 0xFF0B101D.toInt()
-        val champagneBright = 0xFFF8E7C6.toInt()
-        val champagne = 0xFFE5C48B.toInt()
-        val champagneDeep = 0xFFC89B54.toInt()
-        val glacierCyan = 0xFF6BC7FF.toInt()
-        val iceBright = 0xFF9ADFFF.toInt()
-        val cobalt = 0xFF2B57D4.toInt()
-        val prismViolet = 0xFF6B5CE7.toInt()
-        val ivory = 0xFFF6F2E9.toInt()
-        val subInk = 0xFFA8B5CA.toInt()
-        val mutedInk = 0xFF6F7E98.toInt()
-
-        val serifBold = Typeface.create(Typeface.SERIF, Typeface.BOLD)
-        val serifRegular = Typeface.create(Typeface.SERIF, Typeface.NORMAL)
-        val monoBold = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
-        val monoRegular = Typeface.create(Typeface.MONOSPACE, Typeface.NORMAL)
-        val sansRegular = Typeface.create(Typeface.SANS_SERIF, Typeface.NORMAL)
-
-        val marginX = 64f
-        val contentRight = w - marginX
-        val contentW = contentRight - marginX
-
-        // Deep Velvet Obsidian Canvas + Soft Chapter-Flowing Ambient Washes
-        val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            shader = LinearGradient(
-                0f,
-                0f,
-                0f,
-                h,
-                intArrayOf(obsidian, obsidianDeep, obsidian),
-                null,
-                Shader.TileMode.CLAMP
-            )
-        }
-        canvas.drawRect(0f, 0f, w, h, bgPaint)
-
-        fun drawAmbientWash(cx: Float, cy: Float, radius: Float, color: Int, alpha: Int) {
-            val safeR = radius.coerceAtLeast(1f)
-            val p = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                shader = RadialGradient(
-                    cx,
-                    cy,
-                    safeR,
-                    withAlpha(color, alpha),
-                    Color.TRANSPARENT,
-                    Shader.TileMode.CLAMP
-                )
-            }
-            canvas.drawCircle(cx, cy, safeR, p)
-        }
-
-        drawAmbientWash(w * 0.16f, 260f, 580f, glacierCyan, 30)
-        drawAmbientWash(w * 0.86f, 420f, 540f, champagne, 30)
-        drawAmbientWash(w * 0.50f, h * 0.44f, 680f, cobalt, 26)
-        drawAmbientWash(w * 0.22f, h * 0.72f, 560f, prismViolet, 20)
-        drawAmbientWash(w * 0.50f, h - 220f, 620f, champagneDeep, 24)
-
-        val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG)
-        val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
-
-        fun drawAnnualChapterIndex(yTop: Float, idx: String, english: String) {
-            val idxPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = withAlpha(champagne, 62)
-                textSize = 48f
-                typeface = serifBold
-            }
-            canvas.drawText(idx, marginX, yTop + 38f, idxPaint)
-            val idxW = idxPaint.measureText(idx)
-            fillPaint.color = withAlpha(champagne, 115)
-            canvas.drawRect(marginX + idxW + 18f, yTop + 22f, marginX + idxW + 52f, yTop + 23.5f, fillPaint)
-            val enPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = withAlpha(champagne, 232)
-                textSize = 18f
-                typeface = monoBold
-                letterSpacing = 0.22f
-            }
-            canvas.drawText(english, marginX + idxW + 68f, yTop + 29f, enPaint)
-        }
-
-        // ── CHAPTER 0 — FRAMELESS ALBUM-AURA OPENING STAGE (ZERO TOP PILL!) ──
-        var y = 36f
-        val watermarkPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = withAlpha(ivory, 16)
-            textSize = 200f
-            typeface = serifBold
-            textAlign = Paint.Align.CENTER
-            letterSpacing = 0.06f
-        }
-        canvas.drawText("${report.year}", w / 2f, y + 148f, watermarkPaint)
-
-        val replayKickerPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = withAlpha(champagne, 235)
-            textSize = 22f
-            typeface = monoRegular
-            letterSpacing = 0.28f
-            textAlign = Paint.Align.CENTER
-        }
-        canvas.drawText("${report.year}  ·  ANNUAL REPLAY", w / 2f, y + 92f, replayKickerPaint)
-        y += 146f
-
-        // Centerpiece: Large 296x296 Frameless #1 Cover + Sleek Dark Vinyl gliding right
-        val coverSize = 296f
-        val coverLeft = w / 2f - 208f
-        val coverTop = y
-        val vinylCx = coverLeft + coverSize + 14f
-        val vinylCy = coverTop + coverSize / 2f
-        val vinylR = 138f
-
-        drawAmbientWash(w / 2f, vinylCy, 280f, champagne, 56)
-        fillPaint.color = 0xFF0A0D16.toInt()
-        canvas.drawCircle(vinylCx, vinylCy, vinylR, fillPaint)
-        strokePaint.apply {
-            shader = LinearGradient(
-                vinylCx - vinylR,
-                vinylCy - vinylR,
-                vinylCx + vinylR,
-                vinylCy + vinylR,
-                withAlpha(champagneBright, 120),
-                withAlpha(iceBright, 84),
-                Shader.TileMode.CLAMP
-            )
-            strokeWidth = 2.2f
-        }
-        canvas.drawCircle(vinylCx, vinylCy, vinylR, strokePaint)
-        strokePaint.shader = null
-        floatArrayOf(0.84f, 0.72f, 0.60f, 0.48f).forEachIndexed { idx, factor ->
-            strokePaint.color = if (idx % 2 == 0) withAlpha(champagne, 46) else withAlpha(Color.WHITE, 22)
-            strokePaint.strokeWidth = 1.4f
-            canvas.drawCircle(vinylCx, vinylCy, vinylR * factor, strokePaint)
-        }
-        fillPaint.shader = LinearGradient(
-            vinylCx - 42f,
-            vinylCy - 42f,
-            vinylCx + 42f,
-            vinylCy + 42f,
-            champagneBright,
-            champagneDeep,
-            Shader.TileMode.CLAMP
-        )
-        canvas.drawCircle(vinylCx, vinylCy, 42f, fillPaint)
-        fillPaint.shader = null
-        fillPaint.color = obsidian
-        canvas.drawCircle(vinylCx, vinylCy, 10f, fillPaint)
-
-        val coverRect = RectF(coverLeft, coverTop, coverLeft + coverSize, coverTop + coverSize)
-        val leadTrack = report.topTracks.firstOrNull()?.track
-        drawPosterCoverBitmap(
-            canvas = canvas,
-            rect = coverRect,
-            bmp = leadTrack?.coverUrl?.let { coverBitmaps[it] },
-            cornerRadius = 24f,
-            fallbackBg = obsidianDeep,
-            fallbackAccent = champagne
-        )
-        strokePaint.apply {
-            color = withAlpha(champagneBright, 115)
-            strokeWidth = 1.8f
-        }
-        canvas.drawRoundRect(coverRect, 24f, 24f, strokePaint)
-        y += coverSize + 36f
-
-        // Oversized Metallic-Gradient Duration + Poetic Time Metaphor
-        val (heroNum, heroUnit) = formatHeroDurationNumberAndUnit(report.totalListenedMs)
-        val heroText = "$heroNum $heroUnit"
-        val heroNumPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-            textSize = if (heroNum.length >= 5) 86f else 108f
-            typeface = serifBold
-            textAlign = Paint.Align.CENTER
-            shader = LinearGradient(
-                w * 0.24f,
-                y,
-                w * 0.76f,
-                y + 100f,
-                intArrayOf(champagneBright, champagne, iceBright),
-                null,
-                Shader.TileMode.CLAMP
-            )
-        }
-        canvas.drawText(heroText, w / 2f, y + 84f, heroNumPaint)
-
-        val metaphorPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = subInk
-            textSize = 24f
-            typeface = serifRegular
-            textAlign = Paint.Align.CENTER
-        }
-        canvas.drawText(annualPoeticTimeMetaphor(report.totalListenedMs), w / 2f, y + 128f, metaphorPaint)
-        y += 164f
-
-        // Frameless 4-Column Typographic KPI Ledger (NO box — crisp 1.2px hairlines only!)
-        drawAnnualFramelessLedger(
-            canvas = canvas,
-            left = marginX,
-            right = contentRight,
-            top = y,
-            items = listOf(
-                Triple("${report.totalPlayCount}", "累计播放", ivory),
-                Triple("${report.uniqueTrackCount}", "年度曲目", ivory),
-                Triple("${report.uniqueArtistCount}", "相遇歌手", ivory),
-                Triple("${report.activeDays}", "活跃天数", ivory)
-            ),
-            champagne = champagne,
-            mutedInk = mutedInk,
-            serifBold = serifBold,
-            sansRegular = sansRegular
-        )
-        y += 104f + 56f
-
-        // ── CHAPTER 01 — FRAMELESS ANNUAL ARCHETYPE (ZERO CARD BOX, ZERO OVAL PILLS) ──
-        drawAnnualChapterIndex(y, "01", "ANNUAL ARCHETYPE")
-        y += 46f
-
-        val personaTitlePaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = ivory
-            textSize = 56f
-            typeface = serifBold
-        }
-        canvas.drawText(ellipsize(report.persona.title, personaTitlePaint, contentW), marginX, y + 54f, personaTitlePaint)
-        y += 72f
-
-        val personaSubPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = withAlpha(champagne, 236)
-            textSize = 25f
-            typeface = serifRegular
-        }
-        drawWrappedText(
-            canvas = canvas,
-            text = report.persona.subtitle,
-            paint = personaSubPaint,
-            left = marginX,
-            top = y,
-            width = contentW.toInt(),
-            alignment = Layout.Alignment.ALIGN_NORMAL,
-            lineSpacingMult = 1.45f,
-            maxLines = 2
-        )
-        y += 72f
-
-        // 4–6 Minimalist Editorial Slash Tags (／ tag + thin bottom hairline)
-        val slashPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = champagne
-            textSize = 24f
-            typeface = serifBold
-        }
-        val tagTxtPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = withAlpha(ivory, 228)
-            textSize = 24f
-            typeface = serifRegular
-        }
-        var tx = marginX
-        var ty = y
-        report.persona.tags.take(6).forEach { tag ->
-            val slashW = slashPaint.measureText("／ ")
-            val textW = tagTxtPaint.measureText(tag)
-            val totalW = slashW + textW
-            if (tx + totalW > contentRight && tx > marginX + 1f) {
-                tx = marginX
-                ty += 54f
-            }
-            canvas.drawText("／", tx, ty + 24f, slashPaint)
-            canvas.drawText(tag, tx + slashW, ty + 24f, tagTxtPaint)
-            fillPaint.color = withAlpha(champagne, 76)
-            canvas.drawRect(tx, ty + 35f, tx + 64f.coerceAtMost(totalW), ty + 36.5f, fillPaint)
-            tx += totalW + 34f
-        }
-        val tagRowsH = if (report.persona.tags.size > 3) 114f else 60f
-        y += tagRowsH + 58f
-
-        // ── CHAPTER 02 — FRAMELESS 12-MONTH PANORAMIC SKYLINE ──
-        drawAnnualChapterIndex(y, "02", "TWELVE MONTHS")
-        y += 46f
-
-        val sectionTitlePaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = ivory
-            textSize = 46f
-            typeface = serifBold
-        }
-        canvas.drawText("年度十二月声景", marginX, y + 44f, sectionTitlePaint)
-        y += 58f
-
-        // Dedicated clean subtitle line on its own row (ZERO horizontal collision!)
-        val months = List(12) { report.monthlyMinutes.getOrElse(it) { 0 } }
-        val peakMonth = report.peakMonth
-        val peakMins = peakMonth?.takeIf { it in 1..12 }?.let { months[it - 1] } ?: 0
-        val subLinePaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = subInk
-            textSize = 24f
-            typeface = serifRegular
-        }
-        val goldHighlightPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = champagneBright
-            textSize = 24f
-            typeface = serifBold
-        }
-        if (peakMonth != null && peakMins > 0) {
-            val p1 = "高光时刻落在 "
-            val p2 = "$peakMonth 月"
-            val p3 = " · 累计聆听 $peakMins 分钟"
-            var sx = marginX
-            canvas.drawText(p1, sx, y + 26f, subLinePaint)
-            sx += subLinePaint.measureText(p1)
-            canvas.drawText(p2, sx, y + 26f, goldHighlightPaint)
-            sx += goldHighlightPaint.measureText(p2)
-            canvas.drawText(p3, sx, y + 26f, subLinePaint)
-        } else {
-            canvas.drawText("十二月声景轨迹 · 等待你的年度高光月份", marginX, y + 26f, subLinePaint)
-        }
-        y += 42f
-
-        // Full-width Edge-to-Edge 12-Month Skyline (full content width, unit cue cleanly below 1..12)
-        val maxM = (months.maxOrNull() ?: 1).coerceAtLeast(1).toFloat()
-        val chartLeft = marginX
-        val chartRight = contentRight
-        val chartBaseY = y + 212f
-        val mSlotW = (chartRight - chartLeft) / 12f
-        val mBarW = mSlotW * 0.50f
-        val mLblPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-            textSize = 19f
-            typeface = monoRegular
-            textAlign = Paint.Align.CENTER
-        }
-        val peakMinPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = champagneBright
-            textSize = 18f
-            typeface = monoBold
-            textAlign = Paint.Align.CENTER
-        }
-        for (m in 1..12) {
-            val mins = months[m - 1]
-            val isPeak = m == peakMonth && mins > 0
-            val cx = chartLeft + mSlotW * (m - 1) + mSlotW / 2f
-            val left = cx - mBarW / 2f
-            val barH = if (mins > 0) ((mins / maxM) * 158f).coerceIn(22f, 158f) else 9f
-            val barRect = RectF(left, chartBaseY - barH, left + mBarW, chartBaseY)
-            when {
-                isPeak -> {
-                    fillPaint.shader = LinearGradient(cx, barRect.top, cx, barRect.bottom, champagneBright, champagneDeep, Shader.TileMode.CLAMP)
-                    canvas.drawRoundRect(barRect, 5f, 5f, fillPaint)
-                    fillPaint.shader = null
-                    drawAmbientWash(cx, barRect.top - 12f, 20f, champagneBright, 165)
-                    fillPaint.color = champagneBright
-                    canvas.drawCircle(cx, barRect.top - 12f, 4.2f, fillPaint)
-                    val peakStr = formatQuarterMinutesLabel(mins)
-                    val halfLblW = peakMinPaint.measureText(peakStr) / 2f
-                    val clampedCx = cx.coerceIn(chartLeft + halfLblW, chartRight - halfLblW)
-                    canvas.drawText(peakStr, clampedCx, barRect.top - 26f, peakMinPaint)
-                }
-                mins > 0 -> {
-                    fillPaint.shader = LinearGradient(cx, barRect.top, cx, barRect.bottom, glacierCyan, cobalt, Shader.TileMode.CLAMP)
-                    canvas.drawRoundRect(barRect, 5f, 5f, fillPaint)
-                    fillPaint.shader = null
-                }
-                else -> {
-                    fillPaint.color = withAlpha(Color.WHITE, 34)
-                    canvas.drawRoundRect(barRect, 3f, 3f, fillPaint)
-                }
-            }
-            mLblPaint.color = if (isPeak) champagneBright else mutedInk
-            mLblPaint.typeface = if (isPeak) monoBold else monoRegular
-            canvas.drawText("$m", cx, chartBaseY + 26f, mLblPaint)
-        }
-        fillPaint.color = withAlpha(Color.WHITE, 38)
-        canvas.drawRect(chartLeft, chartBaseY, contentRight, chartBaseY + 1.4f, fillPaint)
-        val unitCuePaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = withAlpha(mutedInk, 195)
-            textSize = 17f
-            typeface = sansRegular
-            textAlign = Paint.Align.RIGHT
-        }
-        canvas.drawText("月", contentRight, chartBaseY + 48f, unitCuePaint)
-        y += 264f
-
-        // Frameless 4-Season Horizontal Ledger (春 / 夏 / 秋 / 冬)
-        val quarters = List(4) { report.quarterlyMinutes.getOrElse(it) { 0 } }
-        val maxQ = quarters.maxOrNull() ?: 0
-        val seasonNames = listOf("春", "夏", "秋", "冬")
-        drawAnnualFramelessLedger(
-            canvas = canvas,
-            left = marginX,
-            right = contentRight,
-            top = y,
-            items = quarters.mapIndexed { idx, qMins ->
-                val isLead = qMins > 0 && qMins == maxQ
-                Triple(
-                    formatQuarterMinutesLabel(qMins),
-                    seasonNames[idx],
-                    if (isLead) champagneBright else subInk
-                )
-            },
-            champagne = withAlpha(Color.WHITE, 75),
-            mutedInk = mutedInk,
-            serifBold = serifBold,
-            sansRegular = serifRegular,
-            compactHeight = 88f
-        )
-        y += 98f
-
-        // Whisper-thin multi-platform segmented ribbon + rhythm metadata
-        val hasPlatformOrMeta = report.platformShares.isNotEmpty() || report.peakHourLabel != null || report.longestStreakDays > 0
-        if (hasPlatformOrMeta) {
-            val segColors = listOf(glacierCyan, champagne, cobalt, prismViolet, withAlpha(ivory, 185))
-            if (report.platformShares.isNotEmpty()) {
-                val shares = report.platformShares.take(5)
-                val ratioSum = shares.sumOf { it.ratio.coerceAtLeast(0.05f).toDouble() }.toFloat().coerceAtLeast(0.01f)
-                var sx = marginX
-                val gap = 4f
-                val availW = (contentW - gap * (shares.size - 1).coerceAtLeast(0)).coerceAtLeast(10f)
-                shares.forEachIndexed { idx, share ->
-                    val segW = availW * (share.ratio.coerceAtLeast(0.05f) / ratioSum)
-                    fillPaint.color = segColors[idx % segColors.size]
-                    canvas.drawRoundRect(RectF(sx, y + 6f, sx + segW, y + 13f), 3f, 3f, fillPaint)
-                    sx += segW + gap
-                }
-
-                val legPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-                    color = subInk
-                    textSize = 19f
-                    typeface = sansRegular
-                }
-                var lx = marginX
-                report.platformShares.take(3).forEachIndexed { idx, share ->
-                    fillPaint.color = segColors[idx % segColors.size]
-                    canvas.drawCircle(lx + 6f, y + 36f, 5f, fillPaint)
-                    val legText = "${share.label} ${(share.ratio * 100).toInt()}%"
-                    canvas.drawText(legText, lx + 18f, y + 43f, legPaint)
-                    lx += legPaint.measureText(legText) + 42f
-                }
-            }
-
-            val metaBits = buildList {
-                report.peakHourLabel?.let { add("高峰节律 · $it") }
-                if (report.longestStreakDays > 0) add("最长连听 ${report.longestStreakDays} 天")
-            }
-            if (metaBits.isNotEmpty()) {
-                val metaPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-                    color = mutedInk
-                    textSize = 19f
-                    typeface = monoRegular
-                }
-                canvas.drawText(metaBits.joinToString("   ·   "), marginX, y + 74f, metaPaint)
-            }
-            y += 84f
-        }
-        y += 58f
-
-        // ── CHAPTER 03 — SONG OF THE YEAR #01 MAGAZINE SPREAD & FRAMELESS TOP 5 ──
-        val tracks = report.topTracks.take(5)
-        if (tracks.isNotEmpty()) {
-            drawAnnualChapterIndex(y, "03", "SONG OF THE YEAR")
-            y += 46f
-            canvas.drawText("年度之歌", marginX, y + 44f, sectionTitlePaint)
-            y += 58f
-
-            val s1 = tracks[0]
-            val spreadTop = y
-            val wm01Paint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = withAlpha(champagne, 30)
-                textSize = 112f
-                typeface = serifBold
-                textAlign = Paint.Align.RIGHT
-            }
-            canvas.drawText("#01", contentRight, spreadTop + 92f, wm01Paint)
-
-            val c1Size = 196f
-            val c1Rect = RectF(marginX, spreadTop, marginX + c1Size, spreadTop + c1Size)
-            drawPosterCoverBitmap(
-                canvas = canvas,
-                rect = c1Rect,
-                bmp = s1.track.coverUrl?.let { coverBitmaps[it] },
-                cornerRadius = 18f,
-                fallbackBg = obsidianDeep,
-                fallbackAccent = champagne
-            )
-            strokePaint.apply {
-                color = withAlpha(champagne, 110)
-                strokeWidth = 1.6f
-            }
-            canvas.drawRoundRect(c1Rect, 18f, 18f, strokePaint)
-
-            val s1Left = c1Rect.right + 28f
-            val s1MaxW = (contentRight - s1Left).coerceAtLeast(220f)
-            val s1TitlePaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = ivory
-                textSize = 38f
-                typeface = serifBold
-            }
-            val s1ArtPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = subInk
-                textSize = 24f
-                typeface = sansRegular
-            }
-            val s1MetaPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = champagne
-                textSize = 22f
-                typeface = serifRegular
-            }
-            drawWrappedText(
-                canvas = canvas,
-                text = s1.track.title,
-                paint = s1TitlePaint,
-                left = s1Left,
-                top = spreadTop + 20f,
-                width = s1MaxW.toInt(),
-                alignment = Layout.Alignment.ALIGN_NORMAL,
-                lineSpacingMult = 1.22f,
-                maxLines = 2
-            )
-            canvas.drawText(ellipsize(s1.track.artist, s1ArtPaint, s1MaxW), s1Left, spreadTop + 136f, s1ArtPaint)
-            canvas.drawText(
-                ellipsize("这一年播放 ${s1.playCount} 次 · 陪伴你 ${formatMonthlyDurationCn(s1.listenedMs)}", s1MetaPaint, s1MaxW),
-                s1Left,
-                spreadTop + 174f,
-                s1MetaPaint
-            )
-            y += 220f
-
-            // Ranks #02–#05 Frameless Rows separated ONLY by 1px hairlines
-            val maxT = tracks.maxOf { it.listenedMs }.coerceAtLeast(1L)
-            val rNumPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = champagne
-                textSize = 24f
-                typeface = monoBold
-            }
-            val rTitlePaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = ivory
-                textSize = 26f
-                typeface = serifBold
-            }
-            val rArtPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = subInk
-                textSize = 20f
-                typeface = sansRegular
-            }
-            val rRightPlaysPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = subInk
-                textSize = 21f
-                typeface = serifRegular
-                textAlign = Paint.Align.RIGHT
-            }
-            val rRightDurPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = mutedInk
-                textSize = 19f
-                typeface = monoRegular
-                textAlign = Paint.Align.RIGHT
-            }
-            tracks.drop(1).forEachIndexed { idx, stat ->
-                fillPaint.color = withAlpha(Color.WHITE, 28)
-                canvas.drawRect(marginX, y, contentRight, y + 1.2f, fillPaint)
-                canvas.drawText(String.format(Locale.US, "%02d", idx + 2), marginX, y + 60f, rNumPaint)
-                val tr = RectF(marginX + 54f, y + 16f, marginX + 134f, y + 96f)
-                drawPosterCoverBitmap(canvas, tr, stat.track.coverUrl?.let { coverBitmaps[it] }, 12f, obsidianDeep, glacierCyan)
-                val playsLbl = "播放 ${stat.playCount} 次"
-                val durLbl = formatMonthlyCompactDurationEn(stat.listenedMs)
-                val rightColW = maxOf(
-                    rRightPlaysPaint.measureText(playsLbl),
-                    rRightDurPaint.measureText(durLbl)
-                )
-                canvas.drawText(playsLbl, contentRight, y + 44f, rRightPlaysPaint)
-                canvas.drawText(durLbl, contentRight, y + 72f, rRightDurPaint)
-                val txtLeft = tr.right + 22f
-                val maxTextW = (contentRight - rightColW - 24f - txtLeft).coerceAtLeast(220f)
-                canvas.drawText(ellipsize(stat.track.title, rTitlePaint, maxTextW), txtLeft, y + 44f, rTitlePaint)
-                canvas.drawText(ellipsize(stat.track.artist, rArtPaint, maxTextW), txtLeft, y + 72f, rArtPaint)
-
-                val barMaxRight = (contentRight - rightColW - 24f).coerceAtLeast(txtLeft + 180f)
-                val ratio = (stat.listenedMs.toFloat() / maxT.toFloat()).coerceIn(0.10f, 1f)
-                fillPaint.color = withAlpha(Color.WHITE, 22)
-                canvas.drawRect(txtLeft, y + 86f, barMaxRight, y + 90f, fillPaint)
-                fillPaint.shader = LinearGradient(txtLeft, y + 86f, barMaxRight, y + 90f, glacierCyan, champagne, Shader.TileMode.CLAMP)
-                canvas.drawRect(txtLeft, y + 86f, txtLeft + (barMaxRight - txtLeft) * ratio, y + 90f, fillPaint)
-                fillPaint.shader = null
-                y += 108f
-            }
-            y += 58f
-        }
-
-        // ── CHAPTER 04 — ARTIST OF THE YEAR PORTRAIT & FRAMELESS TOP 5 ──
-        val artists = report.topArtists.take(5)
-        if (artists.isNotEmpty()) {
-            val leadArtist = artists[0]
-            val artistRunners = artists.drop(1)
-            val totalArtMs = report.topArtists.sumOf { it.listenedMs }
-                .coerceAtLeast(report.totalListenedMs)
-                .coerceAtLeast(1L)
-            val leadPct = (leadArtist.listenedMs.toFloat() / totalArtMs.toFloat() * 100f).coerceIn(0f, 100f)
-
-            drawAnnualChapterIndex(y, "04", "ARTIST OF THE YEAR")
-            y += 46f
-            canvas.drawText("年度挚爱歌手", marginX, y + 44f, sectionTitlePaint)
-            y += 58f
-
-            // Circular #01 artist cover + single crisp champagne orbit ring
-            val avCx = marginX + 76f
-            val avCy = y + 76f
-            strokePaint.apply {
-                color = withAlpha(champagne, 185)
-                strokeWidth = 2f
-                shader = null
-            }
-            canvas.drawCircle(avCx, avCy, 74f, strokePaint)
-            val avRect = RectF(avCx - 66f, avCy - 66f, avCx + 66f, avCy + 66f)
-            drawPosterCoverBitmap(canvas, avRect, leadArtist.coverUrl?.let { coverBitmaps[it] }, 66f, obsidianDeep, champagne)
-
-            val artLeft = marginX + 184f
-            val artMaxW = (contentRight - artLeft).coerceAtLeast(220f)
-            val aNamePaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = ivory
-                textSize = 48f
-                typeface = serifBold
-            }
-            canvas.drawText(ellipsize(leadArtist.name, aNamePaint, artMaxW), artLeft, y + 54f, aNamePaint)
-
-            val repLine = buildString {
-                append(String.format(Locale.US, "占年度聆听 %.1f%%", leadPct))
-                if (leadArtist.topTrackTitle.isNotBlank()) {
-                    append(" · 代表伴听《${leadArtist.topTrackTitle}》")
-                }
-            }
-            val aRepPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = champagneBright
-                textSize = 23f
-                typeface = serifRegular
-            }
-            canvas.drawText(ellipsize(repLine, aRepPaint, artMaxW), artLeft, y + 96f, aRepPaint)
-
-            val aMetaPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = mutedInk
-                textSize = 20f
-                typeface = monoRegular
-            }
-            canvas.drawText(
-                ellipsize("${leadArtist.distinctTracks} 首作品 · 播放 ${leadArtist.playCount} 次 · ${formatMonthlyDurationCn(leadArtist.listenedMs)}", aMetaPaint, artMaxW),
-                artLeft,
-                y + 132f,
-                aMetaPaint
-            )
-            y += 174f
-
-            // Ranks #02–#05 Frameless Rows
-            val rNumPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = champagne
-                textSize = 22f
-                typeface = monoBold
-            }
-            val rNamePaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = ivory
-                textSize = 25f
-                typeface = serifBold
-            }
-            val rStatPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = subInk
-                textSize = 20f
-                typeface = monoRegular
-                textAlign = Paint.Align.RIGHT
-            }
-            val leadArtMs = leadArtist.listenedMs.coerceAtLeast(1L)
-            artistRunners.forEachIndexed { idx, artist ->
-                fillPaint.color = withAlpha(Color.WHITE, 28)
-                canvas.drawRect(marginX, y, contentRight, y + 1.2f, fillPaint)
-                canvas.drawText(String.format(Locale.US, "%02d", idx + 2), marginX, y + 50f, rNumPaint)
-                val cr = RectF(marginX + 52f, y + 14f, marginX + 112f, y + 74f)
-                drawPosterCoverBitmap(canvas, cr, artist.coverUrl?.let { coverBitmaps[it] }, 30f, obsidianDeep, champagne)
-                val nameLeft = cr.right + 20f
-                val statStr = "${artist.playCount} 次 · ${formatMonthlyCompactDurationEn(artist.listenedMs)}"
-                canvas.drawText(statStr, contentRight, y + 44f, rStatPaint)
-                val statW = rStatPaint.measureText(statStr)
-                canvas.drawText(
-                    ellipsize(artist.name, rNamePaint, (contentRight - nameLeft - statW - 24f).coerceAtLeast(180f)),
-                    nameLeft,
-                    y + 44f,
-                    rNamePaint
-                )
-                val ratio = (artist.listenedMs.toFloat() / leadArtMs.toFloat()).coerceIn(0.12f, 1f)
-                fillPaint.color = withAlpha(Color.WHITE, 22)
-                canvas.drawRect(nameLeft, y + 62f, contentRight, y + 65.5f, fillPaint)
-                fillPaint.shader = LinearGradient(nameLeft, y + 62f, contentRight, y + 65.5f, champagne, glacierCyan, Shader.TileMode.CLAMP)
-                canvas.drawRect(nameLeft, y + 62f, nameLeft + (contentRight - nameLeft) * ratio, y + 65.5f, fillPaint)
-                fillPaint.shader = null
-                y += 86f
-            }
-            y += 58f
-        }
-
-        // ── CHAPTER 05 — MIDNIGHT SOUL SONG & FRAMELESS ARCHIVE LEDGER ──
-        report.lateNightTrack?.let { late ->
-            drawAnnualChapterIndex(y, "05", "MIDNIGHT ECHO")
-            drawAmbientWash(contentRight - 90f, y + 120f, 240f, glacierCyan, 36)
-            fillPaint.color = withAlpha(iceBright, 150)
-            listOf(
-                contentRight - 140f to y + 36f to 3.2f,
-                contentRight - 72f to y + 60f to 2.4f,
-                contentRight - 24f to y + 38f to 3.5f,
-                contentRight - 200f to y + 46f to 2.0f
-            ).forEach { (pt, r) ->
-                canvas.drawCircle(pt.first, pt.second, r, fillPaint)
-            }
-
-            val mTop = y + 64f
-            val mCover = RectF(marginX, mTop, marginX + 112f, mTop + 112f)
-            drawPosterCoverBitmap(canvas, mCover, late.track.coverUrl?.let { coverBitmaps[it] }, 16f, obsidianDeep, glacierCyan)
-            strokePaint.apply {
-                color = withAlpha(glacierCyan, 125)
-                strokeWidth = 1.6f
-            }
-            canvas.drawRoundRect(mCover, 16f, 16f, strokePaint)
-
-            val mLeft = mCover.right + 24f
-            val mMaxW = (contentRight - mLeft).coerceAtLeast(220f)
-            val mKickerPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = iceBright
-                textSize = 20f
-                typeface = serifRegular
-            }
-            val mTitlePaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = ivory
-                textSize = 32f
-                typeface = serifBold
-            }
-            val mSubPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = subInk
-                textSize = 22f
-                typeface = sansRegular
-            }
-            canvas.drawText("☾ 深夜灵魂曲", mLeft, mTop + 26f, mKickerPaint)
-            canvas.drawText(ellipsize(late.track.title, mTitlePaint, mMaxW), mLeft, mTop + 68f, mTitlePaint)
-            canvas.drawText(
-                ellipsize("${late.track.artist} · 深夜伴听 ${late.playCount} 次", mSubPaint, mMaxW),
-                mLeft,
-                mTop + 102f,
-                mSubPaint
-            )
-            y += 208f
-        }
-
-        // Frameless 4-Column Archive Ledger
-        val archKickerPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = withAlpha(champagne, 215)
-            textSize = 18f
-            typeface = monoRegular
-            letterSpacing = 0.16f
-        }
-        canvas.drawText("ARCHIVE LEDGER  ·  年度曲库典藏", marginX, y + 22f, archKickerPaint)
-        drawAnnualFramelessLedger(
-            canvas = canvas,
-            left = marginX,
-            right = contentRight,
-            top = y + 40f,
-            items = listOf(
-                Triple("${report.favoritesCount}", "红心收藏", champagneBright),
-                Triple("${report.playlistsCount}", "我的歌单", ivory),
-                Triple("${report.totalPlaylistTracksCount}", "歌单曲目", ivory),
-                Triple("${report.downloadsCount}", "离线典藏", iceBright)
-            ),
-            champagne = champagne,
-            mutedInk = mutedInk,
-            serifBold = serifBold,
-            sansRegular = sansRegular
-        )
-        y += 148f + 58f
-
-        // ── CHAPTER 06 — DEDICATED ANNUAL POETIC EPILOGUE & SIGNATURE FOOTER ──
-        fillPaint.color = withAlpha(champagne, 145)
-        canvas.drawRect(w / 2f - 44f, y, w / 2f + 44f, y + 1.8f, fillPaint)
-
-        val epiloguePaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = withAlpha(ivory, 240)
-            textSize = 29f
-            typeface = serifRegular
-        }
-        val quoteH = drawWrappedText(
-            canvas = canvas,
-            text = poeticClosingLineFor(report),
-            paint = epiloguePaint,
-            left = marginX + 24f,
-            top = y + 26f,
-            width = (contentW - 48f).toInt(),
-            alignment = Layout.Alignment.ALIGN_CENTER,
-            lineSpacingMult = 1.48f,
-            maxLines = 3
-        )
-        val afterQuoteY = y + 26f + quoteH + 24f
-        fillPaint.color = withAlpha(champagne, 145)
-        canvas.drawRect(w / 2f - 44f, afterQuoteY, w / 2f + 44f, afterQuoteY + 1.8f, fillPaint)
-
-        val footerLineY = (h - QR_FOOTER_TOTAL_HEIGHT).coerceAtLeast(afterQuoteY + 34f)
-        val footerLinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            shader = LinearGradient(
-                marginX,
-                footerLineY,
-                contentRight,
-                footerLineY,
-                intArrayOf(Color.TRANSPARENT, withAlpha(champagne, 175), Color.TRANSPARENT),
-                floatArrayOf(0f, 0.5f, 1f),
-                Shader.TileMode.CLAMP
-            )
-            strokeWidth = 1.6f
-        }
-        canvas.drawLine(marginX, footerLineY, contentRight, footerLineY, footerLinePaint)
-
-        drawProjectQrShowcaseFooter(
-            canvas = canvas,
-            left = marginX,
-            right = contentRight,
-            topY = footerLineY + 22f,
-            editionStamp = "LX PURE ANNUAL REPLAY  ·  ${report.year}",
-            titleColor = ivory,
-            taglineColor = subInk,
-            urlColor = champagneBright,
-            stampColor = mutedInk,
-            qrBorderColor = withAlpha(champagne, 185),
-            qrBorderStrokeWidth = 1.6f,
-            qrCornerRadius = 10f,
-            titleTypeface = serifBold,
-            bodyTypeface = sansRegular,
-            monoBold = monoBold,
-            monoRegular = monoRegular
-        )
-    }
-
     /**
      * Renders the design-integrated Project Showcase & Scannable Download QR Colophon Footer
      * at the bottom of ALL 3 exported long posters (strictly on posters, never on-screen).
      */
-    private fun drawProjectQrShowcaseFooter(
+    internal fun drawProjectQrShowcaseFooter(
         canvas: Canvas,
         left: Float,
         right: Float,
@@ -3503,82 +2667,30 @@ object ListeningReportPosterRenderer {
         }
         canvas.drawText(PROJECT_QR_CAPTION, qrBoxRect.centerX(), qrBoxRect.bottom + 24f, qrCapPaint)
 
-        // Left column: Brand Title + Tagline + Download URL + Edition/Date Stamp
+        // Left column: Minimal 2-Line Brand Title + Download URL vertically centered with QR box
         val leftMaxW = (qrBoxLeft - left - 28f).coerceAtLeast(240f)
         val brandPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
             color = titleColor
-            textSize = 31f
+            textSize = 33f
             typeface = titleTypeface
-        }
-        val tagPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = taglineColor
-            textSize = 20f
-            typeface = bodyTypeface
         }
         val urlPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
             color = urlColor
-            textSize = 21f
+            textSize = 22f
             typeface = monoBold
             letterSpacing = 0.02f
         }
-        val stampPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = stampColor
-            textSize = 18f
-            typeface = monoRegular
-            letterSpacing = 0.06f
-        }
+        val brandFm = brandPaint.fontMetrics
+        val urlFm = urlPaint.fontMetrics
+        val line1Height = brandFm.descent - brandFm.ascent
+        val line2Height = urlFm.descent - urlFm.ascent
+        val lineGap = 16f
+        val blockTop = qrBoxRect.centerY() - (line1Height + lineGap + line2Height) / 2f
+        val line1Baseline = blockTop - brandFm.ascent
+        val line2Baseline = blockTop + line1Height + lineGap - urlFm.ascent
 
-        canvas.drawText(ellipsize(PROJECT_BRAND_TITLE, brandPaint, leftMaxW), left, topY + 38f, brandPaint)
-        canvas.drawText(ellipsize(PROJECT_TAGLINE, tagPaint, leftMaxW), left, topY + 76f, tagPaint)
-        canvas.drawText(ellipsize(PROJECT_DOWNLOAD_DISPLAY_URL, urlPaint, leftMaxW), left, topY + 118f, urlPaint)
-        canvas.drawText(ellipsize(editionStamp, stampPaint, leftMaxW), left, topY + 156f, stampPaint)
-    }
-
-    private fun drawAnnualFramelessLedger(
-        canvas: Canvas,
-        left: Float,
-        right: Float,
-        top: Float,
-        items: List<Triple<String, String, Int>>,
-        champagne: Int,
-        mutedInk: Int,
-        serifBold: Typeface,
-        sansRegular: Typeface,
-        compactHeight: Float = 104f
-    ) {
-        val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG)
-        fillPaint.color = withAlpha(champagne, 68)
-        canvas.drawRect(left, top, right, top + 1.3f, fillPaint)
-        canvas.drawRect(left, top + compactHeight - 1.3f, right, top + compactHeight, fillPaint)
-
-        val colW = (right - left) / items.size.coerceAtLeast(1).toFloat()
-        val valPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-            textSize = if (compactHeight < 95f) 28f else 36f
-            typeface = serifBold
-            textAlign = Paint.Align.CENTER
-        }
-        val lblPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = mutedInk
-            textSize = 19f
-            typeface = sansRegular
-            textAlign = Paint.Align.CENTER
-        }
-        items.forEachIndexed { idx, (value, label, color) ->
-            val cx = left + colW * idx + colW / 2f
-            if (idx > 0) {
-                fillPaint.color = withAlpha(Color.WHITE, 30)
-                canvas.drawRect(
-                    left + colW * idx,
-                    top + 24f,
-                    left + colW * idx + 1.2f,
-                    top + compactHeight - 24f,
-                    fillPaint
-                )
-            }
-            valPaint.color = color
-            canvas.drawText(value, cx, top + compactHeight * 0.50f, valPaint)
-            canvas.drawText(label, cx, top + compactHeight * 0.78f, lblPaint)
-        }
+        canvas.drawText(ellipsize(PROJECT_BRAND_TITLE, brandPaint, leftMaxW), left, line1Baseline, brandPaint)
+        canvas.drawText(ellipsize(PROJECT_DOWNLOAD_DISPLAY_URL, urlPaint, leftMaxW), left, line2Baseline, urlPaint)
     }
 
     private fun drawWrappedText(

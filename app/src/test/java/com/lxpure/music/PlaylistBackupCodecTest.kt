@@ -1154,6 +1154,11 @@ private class FakeLibraryDbHarness {
             val cur = playlistsMap[id] ?: return
             playlistsMap[id] = cur.copy(name = name, coverUrl = coverUrl)
         }
+        override suspend fun updateName(id: Long, name: String): Int {
+            val cur = playlistsMap[id] ?: return 0
+            playlistsMap[id] = cur.copy(name = name)
+            return 1
+        }
         override suspend fun updateImportMetadata(
             id: Long,
             coverUrl: String?,

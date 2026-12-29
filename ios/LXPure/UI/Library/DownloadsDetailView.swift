@@ -6,6 +6,8 @@ struct DownloadsDetailView: View {
     let isPlaying: Bool
     let bottomInset: CGFloat
     let onPlayTracks: ([Track], Int) -> Void
+    var onPlayAllTracks: (([Track]) -> Void)? = nil
+    var onShufflePlayTracks: (([Track]) -> Void)? = nil
     let onDeleteDownload: (DownloadRecord) -> Void
     let onRetryDownload: (Track) -> Void
 
@@ -19,25 +21,7 @@ struct DownloadsDetailView: View {
         ScrollView {
             LazyVStack(spacing: 10) {
                 if !completedTracks.isEmpty {
-                    HStack {
-                        Button {
-                            onPlayTracks(completedTracks, 0)
-                        } label: {
-                            HStack(spacing: 6) {
-                                Image(systemName: "play.fill")
-                                Text("播放全部离线 (\(completedTracks.count))")
-                            }
-                            .font(.system(size: 14, weight: .semibold))
-                            .foregroundColor(lx.onAccent)
-                            .padding(.horizontal, 16)
-                            .padding(.vertical, 9)
-                            .background(lx.accent)
-                            .clipShape(Capsule())
-                        }
-                        Spacer()
-                    }
-                    .padding(.horizontal, 18)
-                    .padding(.top, 10)
+                    completedActionHeaderBar
                 }
 
                 if downloads.isEmpty {
@@ -129,6 +113,26 @@ struct DownloadsDetailView: View {
         .background(lx.background)
         .navigationTitle("离线下载")
         .navigationBarTitleDisplayMode(.inline)
+    }
+
+    private var completedActionHeaderBar: some View {
+        HStack(spacing: 10) {
+            PlaylistPlaybackActionButton(title: "播放全部", systemImage: "play.fill") {
+                if let onPlayAllTracks {
+                    onPlayAllTracks(completedTracks)
+                } else {
+                    onPlayTracks(completedTracks, 0)
+                }
+            }
+
+            if let onShufflePlayTracks {
+                PlaylistPlaybackActionButton(title: "随机播放", systemImage: "shuffle") {
+                    onShufflePlayTracks(completedTracks)
+                }
+            }
+        }
+        .padding(.horizontal, 18)
+        .padding(.top, 10)
     }
 
     private func statusText(for record: DownloadRecord) -> String {
